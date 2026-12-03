@@ -893,6 +893,27 @@ fn possible(g: &Gen, v: &V) -> Option<Vec<CV>> {
     })
 }
 
+/// A set's members with the condition each is present under, for a listed constant, a set
+/// literal or a guarded runtime set; None for any other set
+fn guarded_members(v: &V) -> Option<Vec<(V, V)>> {
+    let t = || V::C(CV::Bool(true));
+    match v {
+        V::C(c) => Some(
+            c.elems()
+                .ok()?
+                .into_iter()
+                .map(|x| (V::C(x), t()))
+                .collect(),
+        ),
+        V::Elems(xs) => Some(xs.iter().map(|x| (x.clone(), t())).collect()),
+        V::X(sx) => match &**sx {
+            SetX::Guarded(ms) => Some(ms.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The graph of a function-like value, constants lifted
 fn graph(v: &V) -> Option<Vec<(CV, V)>> {
     match v {
@@ -2214,13 +2235,38 @@ impl<'a> Gen<'a> {
                 acc
             }
             (Set(..), _) | (_, Set(..)) => return self.set_eq(cx, a, b, true),
-            (Elems(_), _) | (_, Elems(_)) => {
-                let u = self.elems_univ(&[a, b]).ok_or(
-                    "equality on a set literal whose runtime elements have no known range",
-                )?;
+            (Elems(_), _) | (_, Elems(_)) if let Some(u) = self.elems_univ(&[a, b]) => {
                 let x = self.to_mask(cx, a, &u)?;
                 let y = self.to_mask(cx, b, &u)?;
                 self.masks_eq(cx, &x, &y)?
+            }
+            (Elems(_) | X(_) | C(_), Elems(_) | X(_) | C(_))
+                if let (Some(xs), Some(ys)) = (guarded_members(a), guarded_members(b)) =>
+            {
+                // members with no listing: equal sets hold each other's members
+                let all: Vec<(V, V)> = xs.iter().chain(&ys).cloned().collect();
+                self.guarded_norm(cx, &all, true)?;
+                let mut acc = C(CV::Bool(true));
+                for (from, to) in [(&xs, &ys), (&ys, &xs)] {
+                    for (x, g) in from {
+                        acc = self.and_eq(cx, acc, |cx| {
+                            let mut hit = C(CV::Bool(false));
+                            for (y, h) in to {
+                                let e = self.eq_in(cx, x, y)?;
+                                let e = self.and(cx, h.clone(), e)?;
+                                hit = self.or(cx, hit, e)?;
+                            }
+                            let absent = self.not(cx, g.clone())?;
+                            self.or(cx, absent, hit)
+                        })?;
+                    }
+                }
+                acc
+            }
+            (Elems(_), _) | (_, Elems(_)) => {
+                return Err(format!(
+                    "equality on a set literal whose runtime elements have no known range: {a:?} = {b:?}"
+                ));
             }
             (X(_), _) | (_, X(_)) => {
                 let x = self.materialize(cx, a)?;
@@ -2257,7 +2303,7 @@ impl<'a> Gen<'a> {
             (Set(..), Set(..)) => self.set_univ(a, b).unwrap(),
             (Set(..), Elems(_)) | (Elems(_), Set(..)) => self
                 .elems_univ(&[a, b])
-                .ok_or("equality on a set literal whose runtime elements have no known range")?,
+                .ok_or_else(|| format!("equality on a set literal whose runtime elements have no known range: {a:?} = {b:?}"))?,
             (Set(u, _), _) | (_, Set(u, _)) => u.clone(),
             _ => unreachable!(),
         };
@@ -3531,6 +3577,51 @@ impl<'a> Gen<'a> {
                     })
                     .collect())
             }
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => {
+                // each present member's bit in the target universe, which must hold it
+                self.guarded_norm(cx, ms, false)?;
+                let mut terms: Vec<Vec<String>> = vec![vec![]; nw];
+                let mut may = vec![0u64; nw];
+                for (x, g) in ms {
+                    if matches!(g, V::C(CV::Bool(false))) {
+                        continue;
+                    }
+                    possible(self, x)
+                        .into_iter()
+                        .flatten()
+                        .for_each(|p| want(u, &p));
+                    let mut any = V::C(CV::Bool(false));
+                    for (j, y) in u.list.iter().enumerate() {
+                        let eq = self.eq(cx, x, &V::C(y.clone()))?;
+                        let hit = self.and(cx, g.clone(), eq)?;
+                        match &hit {
+                            V::C(CV::Bool(false)) => continue,
+                            V::C(CV::Bool(true)) => {
+                                terms[j / 64].push(format!("{:#x}u64", 1u64 << (j % 64)))
+                            }
+                            V::B(c) => terms[j / 64].push(format!("(({c} as u64) << {})", j % 64)),
+                            _ => unreachable!(),
+                        }
+                        may[j / 64] |= 1 << (j % 64);
+                        any = self.or(cx, any, hit)?;
+                    }
+                    let absent = self.not(cx, g.clone())?;
+                    let ok = self.or(cx, absent, any)?;
+                    let ok = bv(&ok)?;
+                    self.check(cx, ok, Kind::Overflow);
+                }
+                Ok(terms
+                    .into_iter()
+                    .zip(may)
+                    .map(|(t, m)| {
+                        if t.is_empty() {
+                            ("0u64".to_string(), 0)
+                        } else {
+                            (self.t(cx, "u64", t.join(" | ")), m)
+                        }
+                    })
+                    .collect())
+            }
             V::X(_) => {
                 let m = self.materialize(cx, v)?;
                 self.to_mask(cx, &m, u)
@@ -3726,6 +3817,33 @@ impl<'a> Gen<'a> {
     }
 
     fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
+        let guarded = |v: &V| matches!(v, V::X(sx) if matches!(**sx, SetX::Guarded(_)));
+        if op == "\\cup" && (guarded(&a) || guarded(&b)) {
+            // members with no listing join a bitset in its universe, which files each value
+            // they take to widen it, or stay guarded beside listed constants
+            match (&a, &b) {
+                (V::Set(u, _), _) | (_, V::Set(u, _)) => {
+                    let u = u.clone();
+                    return self.set_op_in(cx, op, a, b, u);
+                }
+                _ => {
+                    let mut ms = Vec::new();
+                    for side in [&a, &b] {
+                        match side {
+                            V::X(sx) if let SetX::Guarded(xs) = &**sx => ms.extend(xs.clone()),
+                            V::C(c) if let Ok(xs) = c.elems() => {
+                                ms.extend(xs.into_iter().map(|x| (V::C(x), V::C(CV::Bool(true)))))
+                            }
+                            V::Elems(xs) => {
+                                ms.extend(xs.iter().map(|x| (x.clone(), V::C(CV::Bool(true)))))
+                            }
+                            _ => return Err(format!("\\cup of {a:?} and {b:?}")),
+                        }
+                    }
+                    return Ok(V::X(Box::new(SetX::Guarded(ms))));
+                }
+            }
+        }
         let (a, b) = match (&a, &b) {
             (V::X(_), _) | (_, V::X(_)) => (self.materialize(cx, &a)?, self.materialize(cx, &b)?),
             _ => (a, b),
@@ -7032,9 +7150,17 @@ impl<'a> Gen<'a> {
                 let Some(first) = els.first() else {
                     return Ok(V::C(CV::Set(vec![])));
                 };
-                let ps = possible(self, first).ok_or_else(|| {
-                    format!("Range of a sequence whose elements have no known range: {first:?}")
-                })?;
+                let Some(ps) = possible(self, first) else {
+                    // elements too varied to list: each slot is a runtime member under the
+                    // condition that the sequence reaches it
+                    let mut ms = Vec::new();
+                    for (k, e) in els.into_iter().enumerate() {
+                        let present =
+                            self.arith(cx, "<=", V::C(CV::Int(k as i64 + 1)), len.clone())?;
+                        ms.push((e, present));
+                    }
+                    return Ok(V::X(Box::new(SetX::Guarded(ms))));
+                };
                 let u = Rc::new(Univ::new(ps));
                 let mut bits = Vec::new();
                 for y in u.list.clone() {
@@ -7639,6 +7765,60 @@ impl<'a> Gen<'a> {
         }
         // in the one form any SUBSET of the same set takes, so it equals the sets it equals
         Ok(Some(V::C(CV::powerset(CV::set(keep)))))
+    }
+
+    /// `CHOOSE S \in SUBSET Y : P` where P holds on `{}` without raising anything: TLC
+    /// enumerates a powerset from the empty set, so the CHOOSE is `{}` once Y is evaluated, for
+    /// its errors, as a set. This keeps `CHOOSE S \in SUBSET Range(q) : \A x \in S : Q(x)`
+    /// from enumerating the subsets of a runtime set whose members have no listing
+    fn choose_empty_subset(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        b: &'a Bound,
+        body: &'a Ast,
+    ) -> R<Option<V>> {
+        let ([name], false, Ast::Prefix("SUBSET", y)) = (b.names.as_slice(), b.tuple, &b.set)
+        else {
+            return Ok(None);
+        };
+        let mut probe = cx.clone();
+        let base = self.ev(&mut probe, env, y)?;
+        let is_set = match &base {
+            V::C(c) => c.elems().is_ok(),
+            V::Set(..) | V::Elems(_) | V::X(_) => true,
+            _ => false,
+        };
+        if !is_set {
+            return Ok(None);
+        }
+        // the body on `{}` is staged on a copy, so a body that reads the state, primes or
+        // raises a check leaves nothing behind
+        let mut body_probe = probe.clone();
+        body_probe.used_prime = false;
+        let raised = (
+            body_probe.raised,
+            body_probe.unlogged,
+            body_probe.err_at.len(),
+        );
+        let reads = self.state_reads.get();
+        let env2 = bind(env, name, Bind::Val(V::C(CV::Set(vec![]))));
+        let holds = matches!(
+            self.ev(&mut body_probe, &env2, body),
+            Ok(V::C(CV::Bool(true)))
+        );
+        let quiet = (
+            body_probe.raised,
+            body_probe.unlogged,
+            body_probe.err_at.len(),
+        ) == raised
+            && !body_probe.used_prime
+            && self.state_reads.get() == reads;
+        if !(holds && quiet) {
+            return Ok(None);
+        }
+        *cx = probe;
+        Ok(Some(V::C(CV::Set(vec![]))))
     }
 
     /// Raises TLC's error for a runtime argument outside a function's domain `dom`: a range
@@ -8666,6 +8846,9 @@ impl<'a> Gen<'a> {
                 }
             }
             Ast::Choose(b, body) => {
+                if let Some(v) = self.choose_empty_subset(cx, env, b, body)? {
+                    return Ok(v);
+                }
                 // the first element in value order that satisfies the body, as TLC picks;
                 // `domain` ranges over every set in that order
                 let mut cands = Vec::new();
