@@ -17,6 +17,9 @@ use crate::outcome::{Stop, StopKind, Verdict, parse_generator_failure, strip_ans
 pub struct GenFlags {
     pub libs: Vec<PathBuf>,
     pub int_bits: Option<u32>,
+    /// `--seq-words`: the words a sequence with no length bound may fill; the generator's
+    /// own choice of one or two when unset
+    pub seq_words: Option<u32>,
     pub skip_liveness: bool,
     /// Evaluate the constants without writing the files their CSV and Json operators write
     /// or printing what they print (`--no-effects`), for a second generator run over inputs
@@ -59,6 +62,11 @@ pub struct Generated {
     /// since another run may read or write differently
     #[serde(default)]
     pub effects: Vec<String>,
+    /// The overflow sites the model's failed checks name (`site:` lines), which say what
+    /// value left the encoding when a run stops on an overflow; empty for a recording
+    /// older than them
+    #[serde(default)]
+    pub sites: Vec<crate::widen::Site>,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -201,6 +209,9 @@ fn run(
     if let Some(bits) = flags.int_bits {
         cmd.arg("--int-bits").arg(bits.to_string());
     }
+    if let Some(words) = flags.seq_words {
+        cmd.arg("--seq-words").arg(words.to_string());
+    }
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
     }
@@ -298,6 +309,12 @@ fn run(
         .filter_map(|l| l.strip_prefix("effects: "))
         .map(str::to_string)
         .collect();
+    let sites = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("site: "))
+        .map(crate::widen::Site::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Stop::new(StopKind::Generation, e))?;
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
         notes,
@@ -306,6 +323,7 @@ fn run(
         lowered,
         prints: prints.clone(),
         effects,
+        sites,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
@@ -460,7 +478,13 @@ pub fn input_key(
     part(spec.as_os_str().as_encoded_bytes());
     part(cfg.as_os_str().as_encoded_bytes());
     part(&read(cfg)?);
-    part(format!("{:?} {}", flags.int_bits, flags.skip_liveness).as_bytes());
+    part(
+        format!(
+            "{:?} {:?} {}",
+            flags.int_bits, flags.seq_words, flags.skip_liveness
+        )
+        .as_bytes(),
+    );
     // a generation that lowered the model records that lowering's blockers
     part(format!("lowering {lowering:?}").as_bytes());
     let dirs = std::iter::once(spec_dir(spec).to_path_buf()).chain(lib_dirs(flags, bundled));

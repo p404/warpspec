@@ -854,6 +854,7 @@ mod tests {
     fn a_rerun_that_stops_first_keeps_the_gpu_verdict() {
         let overflow = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
             action: None,
+            site: None,
         }));
         let gpu = Found {
             level: vec![overflow.clone()],
@@ -872,7 +873,8 @@ mod tests {
             matches!(
                 v,
                 Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
-                    action: None
+                    action: None,
+                    site: None
                 }))
             ),
             "{v:?}"
@@ -892,6 +894,7 @@ mod tests {
         let overflow = |action: Option<&str>| {
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
                 action: action.map(String::from),
+                site: None,
             }))
         };
         let gpu = Found {

@@ -58,6 +58,15 @@ static inline uint64_t ws_decode_rev64(uint64_t x) {
     return (x >> 32) | (x << 32);
 }
 
+/* bits off..off + width, at most 64, of the n words w, low word first */
+static inline ws_raw ws_wbits(const uint64_t *w, uint64_t n, uint64_t off, uint64_t width) {
+    uint64_t i = off / 64;
+    if (i >= n) {
+        return ws_raw_of(0, 0);
+    }
+    return ws_bits(ws_raw_of(w[i], i + 1 < n ? w[i + 1] : 0), off % 64, width);
+}
+
 static inline int ws_bit(ws_raw x, uint64_t i) {
     return ws_bits(x, i, 1).lo != 0;
 }
@@ -233,6 +242,40 @@ impl Emitter<'_> {
         self.line(ind, "v->close(user);");
     }
 
+    /// Visits a sequence of type `ty`, inside a block `seq`'s caller opened, whose bits
+    /// `get(off, width)` reads as a `ws_raw`; closes the block
+    fn seq(&mut self, ty: &Ty, get: &dyn Fn(&str, &str) -> String, ind: usize) {
+        let Ty::Seq {
+            elem,
+            cap,
+            len_bits,
+            elem_bits,
+        } = ty
+        else {
+            unreachable!("only a sequence is decoded as one")
+        };
+        let (n, i) = (self.fresh("n"), self.fresh("i"));
+        self.line(
+            ind + 1,
+            &format!("ws_raw {n}r = {};", get("0", &len_bits.to_string())),
+        );
+        self.line(
+            ind + 1,
+            &format!("uint64_t {n} = ({n}r.hi != 0 || {n}r.lo > {cap}ULL) ? {cap}ULL : {n}r.lo;"),
+        );
+        self.line(ind + 1, "v->open(user, WS_KIND_SEQ);");
+        self.line(
+            ind + 1,
+            &format!("for (uint64_t {i} = 0; {i} < {n}; {i}++) {{"),
+        );
+        // the offset fits in 64 bits, and one past the value reads as 0
+        let at = format!("(uint64_t){elem_bits}u * {i} + {len_bits}u");
+        self.ty(elem, &get(&at, &elem_bits.to_string()), ind + 2);
+        self.line(ind + 1, "}");
+        self.line(ind + 1, "v->close(user);");
+        self.line(ind, "}");
+    }
+
     /// Visits the value of type `ty` packed in the `ws_raw` expression `raw`
     fn ty(&mut self, ty: &Ty, raw: &str, ind: usize) {
         match ty {
@@ -263,36 +306,15 @@ impl Emitter<'_> {
                 self.line(ind + 1, "v->close(user);");
                 self.line(ind, "}");
             }
-            Ty::Seq {
-                elem,
-                cap,
-                len_bits,
-                elem_bits,
-            } => {
-                let (r, n, i) = (self.fresh("r"), self.fresh("n"), self.fresh("i"));
+            Ty::Seq { .. } => {
+                let r = self.fresh("r");
                 self.line(ind, "{");
                 self.line(ind + 1, &format!("ws_raw {r} = {raw};"));
-                self.line(
-                    ind + 1,
-                    &format!("ws_raw {n}r = ws_bits({r}, 0, {len_bits});"),
+                self.seq(
+                    ty,
+                    &|off, width| format!("ws_bits({r}, {off}, {width})"),
+                    ind,
                 );
-                self.line(
-                    ind + 1,
-                    &format!(
-                        "uint64_t {n} = ({n}r.hi != 0 || {n}r.lo > {cap}ULL) ? {cap}ULL : {n}r.lo;"
-                    ),
-                );
-                self.line(ind + 1, "v->open(user, WS_KIND_SEQ);");
-                self.line(
-                    ind + 1,
-                    &format!("for (uint64_t {i} = 0; {i} < {n}; {i}++) {{"),
-                );
-                // the offset fits in 64 bits, and one past the value reads as 0
-                let at = format!("(uint64_t){elem_bits}u * {i} + {len_bits}u");
-                self.ty(elem, &format!("ws_bits({r}, {at}, {elem_bits})"), ind + 2);
-                self.line(ind + 1, "}");
-                self.line(ind + 1, "v->close(user);");
-                self.line(ind, "}");
             }
             Ty::Var { tag_bits, fields } => {
                 let (r, k) = (self.fresh("r"), self.fresh("k"));
@@ -460,8 +482,27 @@ impl Emitter<'_> {
     fn lay(&mut self, lay: &Lay, ind: usize) {
         match lay {
             Lay::Leaf { at, ty } => self.ty(ty, &leaf(at), ind),
-            Lay::Wide { lo, hi, ty } => {
-                let raw = format!("ws_raw_of(s[{}], {}.lo)", lo.word, leaf(hi));
+            Lay::Wide { parts, ty } if parts.len() > 2 => {
+                let w = self.fresh("w");
+                let words: Vec<String> = parts.iter().map(|p| format!("{}.lo", leaf(p))).collect();
+                self.line(ind, "{");
+                self.line(
+                    ind + 1,
+                    &format!(
+                        "uint64_t {w}[{}] = {{ {} }};",
+                        parts.len(),
+                        words.join(", ")
+                    ),
+                );
+                let n = parts.len();
+                self.seq(
+                    ty,
+                    &|off, width| format!("ws_wbits({w}, {n}u, {off}, {width})"),
+                    ind,
+                );
+            }
+            Lay::Wide { parts, ty } => {
+                let raw = format!("ws_raw_of(s[{}], {}.lo)", parts[0].word, leaf(&parts[1]));
                 self.ty(ty, &raw, ind)
             }
             Lay::Set { univ, chunks } => {

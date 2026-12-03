@@ -60,6 +60,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -145,12 +149,17 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let v2: i64 = (v1 as i64) + 1;
     let v40: bool = (v2 >= 1) & (v2 <= 13);
     let v41: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v42: u64 = v41 & 0xf;
+    let v42: u128 = ((v41) as u128);
+    let v43: u64 = (((v42) & 0xf) as u64);
+    let v44: u128 = ((((v42 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v43) as u32))) | (((v43 + 1)) as u128)) & 0x1fffffffffffffffff);
+    let v45: i64 = ((((v44) & 0xf) as u64)) as i64;
+    let v46: bool = 12i64 < v45;
+    let v47: bool = !v46;
     if !(v40) {
         return 1;
     }
-    if !((!(true) || (!(true) || (v42 < 12)))) {
-        return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
+    if !(v47) {
+        return PRUNED_PROPERTY | 1;
     }
     0
 }
@@ -259,10 +268,10 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v83: u64 = (s[1] >> 0) & 0xf;
-    let v84: i64 = (v83 as i64) + 1;
-    let v85: bool = (v84 >= 1) & (v84 <= 13);
-    if !(v85) {
+    let v87: u64 = (s[1] >> 0) & 0xf;
+    let v88: i64 = (v87 as i64) + 1;
+    let v89: bool = (v88 >= 1) & (v88 <= 13);
+    if !(v89) {
         return 1;
     }
     0
@@ -273,11 +282,11 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v83: u64 = (s[1] >> 0) & 0xf;
-    let v84: i64 = (v83 as i64) + 1;
-    let v85: bool = (v84 >= 1) & (v84 <= 13);
+    let v87: u64 = (s[1] >> 0) & 0xf;
+    let v88: i64 = (v87 as i64) + 1;
+    let v89: bool = (v88 >= 1) & (v88 <= 13);
     if k == 1 {
-        if !(v85) {
+        if !(v89) {
             return 1;
         }
     }
@@ -340,7 +349,7 @@ pub mod trace {
     /// Decodes variable `i` (an index into `VAR_NAMES`) of `s`
     pub fn var<V: Visit>(s: &State, i: usize, v: &mut V) {
         match i {
-            0 => { { let r0: u64 = ((s[0] >> 0) & 0xffffffffffffffff); let n0 = (r0 & 0xf).min(12) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (4 + 5 * i0)) & 0x1f; v.int((e0) as i64 + -16); i0 += 1; } v.close(); } }
+            0 => { { let r0: u64 = ((s[0] >> 0) & 0xffffffffffffffff); let n0 = (r0 & 0xf).min(12) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((4 + 5 * i0)) & 0x1f; v.int((e0) as i64 + -16); i0 += 1; } v.close(); } }
             1 => { v.int((0u64) as i64 + 0); }
             2 => { v.int((((s[1] >> 0) & 0xf)) as i64 + 1); }
             _ => {}
@@ -525,7 +534,7 @@ pub mod trace {
                 let v1: u64 = (s[1] >> 0) & 0xf;
                 let v2: i64 = (v1 as i64) + 1;
                 match i {
-                    0 => { { let r0: u64 = v0; let n0 = (r0 & 0xf).min(12) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (4 + 5 * i0)) & 0x1f; v.int((e0) as i64 + -16); i0 += 1; } v.close(); } }
+                    0 => { { let r0: u64 = v0; let n0 = (r0 & 0xf).min(12) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((4 + 5 * i0)) & 0x1f; v.int((e0) as i64 + -16); i0 += 1; } v.close(); } }
                     1 => { v.int(1); }
                     2 => { v.int(v2); }
                     _ => {}
@@ -558,8 +567,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -570,7 +580,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;
@@ -613,11 +623,6 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v89: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v90: u64 = v89 & 0xf;
-            if !((!(true) || (!(true) || (v90 < 12)))) {
-                return 1;
-            }
             if true {
                 out[0] |= 1 << 0;
             }

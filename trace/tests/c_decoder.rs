@@ -15,7 +15,7 @@ fn pos(word: usize, off: u32, width: u32) -> Pos {
     Pos { word, off, width }
 }
 
-/// A layout of 5 words over four universes, with every `Ty` and `Lay` variant
+/// A layout of 8 words over four universes, with every `Ty` and `Lay` variant
 fn layout() -> Layout {
     let procs = vec![
         Val::Model("p1".into()),
@@ -151,8 +151,7 @@ fn layout() -> Layout {
         Var {
             name: "w".into(),
             lay: Lay::Wide {
-                lo: pos(1, 0, 64),
-                hi: pos(2, 0, 40),
+                parts: vec![pos(1, 0, 64), pos(2, 0, 40)],
                 ty: Ty::Seq {
                     elem: Box::new(Ty::Int { lo: i64::MAX }),
                     cap: 12,
@@ -228,6 +227,19 @@ fn layout() -> Layout {
                 slots: vec![],
                 key: vec![],
                 ty: Ty::Bool,
+            },
+        },
+        // a sequence of three words, elements straddling each word boundary
+        Var {
+            name: "w3".into(),
+            lay: Lay::Wide {
+                parts: vec![pos(5, 0, 64), pos(6, 0, 64), pos(7, 0, 40)],
+                ty: Ty::Seq {
+                    elem: Box::new(Ty::Int { lo: -500 }),
+                    cap: 16,
+                    len_bits: 5,
+                    elem_bits: 10,
+                },
             },
         },
         Var {
@@ -313,7 +325,7 @@ fn layout() -> Layout {
     let names = vec![Val::Str("a".into()), Val::Str("b".into())];
     let mixed = vec![Val::Int(0), Val::Str("a".into())];
     Layout::new(
-        5,
+        8,
         vars,
         vec!["A".into()],
         vec![procs, small, keys, names, mixed],
@@ -371,8 +383,8 @@ static void v_close(void *u) { (void)u; printf("C\n"); }
 
 int main(void) {
     ws_value_visitor v = { v_int, v_bool, v_str, v_model, v_open, v_field, v_close };
-    uint64_t s[5];
-    while (scanf("%" SCNx64 " %" SCNx64 " %" SCNx64 " %" SCNx64 " %" SCNx64, &s[0], &s[1], &s[2], &s[3], &s[4]) == 5) {
+    uint64_t s[8];
+    while (scanf("%" SCNx64 " %" SCNx64 " %" SCNx64 " %" SCNx64 " %" SCNx64 " %" SCNx64 " %" SCNx64 " %" SCNx64, &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7]) == 8) {
         for (size_t var = 0;; var++) {
             if (ws_decode_var(s, var, &v, NULL) != 0) break;
         }
@@ -423,23 +435,19 @@ fn c_decoder_matches_the_layout() {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     };
-    let mut states: Vec<[u64; 5]> = vec![[0; 5], [u64::MAX; 5]];
-    states.extend((0..3000).map(|_| [next(), next(), next(), next(), next()]));
+    let mut states: Vec<[u64; 8]> = vec![[0; 8], [u64::MAX; 8]];
+    states.extend((0..3000).map(|_| std::array::from_fn(|_| next())));
     let mut input = String::new();
     let mut want = String::new();
     for s in &states {
-        writeln!(
-            input,
-            "{:x} {:x} {:x} {:x} {:x}",
-            s[0], s[1], s[2], s[3], s[4]
-        )
-        .unwrap();
+        let words: Vec<String> = s.iter().map(|w| format!("{w:x}")).collect();
+        writeln!(input, "{}", words.join(" ")).unwrap();
         let mut i = 0;
         while let Some(v) = l.decode_var(s, i) {
             calls(&v, &mut want);
             i += 1;
         }
-        assert_eq!(i, 17, "every variable decodes");
+        assert_eq!(i, 18, "every variable decodes");
         want.push_str("=\n");
     }
     // a file rather than a pipe, which would fill while the decoder's stdout waits

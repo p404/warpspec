@@ -258,6 +258,18 @@ impl TracedModel {
         ControlFlow::Continue(())
     }
 
+    /// The overflow site the failed check of `overflow_slot`'s slot left in its successor's
+    /// first word: 0 for an error TLC raises too, else an entry of the generator's site
+    /// table, from 1
+    pub fn overflow_site(&self, s: &[u64]) -> Option<u64> {
+        let mut site = None;
+        self.walk(s, self.overflow, &mut |_, t| {
+            site = Some(t[0]);
+            ControlFlow::Break(())
+        });
+        site
+    }
+
     /// Builds each enabled slot's successors of `s`, calling `f` with the slot and the state
     /// once per copy of each build whose status is `status`, until `f` breaks
     fn walk(&self, s: &[u64], status: u32, f: &mut dyn FnMut(u32, &[u64]) -> ControlFlow<()>) {

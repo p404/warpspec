@@ -91,6 +91,11 @@ static uint32_t ws_abi_overflow_slot(void *ctx, const uint64_t *s) {
     return ws_overflow_slot(s);
 }
 
+static uint64_t ws_abi_overflow_site(void *ctx, const uint64_t *s) {
+    (void)ctx;
+    return ws_overflow_site(s);
+}
+
 static uint32_t ws_abi_invariants(void *ctx, const uint64_t *s) {
     (void)ctx;
     return ws_invariants_hold(s);
@@ -164,6 +169,7 @@ static const ws_model_vtable ws_abi_vtable = {{
     /* the C lowering refuses a model that checks pruned states */
     NULL,
     {invariant_failed},
+    ws_abi_overflow_site,
 }};
 
 WS_EXPORT const ws_model_vtable *warpspec_model_vtable(void) {{

@@ -1387,8 +1387,10 @@ fn simulate(
         match sim_trace(&sim, model, layout, &o, ended, cause) {
             Ok(r) => {
                 // as the runner's trace names the action that overflowed (outcome.rs)
-                if let Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action })) =
-                    &mut verdict
+                if let Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+                    action,
+                    ..
+                })) = &mut verdict
                 {
                     *action = r.json["violation"]["name"].as_str().map(str::to_string);
                 }

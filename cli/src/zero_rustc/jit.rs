@@ -367,6 +367,7 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
             .invariant_failed
             .is_some()
             .then_some(invariant_failed as InvariantFailedAbi),
+        overflow_site: Some(overflow_site),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(String::leak(src).as_bytes());
@@ -753,6 +754,25 @@ unsafe extern "C" fn decode_init_pruned_var(
         ops.iter().for_each(|op| sink.op(op));
     }
     0
+}
+
+unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
+    let m = model(ctx);
+    // without the slot functions the overflow's site goes unnamed, as the ABI allows
+    let Some(traced) = m
+        .traced
+        .get_or_init(|| TracedModel::compile_with(&m.module, m.runtime).ok())
+        .as_ref()
+    else {
+        return 0;
+    };
+    // SAFETY: the ABI passes one state
+    let st = unsafe { state(m, s) };
+    // the model's NO_SITE names none, as 0 does here
+    traced
+        .overflow_site(st)
+        .and_then(|site| site.checked_add(1))
+        .unwrap_or(0)
 }
 
 type LiveStateAbi = unsafe extern "C" fn(*mut c_void, *const u64, bool, *mut u64) -> u32;

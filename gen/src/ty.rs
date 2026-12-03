@@ -9,9 +9,9 @@
 //! (see `Edge::Invariant`); a sequence longer than an invariant's length bound cannot be
 //! encoded and is reported as overflow. Every scalar becomes a leaf of a fixed bit
 //! width, and leaves are packed into u64 words first-fit-decreasing, never straddling a
-//! word. A sequence wider than a word, up to `WIDE_BITS`, is held in generated code as a
-//! u128 and stored as two leaves: its low 64 bits fill a word, and the rest is placed
-//! like any leaf
+//! word. A sequence wider than a word, up to `MAX_SEQ_WORDS` words, is held in generated
+//! code as a u128 (two words) or a `[u64; n]` and stored as one leaf per word: every word
+//! but the last fills a word of the state, and the rest is placed like any leaf
 
 use crate::cv::{CV, R, Sym, Univ};
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,8 +181,11 @@ pub const MAX_SET_BITS: usize = 4096;
 /// could exhaust memory, so its type comes from its description
 const MAX_LISTED_BASE: u128 = 1 << 20;
 
-/// The widest packed sequence, held in a u128; its elements still fit a word each
-pub const WIDE_BITS: u32 = 128;
+/// The most words a packed sequence spans; its elements still fit a word each
+pub const MAX_SEQ_WORDS: u32 = 16;
+
+/// The widest packed sequence, in bits
+pub const MAX_SEQ_BITS: u32 = 64 * MAX_SEQ_WORDS;
 
 /// The fewest elements an unbounded sequence is encoded with when two words can hold them;
 /// below that a sequence holds what one word fits
@@ -191,8 +194,8 @@ const MIN_UNBOUNDED_SEQ: usize = 8;
 /// Where a value is stored, which bounds how wide a sequence there may grow
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {
-    /// its own leaves, so a sequence may take two words
-    TwoWords,
+    /// its own leaves, so a sequence may take several words
+    Leaves,
     /// inside one leaf, a sequence's element or a variant record's field
     OneWord,
 }
@@ -977,12 +980,26 @@ impl Ty {
     }
 
     /// Fills integer bounds the type and constraints left open: `slack` bits counted from
-    /// the known side, or centred on zero when neither side is known
-    pub fn close(&mut self, slack: u32, path: &str, notes: &mut Vec<String>) -> R<()> {
-        self.close_in(slack, path, notes, Room::TwoWords)
+    /// the known side, or centred on zero when neither side is known. A sequence without a
+    /// length bound gets the elements `seq_words` words hold, when given
+    pub fn close(
+        &mut self,
+        slack: u32,
+        seq_words: Option<u32>,
+        path: &str,
+        notes: &mut Vec<String>,
+    ) -> R<()> {
+        self.close_in(slack, seq_words, path, notes, Room::Leaves)
     }
 
-    fn close_in(&mut self, slack: u32, path: &str, notes: &mut Vec<String>, room: Room) -> R<()> {
+    fn close_in(
+        &mut self,
+        slack: u32,
+        seq_words: Option<u32>,
+        path: &str,
+        notes: &mut Vec<String>,
+        room: Room,
+    ) -> R<()> {
         match self {
             Ty::Int { lo, hi, .. } => {
                 let span = (1i64 << slack) - 1;
@@ -1010,25 +1027,42 @@ impl Ty {
                 }
                 Ok(())
             }
-            Ty::Rec(fs) => fs
-                .iter_mut()
-                .try_for_each(|(n, t)| t.close_in(slack, &format!("{path}.{n}"), notes, room)),
-            Ty::Var { fields, .. } => fields.iter_mut().try_for_each(|(n, t)| {
-                t.close_in(slack, &format!("{path}.{n}"), notes, Room::OneWord)
+            Ty::Rec(fs) => fs.iter_mut().try_for_each(|(n, t)| {
+                t.close_in(slack, seq_words, &format!("{path}.{n}"), notes, room)
             }),
-            Ty::Fun(kv) => kv
-                .iter_mut()
-                .try_for_each(|(k, t)| t.close_in(slack, &format!("{path}[{k}]"), notes, room)),
+            Ty::Var { fields, .. } => fields.iter_mut().try_for_each(|(n, t)| {
+                t.close_in(
+                    slack,
+                    seq_words,
+                    &format!("{path}.{n}"),
+                    notes,
+                    Room::OneWord,
+                )
+            }),
+            Ty::Fun(kv) => kv.iter_mut().try_for_each(|(k, t)| {
+                t.close_in(slack, seq_words, &format!("{path}[{k}]"), notes, room)
+            }),
             Ty::Seq { elem, cap, .. } => {
-                elem.close_in(slack, &format!("{path}[_]"), notes, Room::OneWord)?;
+                elem.close_in(
+                    slack,
+                    seq_words,
+                    &format!("{path}[_]"),
+                    notes,
+                    Room::OneWord,
+                )?;
                 if cap.is_none() {
                     // like an unbounded int: the longest sequence one word holds, or two
-                    // words when one holds too few to be likely enough, with Append's
-                    // overflow check stopping a run that outgrows it
+                    // words when one holds too few to be likely enough, or the words
+                    // `--seq-words` gives, with Append's overflow check stopping a run that
+                    // outgrows it
                     let ew = elem.width()?;
                     let mut fit = seq_fit(ew, 64);
-                    if fit < MIN_UNBOUNDED_SEQ && ew <= 64 && room == Room::TwoWords {
-                        fit = fit.max(seq_fit(ew, WIDE_BITS));
+                    if ew <= 64 && room == Room::Leaves {
+                        match seq_words {
+                            Some(n) => fit = seq_fit(ew, 64 * n.clamp(1, MAX_SEQ_WORDS)),
+                            None if fit < MIN_UNBOUNDED_SEQ => fit = fit.max(seq_fit(ew, 128)),
+                            None => {}
+                        }
                     }
                     if fit == 0 {
                         return Err(format!(
@@ -1042,9 +1076,9 @@ impl Ty {
                 }
                 Ok(())
             }
-            Ty::Map { val, .. } => val.close(slack, &format!("{path}[_]"), notes),
+            Ty::Map { val, .. } => val.close(slack, seq_words, &format!("{path}[_]"), notes),
             Ty::Sparse { elem, cap, .. } => {
-                elem.close(slack, &format!("{path}{{_}}"), notes)?;
+                elem.close(slack, seq_words, &format!("{path}{{_}}"), notes)?;
                 if cap.is_none() {
                     *cap = Some(DEFAULT_SET_CAP);
                     notes.push(format!(
@@ -1332,8 +1366,9 @@ pub struct Pos {
 pub enum Lay {
     /// Int, Bool, Enum or Seq, stored whole in one leaf
     Leaf(Pos, Ty),
-    /// a sequence wider than a word: its low 64 bits fill the first leaf, the rest the second
-    Wide(Pos, Pos, Ty),
+    /// a sequence wider than a word, one leaf per word from the lowest: each but the last
+    /// fills a word, and the last holds the rest
+    Wide(Vec<Pos>, Ty),
     /// a bitset split into chunks of at most 64 elements
     Set(Rc<Univ>, Vec<Pos>),
     /// a sparse set (`Ty::Sparse`): its member count, then one leaf per member slot
@@ -1363,10 +1398,7 @@ impl Lay {
     pub fn shift_ids(&mut self, by: usize) {
         match self {
             Lay::Leaf(p, _) => p.id += by,
-            Lay::Wide(lo, hi, _) => {
-                lo.id += by;
-                hi.id += by;
-            }
+            Lay::Wide(ps, _) => ps.iter_mut().for_each(|p| p.id += by),
             Lay::Set(_, ps) => ps.iter_mut().for_each(|p| p.id += by),
             Lay::Sparse(_, n, ps) => {
                 n.id += by;
@@ -1382,7 +1414,7 @@ impl Lay {
     pub fn positions(&self, out: &mut Vec<Pos>) {
         match self {
             Lay::Leaf(p, _) => out.push(*p),
-            Lay::Wide(lo, hi, _) => out.extend([*lo, *hi]),
+            Lay::Wide(ps, _) => out.extend(ps.iter().copied()),
             Lay::Set(_, ps) => out.extend(ps.iter().copied()),
             Lay::Sparse(_, n, ps) => {
                 out.push(*n);
@@ -1495,9 +1527,9 @@ impl Layout {
                 }
                 Ty::Seq { elem, .. } if t.is_wide() => {
                     let width = t.width()?;
-                    if width > WIDE_BITS {
+                    if width > MAX_SEQ_BITS {
                         return Err(format!(
-                            "{path}: a sequence of {width} bits does not fit {WIDE_BITS} bits"
+                            "{path}: a sequence of {width} bits does not fit {MAX_SEQ_WORDS} words"
                         ));
                     }
                     let ew = elem.width()?;
@@ -1516,9 +1548,10 @@ impl Layout {
                         leaves.push((to - from, format!("{path} (bits {from}..{to})")));
                         p
                     };
-                    let lo = part(0, 64);
-                    let hi = part(64, width);
-                    Lay::Wide(lo, hi, t.clone())
+                    let ps = (0..width.div_ceil(64))
+                        .map(|k| part(64 * k, (64 * k + 64).min(width)))
+                        .collect();
+                    Lay::Wide(ps, t.clone())
                 }
                 Ty::Sparse { elem, cap, .. } => {
                     let cap =
@@ -1591,10 +1624,7 @@ impl Layout {
         fn fix(l: &mut Lay, place: &[(usize, u32)]) {
             match l {
                 Lay::Leaf(p, _) => (p.w, p.off) = place[p.id],
-                Lay::Wide(lo, hi, _) => {
-                    (lo.w, lo.off) = place[lo.id];
-                    (hi.w, hi.off) = place[hi.id];
-                }
+                Lay::Wide(ps, _) => ps.iter_mut().for_each(|p| (p.w, p.off) = place[p.id]),
                 Lay::Set(_, ps) => ps.iter_mut().for_each(|p| (p.w, p.off) = place[p.id]),
                 Lay::Sparse(_, n, ps) => {
                     (n.w, n.off) = place[n.id];

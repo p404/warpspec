@@ -126,6 +126,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -661,18 +665,21 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v26: u64 = (s[0] >> 17) & 0x1ffff;
             let v27: u64 = (s[0] >> 34) & 0x1ffff;
             let v34: u64 = v26 & 0x3;
-            let v35: u64 = (((v26 >> 2) & 0x7fff) << 3) | v34;
+            let v35: u64 = (((((v26 >> 2) & 0x7fff)) << 3) | v34);
             let v36: u64 = v35 & 0x7;
-            let v37: u64 = (((v35 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v36) as u32)) | (v36 + 1)) & 0x7fffff;
+            let v37: u64 = ((((v35 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v36) as u32))) | (v36 + 1)) & 0x7fffff);
             let v38: u64 = v27 & 0x3;
-            let v39: u64 = (((v27 >> 2) & 0x7fff) << 3) | v38;
+            let v39: u64 = (((((v27 >> 2) & 0x7fff)) << 3) | v38);
             let v40: u64 = v39 & 0x7;
-            let v41: u64 = (((v39 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v40) as u32)) | (v40 + 1)) & 0x7fffff;
+            let v41: u64 = ((((v39 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v40) as u32))) | (v40 + 1)) & 0x7fffff);
             let v1359: u64 = v37 & 0x7;
-            let v1360: u64 = (((v37 >> 3) & 0x7fff) << 2) | v1359;
+            let v1360: u64 = (((((v37 >> 3) & 0x7fff)) << 2) | v1359);
             let v1361: u64 = v41 & 0x7;
-            let v1362: u64 = (((v41 >> 3) & 0x7fff) << 2) | v1361;
-            if !((v20 >= 0) && (v20 <= 7) && (v1359 <= 3) && (v1361 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1362: u64 = (((((v41 >> 3) & 0x7fff)) << 2) | v1361);
+            if !(v20 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v20 <= 7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1359 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1361 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x7000000000000000) | (((v20 - 0) as u64) << 60);
             t[3] = (t[3] & !0x7) | (0x1u64 << 0);
             t[0] = (t[0] & !0x3fffe0000) | (v1360 << 17);
@@ -715,18 +722,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v109: u64 = (s[0] >> 17) & 0x1ffff;
             let v110: u64 = (s[0] >> 34) & 0x1ffff;
             let v117: u64 = v109 & 0x3;
-            let v118: u64 = (((v109 >> 2) & 0x7fff) << 3) | v117;
+            let v118: u64 = (((((v109 >> 2) & 0x7fff)) << 3) | v117);
             let v119: u64 = v118 & 0x7;
-            let v120: u64 = (((v118 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v119) as u32)) | (v119 + 1)) & 0x7fffff;
+            let v120: u64 = ((((v118 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v119) as u32))) | (v119 + 1)) & 0x7fffff);
             let v121: u64 = v110 & 0x3;
-            let v122: u64 = (((v110 >> 2) & 0x7fff) << 3) | v121;
+            let v122: u64 = (((((v110 >> 2) & 0x7fff)) << 3) | v121);
             let v123: u64 = v122 & 0x7;
-            let v124: u64 = (((v122 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v123) as u32)) | (v123 + 1)) & 0x7fffff;
+            let v124: u64 = ((((v122 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v123) as u32))) | (v123 + 1)) & 0x7fffff);
             let v1363: u64 = v120 & 0x7;
-            let v1364: u64 = (((v120 >> 3) & 0x7fff) << 2) | v1363;
+            let v1364: u64 = (((((v120 >> 3) & 0x7fff)) << 2) | v1363);
             let v1365: u64 = v124 & 0x7;
-            let v1366: u64 = (((v124 >> 3) & 0x7fff) << 2) | v1365;
-            if !((v1363 <= 3) && (v1365 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1366: u64 = (((((v124 >> 3) & 0x7fff)) << 2) | v1365);
+            if !(v1363 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1365 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x7000000000000000) | (0u64 << 60);
             t[3] = (t[3] & !0x7) | (0x0u64 << 0);
             t[0] = (t[0] & !0x3fffe0000) | (v1364 << 17);
@@ -740,18 +748,21 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v180: u64 = (s[1] >> 0) & 0x1ffff;
             let v182: u64 = (s[1] >> 34) & 0x1ffff;
             let v186: u64 = v180 & 0x3;
-            let v187: u64 = (((v180 >> 2) & 0x7fff) << 3) | v186;
+            let v187: u64 = (((((v180 >> 2) & 0x7fff)) << 3) | v186);
             let v188: u64 = v187 & 0x7;
-            let v189: u64 = (((v187 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v188) as u32)) | (v188 + 1)) & 0x7fffff;
+            let v189: u64 = ((((v187 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v188) as u32))) | (v188 + 1)) & 0x7fffff);
             let v190: u64 = v182 & 0x3;
-            let v191: u64 = (((v182 >> 2) & 0x7fff) << 3) | v190;
+            let v191: u64 = (((((v182 >> 2) & 0x7fff)) << 3) | v190);
             let v192: u64 = v191 & 0x7;
-            let v193: u64 = (((v191 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v192) as u32)) | (v192 + 1)) & 0x7fffff;
+            let v193: u64 = ((((v191 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v192) as u32))) | (v192 + 1)) & 0x7fffff);
             let v1367: u64 = v189 & 0x7;
-            let v1368: u64 = (((v189 >> 3) & 0x7fff) << 2) | v1367;
+            let v1368: u64 = (((((v189 >> 3) & 0x7fff)) << 2) | v1367);
             let v1369: u64 = v193 & 0x7;
-            let v1370: u64 = (((v193 >> 3) & 0x7fff) << 2) | v1369;
-            if !((v174 >= 0) && (v174 <= 7) && (v1367 <= 3) && (v1369 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1370: u64 = (((((v193 >> 3) & 0x7fff)) << 2) | v1369);
+            if !(v174 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v174 <= 7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1367 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1369 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x7000000000000000) | (((v174 - 0) as u64) << 60);
             t[3] = (t[3] & !0x38) | (0x2u64 << 3);
             t[1] = (t[1] & !0x1ffff) | (v1368 << 0);
@@ -795,18 +806,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v264: u64 = (s[1] >> 0) & 0x1ffff;
             let v266: u64 = (s[1] >> 34) & 0x1ffff;
             let v270: u64 = v264 & 0x3;
-            let v271: u64 = (((v264 >> 2) & 0x7fff) << 3) | v270;
+            let v271: u64 = (((((v264 >> 2) & 0x7fff)) << 3) | v270);
             let v272: u64 = v271 & 0x7;
-            let v273: u64 = (((v271 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v272) as u32)) | (v272 + 1)) & 0x7fffff;
+            let v273: u64 = ((((v271 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v272) as u32))) | (v272 + 1)) & 0x7fffff);
             let v274: u64 = v266 & 0x3;
-            let v275: u64 = (((v266 >> 2) & 0x7fff) << 3) | v274;
+            let v275: u64 = (((((v266 >> 2) & 0x7fff)) << 3) | v274);
             let v276: u64 = v275 & 0x7;
-            let v277: u64 = (((v275 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v276) as u32)) | (v276 + 1)) & 0x7fffff;
+            let v277: u64 = ((((v275 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v276) as u32))) | (v276 + 1)) & 0x7fffff);
             let v1371: u64 = v273 & 0x7;
-            let v1372: u64 = (((v273 >> 3) & 0x7fff) << 2) | v1371;
+            let v1372: u64 = (((((v273 >> 3) & 0x7fff)) << 2) | v1371);
             let v1373: u64 = v277 & 0x7;
-            let v1374: u64 = (((v277 >> 3) & 0x7fff) << 2) | v1373;
-            if !((v1371 <= 3) && (v1373 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1374: u64 = (((((v277 >> 3) & 0x7fff)) << 2) | v1373);
+            if !(v1371 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1373 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x7000000000000000) | (0u64 << 60);
             t[3] = (t[3] & !0x38) | (0x0u64 << 3);
             t[1] = (t[1] & !0x1ffff) | (v1372 << 0);
@@ -820,18 +832,21 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v336: u64 = (s[2] >> 0) & 0x1ffff;
             let v337: u64 = (s[2] >> 17) & 0x1ffff;
             let v339: u64 = v336 & 0x3;
-            let v340: u64 = (((v336 >> 2) & 0x7fff) << 3) | v339;
+            let v340: u64 = (((((v336 >> 2) & 0x7fff)) << 3) | v339);
             let v341: u64 = v340 & 0x7;
-            let v342: u64 = (((v340 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v341) as u32)) | (v341 + 1)) & 0x7fffff;
+            let v342: u64 = ((((v340 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v341) as u32))) | (v341 + 1)) & 0x7fffff);
             let v343: u64 = v337 & 0x3;
-            let v344: u64 = (((v337 >> 2) & 0x7fff) << 3) | v343;
+            let v344: u64 = (((((v337 >> 2) & 0x7fff)) << 3) | v343);
             let v345: u64 = v344 & 0x7;
-            let v346: u64 = (((v344 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v345) as u32)) | (v345 + 1)) & 0x7fffff;
+            let v346: u64 = ((((v344 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v345) as u32))) | (v345 + 1)) & 0x7fffff);
             let v1375: u64 = v342 & 0x7;
-            let v1376: u64 = (((v342 >> 3) & 0x7fff) << 2) | v1375;
+            let v1376: u64 = (((((v342 >> 3) & 0x7fff)) << 2) | v1375);
             let v1377: u64 = v346 & 0x7;
-            let v1378: u64 = (((v346 >> 3) & 0x7fff) << 2) | v1377;
-            if !((v329 >= 0) && (v329 <= 7) && (v1375 <= 3) && (v1377 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1378: u64 = (((((v346 >> 3) & 0x7fff)) << 2) | v1377);
+            if !(v329 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v329 <= 7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1375 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1377 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x7000000000000000) | (((v329 - 0) as u64) << 60);
             t[3] = (t[3] & !0x1c0) | (0x4u64 << 6);
             t[2] = (t[2] & !0x1ffff) | (v1376 << 0);
@@ -876,18 +891,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v421: u64 = (s[2] >> 0) & 0x1ffff;
             let v422: u64 = (s[2] >> 17) & 0x1ffff;
             let v424: u64 = v421 & 0x3;
-            let v425: u64 = (((v421 >> 2) & 0x7fff) << 3) | v424;
+            let v425: u64 = (((((v421 >> 2) & 0x7fff)) << 3) | v424);
             let v426: u64 = v425 & 0x7;
-            let v427: u64 = (((v425 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v426) as u32)) | (v426 + 1)) & 0x7fffff;
+            let v427: u64 = ((((v425 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v426) as u32))) | (v426 + 1)) & 0x7fffff);
             let v428: u64 = v422 & 0x3;
-            let v429: u64 = (((v422 >> 2) & 0x7fff) << 3) | v428;
+            let v429: u64 = (((((v422 >> 2) & 0x7fff)) << 3) | v428);
             let v430: u64 = v429 & 0x7;
-            let v431: u64 = (((v429 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v430) as u32)) | (v430 + 1)) & 0x7fffff;
+            let v431: u64 = ((((v429 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v430) as u32))) | (v430 + 1)) & 0x7fffff);
             let v1379: u64 = v427 & 0x7;
-            let v1380: u64 = (((v427 >> 3) & 0x7fff) << 2) | v1379;
+            let v1380: u64 = (((((v427 >> 3) & 0x7fff)) << 2) | v1379);
             let v1381: u64 = v431 & 0x7;
-            let v1382: u64 = (((v431 >> 3) & 0x7fff) << 2) | v1381;
-            if !((v1379 <= 3) && (v1381 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1382: u64 = (((((v431 >> 3) & 0x7fff)) << 2) | v1381);
+            if !(v1379 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1381 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x7000000000000000) | (0u64 << 60);
             t[3] = (t[3] & !0x1c0) | (0x0u64 << 6);
             t[2] = (t[2] & !0x1ffff) | (v1380 << 0);
@@ -899,7 +915,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v462: u64 = (s[1] >> 0) & 0x1ffff;
             let v468: i64 = (v462 & 0x3) as i64;
             let v471: bool = 1i64 <= v468;
-            if !((v471)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v471)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         10 => 'b: {
@@ -916,16 +932,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v502: i64 = v474.wrapping_add(1i64);
             let v503: i64 = v496.wrapping_add(1i64);
             let v504: i64 = if v501 { v502 } else { v503 };
-            let v505: u64 = ((v462 >> 7) << 2) | ((v462 & 0x3).wrapping_sub(1) & 0x3);
+            let v505: u64 = (((v462 >> 7) << 2) | (v462 & 0x3).wrapping_sub(1) & 0x3);
             let v506: u64 = v460 & 0x3;
-            let v507: u64 = (((v460 >> 2) & 0x7fff) << 3) | v506;
+            let v507: u64 = (((((v460 >> 2) & 0x7fff)) << 3) | v506);
             let v508: u64 = v507 & 0x7;
-            let v509: u64 = (((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v508) as u32)) | (v508 + 1)) & 0x7fffff;
+            let v509: u64 = ((((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v508) as u32))) | (v508 + 1)) & 0x7fffff);
             let v1383: u64 = v509 & 0x7;
-            let v1384: u64 = (((v509 >> 3) & 0x7fff) << 2) | v1383;
-            if !((v471) && (v471)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1384: u64 = (((((v509 >> 3) & 0x7fff)) << 2) | v1383);
+            if !((v471) && (v471)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v504 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v504 >= 1) && (v474 >= 0) && (v474 <= 7) && (v1383 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v504 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v474 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v474 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1383 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x38000000000000) | (((v504 - 1) as u64) << 51);
             t[1] = (t[1] & !0x38000000000000) | (((v474 - 0) as u64) << 51);
             t[0] = (t[0] & !0x3fffe0000) | (v1384 << 17);
@@ -936,7 +955,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v517: u64 = (s[1] >> 0) & 0x1ffff;
             let v523: i64 = (v517 & 0x3) as i64;
             let v526: bool = 1i64 <= v523;
-            if !((v526)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v526)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         12 => 'b: {
@@ -945,8 +964,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v526: bool = 1i64 <= v523;
             let v532: u64 = (s[3] >> 0) & 0x7;
             let v535: u64 = v532 | 0x2u64;
-            let v536: u64 = ((v517 >> 7) << 2) | ((v517 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v526) && (v526)) { break 'b (1 << 2) | OVERFLOW; }
+            let v536: u64 = (((v517 >> 7) << 2) | (v517 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v526) && (v526)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x7) | (v535 << 0);
             t[1] = (t[1] & !0x1ffff) | (v536 << 0);
             (1 << 2) | BUILT
@@ -955,15 +974,15 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v565: u64 = (s[1] >> 0) & 0x1ffff;
             let v571: i64 = (v565 & 0x3) as i64;
             let v574: bool = 1i64 <= v571;
-            if !((v574)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v574)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         14 => 'b: {
             let v565: u64 = (s[1] >> 0) & 0x1ffff;
             let v571: i64 = (v565 & 0x3) as i64;
             let v574: bool = 1i64 <= v571;
-            let v598: u64 = ((v565 >> 7) << 2) | ((v565 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v574) && (v574)) { break 'b (1 << 2) | OVERFLOW; }
+            let v598: u64 = (((v565 >> 7) << 2) | (v565 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v574) && (v574)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x38000000000000) | (0u64 << 51);
             t[1] = (t[1] & !0x1ffff) | (v598 << 0);
             (1 << 2) | BUILT
@@ -972,7 +991,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v615: u64 = (s[2] >> 0) & 0x1ffff;
             let v618: i64 = (v615 & 0x3) as i64;
             let v621: bool = 1i64 <= v618;
-            if !((v621)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v621)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         16 => 'b: {
@@ -989,16 +1008,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v652: i64 = v624.wrapping_add(1i64);
             let v653: i64 = v646.wrapping_add(1i64);
             let v654: i64 = if v651 { v652 } else { v653 };
-            let v655: u64 = ((v615 >> 7) << 2) | ((v615 & 0x3).wrapping_sub(1) & 0x3);
+            let v655: u64 = (((v615 >> 7) << 2) | (v615 & 0x3).wrapping_sub(1) & 0x3);
             let v656: u64 = v611 & 0x3;
-            let v657: u64 = (((v611 >> 2) & 0x7fff) << 3) | v656;
+            let v657: u64 = (((((v611 >> 2) & 0x7fff)) << 3) | v656);
             let v658: u64 = v657 & 0x7;
-            let v659: u64 = (((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v658) as u32)) | (v658 + 1)) & 0x7fffff;
+            let v659: u64 = ((((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v658) as u32))) | (v658 + 1)) & 0x7fffff);
             let v2428: u64 = v659 & 0x7;
-            let v2429: u64 = (((v659 >> 3) & 0x7fff) << 2) | v2428;
-            if !((v621) && (v621)) { break 'b (1 << 2) | OVERFLOW; }
+            let v2429: u64 = (((((v659 >> 3) & 0x7fff)) << 2) | v2428);
+            if !((v621) && (v621)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v654 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v654 >= 1) && (v624 >= 0) && (v624 <= 7) && (v2428 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v654 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v624 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v624 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v2428 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x38000000000000) | (((v654 - 1) as u64) << 51);
             t[1] = (t[1] & !0x1c0000000000000) | (((v624 - 0) as u64) << 54);
             t[0] = (t[0] & !0x7fffc00000000) | (v2429 << 34);
@@ -1009,7 +1031,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v670: u64 = (s[2] >> 0) & 0x1ffff;
             let v673: i64 = (v670 & 0x3) as i64;
             let v676: bool = 1i64 <= v673;
-            if !((v676)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v676)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         18 => 'b: {
@@ -1018,8 +1040,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v676: bool = 1i64 <= v673;
             let v682: u64 = (s[3] >> 0) & 0x7;
             let v685: u64 = v682 | 0x4u64;
-            let v686: u64 = ((v670 >> 7) << 2) | ((v670 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v676) && (v676)) { break 'b (1 << 2) | OVERFLOW; }
+            let v686: u64 = (((v670 >> 7) << 2) | (v670 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v676) && (v676)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x7) | (v685 << 0);
             t[2] = (t[2] & !0x1ffff) | (v686 << 0);
             (1 << 2) | BUILT
@@ -1028,15 +1050,15 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v718: u64 = (s[2] >> 0) & 0x1ffff;
             let v721: i64 = (v718 & 0x3) as i64;
             let v724: bool = 1i64 <= v721;
-            if !((v724)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v724)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         20 => 'b: {
             let v718: u64 = (s[2] >> 0) & 0x1ffff;
             let v721: i64 = (v718 & 0x3) as i64;
             let v724: bool = 1i64 <= v721;
-            let v748: u64 = ((v718 >> 7) << 2) | ((v718 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v724) && (v724)) { break 'b (1 << 2) | OVERFLOW; }
+            let v748: u64 = (((v718 >> 7) << 2) | (v718 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v724) && (v724)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x1c0000000000000) | (0u64 << 54);
             t[2] = (t[2] & !0x1ffff) | (v748 << 0);
             (1 << 2) | BUILT
@@ -1045,7 +1067,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v760: u64 = (s[0] >> 17) & 0x1ffff;
             let v768: i64 = (v760 & 0x3) as i64;
             let v771: bool = 1i64 <= v768;
-            if !((v771)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v771)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         22 => 'b: {
@@ -1062,16 +1084,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v802: i64 = v774.wrapping_add(1i64);
             let v803: i64 = v798.wrapping_add(1i64);
             let v804: i64 = if v801 { v802 } else { v803 };
-            let v805: u64 = ((v760 >> 7) << 2) | ((v760 & 0x3).wrapping_sub(1) & 0x3);
+            let v805: u64 = (((v760 >> 7) << 2) | (v760 & 0x3).wrapping_sub(1) & 0x3);
             let v806: u64 = v762 & 0x3;
-            let v807: u64 = (((v762 >> 2) & 0x7fff) << 3) | v806;
+            let v807: u64 = (((((v762 >> 2) & 0x7fff)) << 3) | v806);
             let v808: u64 = v807 & 0x7;
-            let v809: u64 = (((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v808) as u32)) | (v808 + 1)) & 0x7fffff;
+            let v809: u64 = ((((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v808) as u32))) | (v808 + 1)) & 0x7fffff);
             let v3473: u64 = v809 & 0x7;
-            let v3474: u64 = (((v809 >> 3) & 0x7fff) << 2) | v3473;
-            if !((v771) && (v771)) { break 'b (1 << 2) | OVERFLOW; }
+            let v3474: u64 = (((((v809 >> 3) & 0x7fff)) << 2) | v3473);
+            if !((v771) && (v771)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v804 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v804 >= 1) && (v774 >= 0) && (v774 <= 7) && (v3473 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v804 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v774 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v774 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v3473 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1c0000000000000) | (((v804 - 1) as u64) << 54);
             t[1] = (t[1] & !0xe00000000000000) | (((v774 - 0) as u64) << 57);
             t[0] = (t[0] & !0x3fffe0000) | (v805 << 17);
@@ -1082,7 +1107,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v815: u64 = (s[0] >> 17) & 0x1ffff;
             let v823: i64 = (v815 & 0x3) as i64;
             let v826: bool = 1i64 <= v823;
-            if !((v826)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v826)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         24 => 'b: {
@@ -1091,8 +1116,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v826: bool = 1i64 <= v823;
             let v833: u64 = (s[3] >> 3) & 0x7;
             let v835: u64 = v833 | 0x1u64;
-            let v836: u64 = ((v815 >> 7) << 2) | ((v815 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v826) && (v826)) { break 'b (1 << 2) | OVERFLOW; }
+            let v836: u64 = (((v815 >> 7) << 2) | (v815 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v826) && (v826)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x38) | (v835 << 3);
             t[0] = (t[0] & !0x3fffe0000) | (v836 << 17);
             (1 << 2) | BUILT
@@ -1101,15 +1126,15 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v863: u64 = (s[0] >> 17) & 0x1ffff;
             let v871: i64 = (v863 & 0x3) as i64;
             let v874: bool = 1i64 <= v871;
-            if !((v874)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v874)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         26 => 'b: {
             let v863: u64 = (s[0] >> 17) & 0x1ffff;
             let v871: i64 = (v863 & 0x3) as i64;
             let v874: bool = 1i64 <= v871;
-            let v898: u64 = ((v863 >> 7) << 2) | ((v863 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v874) && (v874)) { break 'b (1 << 2) | OVERFLOW; }
+            let v898: u64 = (((v863 >> 7) << 2) | (v863 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v874) && (v874)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0xe00000000000000) | (0u64 << 57);
             t[0] = (t[0] & !0x3fffe0000) | (v898 << 17);
             (1 << 2) | BUILT
@@ -1118,7 +1143,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v916: u64 = (s[2] >> 17) & 0x1ffff;
             let v918: i64 = (v916 & 0x3) as i64;
             let v921: bool = 1i64 <= v918;
-            if !((v921)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v921)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         28 => 'b: {
@@ -1135,16 +1160,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v952: i64 = v924.wrapping_add(1i64);
             let v953: i64 = v948.wrapping_add(1i64);
             let v954: i64 = if v951 { v952 } else { v953 };
-            let v955: u64 = ((v916 >> 7) << 2) | ((v916 & 0x3).wrapping_sub(1) & 0x3);
+            let v955: u64 = (((v916 >> 7) << 2) | (v916 & 0x3).wrapping_sub(1) & 0x3);
             let v956: u64 = v914 & 0x3;
-            let v957: u64 = (((v914 >> 2) & 0x7fff) << 3) | v956;
+            let v957: u64 = (((((v914 >> 2) & 0x7fff)) << 3) | v956);
             let v958: u64 = v957 & 0x7;
-            let v959: u64 = (((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v958) as u32)) | (v958 + 1)) & 0x7fffff;
+            let v959: u64 = ((((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v958) as u32))) | (v958 + 1)) & 0x7fffff);
             let v4518: u64 = v959 & 0x7;
-            let v4519: u64 = (((v959 >> 3) & 0x7fff) << 2) | v4518;
-            if !((v921) && (v921)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4519: u64 = (((((v959 >> 3) & 0x7fff)) << 2) | v4518);
+            if !((v921) && (v921)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v954 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v954 >= 1) && (v924 >= 0) && (v924 <= 7) && (v4518 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v954 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v924 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v924 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v4518 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1c0000000000000) | (((v954 - 1) as u64) << 54);
             t[2] = (t[2] & !0x38000000000000) | (((v924 - 0) as u64) << 51);
             t[1] = (t[1] & !0x7fffc00000000) | (v4519 << 34);
@@ -1155,7 +1183,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v971: u64 = (s[2] >> 17) & 0x1ffff;
             let v973: i64 = (v971 & 0x3) as i64;
             let v976: bool = 1i64 <= v973;
-            if !((v976)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v976)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         30 => 'b: {
@@ -1164,8 +1192,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v976: bool = 1i64 <= v973;
             let v983: u64 = (s[3] >> 3) & 0x7;
             let v985: u64 = v983 | 0x4u64;
-            let v986: u64 = ((v971 >> 7) << 2) | ((v971 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v976) && (v976)) { break 'b (1 << 2) | OVERFLOW; }
+            let v986: u64 = (((v971 >> 7) << 2) | (v971 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v976) && (v976)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x38) | (v985 << 3);
             t[2] = (t[2] & !0x3fffe0000) | (v986 << 17);
             (1 << 2) | BUILT
@@ -1174,15 +1202,15 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1019: u64 = (s[2] >> 17) & 0x1ffff;
             let v1021: i64 = (v1019 & 0x3) as i64;
             let v1024: bool = 1i64 <= v1021;
-            if !((v1024)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1024)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         32 => 'b: {
             let v1019: u64 = (s[2] >> 17) & 0x1ffff;
             let v1021: i64 = (v1019 & 0x3) as i64;
             let v1024: bool = 1i64 <= v1021;
-            let v1048: u64 = ((v1019 >> 7) << 2) | ((v1019 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1024) && (v1024)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1048: u64 = (((v1019 >> 7) << 2) | (v1019 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1024) && (v1024)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x38000000000000) | (0u64 << 51);
             t[2] = (t[2] & !0x3fffe0000) | (v1048 << 17);
             (1 << 2) | BUILT
@@ -1191,7 +1219,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1061: u64 = (s[0] >> 34) & 0x1ffff;
             let v1068: i64 = (v1061 & 0x3) as i64;
             let v1071: bool = 1i64 <= v1068;
-            if !((v1071)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1071)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         34 => 'b: {
@@ -1208,16 +1236,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1102: i64 = v1074.wrapping_add(1i64);
             let v1103: i64 = v1100.wrapping_add(1i64);
             let v1104: i64 = if v1101 { v1102 } else { v1103 };
-            let v1105: u64 = ((v1061 >> 7) << 2) | ((v1061 & 0x3).wrapping_sub(1) & 0x3);
+            let v1105: u64 = (((v1061 >> 7) << 2) | (v1061 & 0x3).wrapping_sub(1) & 0x3);
             let v1106: u64 = v1065 & 0x3;
-            let v1107: u64 = (((v1065 >> 2) & 0x7fff) << 3) | v1106;
+            let v1107: u64 = (((((v1065 >> 2) & 0x7fff)) << 3) | v1106);
             let v1108: u64 = v1107 & 0x7;
-            let v1109: u64 = (((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1108) as u32)) | (v1108 + 1)) & 0x7fffff;
+            let v1109: u64 = ((((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1108) as u32))) | (v1108 + 1)) & 0x7fffff);
             let v5563: u64 = v1109 & 0x7;
-            let v5564: u64 = (((v1109 >> 3) & 0x7fff) << 2) | v5563;
-            if !((v1071) && (v1071)) { break 'b (1 << 2) | OVERFLOW; }
+            let v5564: u64 = (((((v1109 >> 3) & 0x7fff)) << 2) | v5563);
+            if !((v1071) && (v1071)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v1104 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v1104 >= 1) && (v1074 >= 0) && (v1074 <= 7) && (v5563 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v1104 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1074 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1074 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v5563 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xe00000000000000) | (((v1104 - 1) as u64) << 57);
             t[2] = (t[2] & !0x1c0000000000000) | (((v1074 - 0) as u64) << 54);
             t[0] = (t[0] & !0x7fffc00000000) | (v1105 << 34);
@@ -1228,7 +1259,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1116: u64 = (s[0] >> 34) & 0x1ffff;
             let v1123: i64 = (v1116 & 0x3) as i64;
             let v1126: bool = 1i64 <= v1123;
-            if !((v1126)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1126)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         36 => 'b: {
@@ -1237,8 +1268,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1126: bool = 1i64 <= v1123;
             let v1134: u64 = (s[3] >> 6) & 0x7;
             let v1135: u64 = v1134 | 0x1u64;
-            let v1136: u64 = ((v1116 >> 7) << 2) | ((v1116 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1126) && (v1126)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1136: u64 = (((v1116 >> 7) << 2) | (v1116 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1126) && (v1126)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x1c0) | (v1135 << 6);
             t[0] = (t[0] & !0x7fffc00000000) | (v1136 << 34);
             (1 << 2) | BUILT
@@ -1247,15 +1278,15 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1164: u64 = (s[0] >> 34) & 0x1ffff;
             let v1171: i64 = (v1164 & 0x3) as i64;
             let v1174: bool = 1i64 <= v1171;
-            if !((v1174)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1174)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         38 => 'b: {
             let v1164: u64 = (s[0] >> 34) & 0x1ffff;
             let v1171: i64 = (v1164 & 0x3) as i64;
             let v1174: bool = 1i64 <= v1171;
-            let v1198: u64 = ((v1164 >> 7) << 2) | ((v1164 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1174) && (v1174)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1198: u64 = (((v1164 >> 7) << 2) | (v1164 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1174) && (v1174)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x1c0000000000000) | (0u64 << 54);
             t[0] = (t[0] & !0x7fffc00000000) | (v1198 << 34);
             (1 << 2) | BUILT
@@ -1264,7 +1295,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1214: u64 = (s[1] >> 34) & 0x1ffff;
             let v1218: i64 = (v1214 & 0x3) as i64;
             let v1221: bool = 1i64 <= v1218;
-            if !((v1221)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1221)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         40 => 'b: {
@@ -1281,16 +1312,19 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1252: i64 = v1224.wrapping_add(1i64);
             let v1253: i64 = v1250.wrapping_add(1i64);
             let v1254: i64 = if v1251 { v1252 } else { v1253 };
-            let v1255: u64 = ((v1214 >> 7) << 2) | ((v1214 & 0x3).wrapping_sub(1) & 0x3);
+            let v1255: u64 = (((v1214 >> 7) << 2) | (v1214 & 0x3).wrapping_sub(1) & 0x3);
             let v1256: u64 = v1216 & 0x3;
-            let v1257: u64 = (((v1216 >> 2) & 0x7fff) << 3) | v1256;
+            let v1257: u64 = (((((v1216 >> 2) & 0x7fff)) << 3) | v1256);
             let v1258: u64 = v1257 & 0x7;
-            let v1259: u64 = (((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1258) as u32)) | (v1258 + 1)) & 0x7fffff;
+            let v1259: u64 = ((((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1258) as u32))) | (v1258 + 1)) & 0x7fffff);
             let v6608: u64 = v1259 & 0x7;
-            let v6609: u64 = (((v1259 >> 3) & 0x7fff) << 2) | v6608;
-            if !((v1221) && (v1221)) { break 'b (1 << 2) | OVERFLOW; }
+            let v6609: u64 = (((((v1259 >> 3) & 0x7fff)) << 2) | v6608);
+            if !((v1221) && (v1221)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v1254 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v1254 >= 1) && (v1224 >= 0) && (v1224 <= 7) && (v6608 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v1254 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1224 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1224 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v6608 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xe00000000000000) | (((v1254 - 1) as u64) << 57);
             t[2] = (t[2] & !0xe00000000000000) | (((v1224 - 0) as u64) << 57);
             t[1] = (t[1] & !0x7fffc00000000) | (v1255 << 34);
@@ -1301,7 +1335,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1269: u64 = (s[1] >> 34) & 0x1ffff;
             let v1273: i64 = (v1269 & 0x3) as i64;
             let v1276: bool = 1i64 <= v1273;
-            if !((v1276)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1276)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         42 => 'b: {
@@ -1310,8 +1344,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1276: bool = 1i64 <= v1273;
             let v1284: u64 = (s[3] >> 6) & 0x7;
             let v1285: u64 = v1284 | 0x2u64;
-            let v1286: u64 = ((v1269 >> 7) << 2) | ((v1269 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1276) && (v1276)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1286: u64 = (((v1269 >> 7) << 2) | (v1269 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1276) && (v1276)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x1c0) | (v1285 << 6);
             t[1] = (t[1] & !0x7fffc00000000) | (v1286 << 34);
             (1 << 2) | BUILT
@@ -1320,15 +1354,15 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1317: u64 = (s[1] >> 34) & 0x1ffff;
             let v1321: i64 = (v1317 & 0x3) as i64;
             let v1324: bool = 1i64 <= v1321;
-            if !((v1324)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1324)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         44 => 'b: {
             let v1317: u64 = (s[1] >> 34) & 0x1ffff;
             let v1321: i64 = (v1317 & 0x3) as i64;
             let v1324: bool = 1i64 <= v1321;
-            let v1348: u64 = ((v1317 >> 7) << 2) | ((v1317 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1324) && (v1324)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1348: u64 = (((v1317 >> 7) << 2) | (v1317 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1324) && (v1324)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0xe00000000000000) | (0u64 << 57);
             t[1] = (t[1] & !0x7fffc00000000) | (v1348 << 34);
             (1 << 2) | BUILT
@@ -1396,11 +1430,11 @@ fn pruned_10(s: &State, it: &[u64]) -> u32 {
     let v502: i64 = v474.wrapping_add(1i64);
     let v503: i64 = v496.wrapping_add(1i64);
     let v504: i64 = if v501 { v502 } else { v503 };
-    let v505: u64 = ((v462 >> 7) << 2) | ((v462 & 0x3).wrapping_sub(1) & 0x3);
+    let v505: u64 = (((v462 >> 7) << 2) | (v462 & 0x3).wrapping_sub(1) & 0x3);
     let v506: u64 = v460 & 0x3;
-    let v507: u64 = (((v460 >> 2) & 0x7fff) << 3) | v506;
+    let v507: u64 = (((((v460 >> 2) & 0x7fff)) << 3) | v506);
     let v508: u64 = v507 & 0x7;
-    let v509: u64 = (((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v508) as u32)) | (v508 + 1)) & 0x7fffff;
+    let v509: u64 = ((((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v508) as u32))) | (v508 + 1)) & 0x7fffff);
     let v513: u64 = (s[3] >> 9) & 0x7;
     let v1385: bool = (v504 >= 1) & (v504 <= 7);
     let v1386: bool = (v498 >= 1) & (v498 <= 7);
@@ -2489,11 +2523,11 @@ fn pruned_16(s: &State, it: &[u64]) -> u32 {
     let v652: i64 = v624.wrapping_add(1i64);
     let v653: i64 = v646.wrapping_add(1i64);
     let v654: i64 = if v651 { v652 } else { v653 };
-    let v655: u64 = ((v615 >> 7) << 2) | ((v615 & 0x3).wrapping_sub(1) & 0x3);
+    let v655: u64 = (((v615 >> 7) << 2) | (v615 & 0x3).wrapping_sub(1) & 0x3);
     let v656: u64 = v611 & 0x3;
-    let v657: u64 = (((v611 >> 2) & 0x7fff) << 3) | v656;
+    let v657: u64 = (((((v611 >> 2) & 0x7fff)) << 3) | v656);
     let v658: u64 = v657 & 0x7;
-    let v659: u64 = (((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v658) as u32)) | (v658 + 1)) & 0x7fffff;
+    let v659: u64 = ((((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v658) as u32))) | (v658 + 1)) & 0x7fffff);
     let v663: u64 = (s[3] >> 9) & 0x7;
     let v2430: bool = (v654 >= 1) & (v654 <= 7);
     let v2431: bool = (v648 >= 1) & (v648 <= 7);
@@ -3582,11 +3616,11 @@ fn pruned_22(s: &State, it: &[u64]) -> u32 {
     let v802: i64 = v774.wrapping_add(1i64);
     let v803: i64 = v798.wrapping_add(1i64);
     let v804: i64 = if v801 { v802 } else { v803 };
-    let v805: u64 = ((v760 >> 7) << 2) | ((v760 & 0x3).wrapping_sub(1) & 0x3);
+    let v805: u64 = (((v760 >> 7) << 2) | (v760 & 0x3).wrapping_sub(1) & 0x3);
     let v806: u64 = v762 & 0x3;
-    let v807: u64 = (((v762 >> 2) & 0x7fff) << 3) | v806;
+    let v807: u64 = (((((v762 >> 2) & 0x7fff)) << 3) | v806);
     let v808: u64 = v807 & 0x7;
-    let v809: u64 = (((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v808) as u32)) | (v808 + 1)) & 0x7fffff;
+    let v809: u64 = ((((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v808) as u32))) | (v808 + 1)) & 0x7fffff);
     let v813: u64 = (s[3] >> 9) & 0x7;
     let v3475: bool = (v796 >= 1) & (v796 <= 7);
     let v3476: bool = (v804 >= 1) & (v804 <= 7);
@@ -4675,11 +4709,11 @@ fn pruned_28(s: &State, it: &[u64]) -> u32 {
     let v952: i64 = v924.wrapping_add(1i64);
     let v953: i64 = v948.wrapping_add(1i64);
     let v954: i64 = if v951 { v952 } else { v953 };
-    let v955: u64 = ((v916 >> 7) << 2) | ((v916 & 0x3).wrapping_sub(1) & 0x3);
+    let v955: u64 = (((v916 >> 7) << 2) | (v916 & 0x3).wrapping_sub(1) & 0x3);
     let v956: u64 = v914 & 0x3;
-    let v957: u64 = (((v914 >> 2) & 0x7fff) << 3) | v956;
+    let v957: u64 = (((((v914 >> 2) & 0x7fff)) << 3) | v956);
     let v958: u64 = v957 & 0x7;
-    let v959: u64 = (((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v958) as u32)) | (v958 + 1)) & 0x7fffff;
+    let v959: u64 = ((((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v958) as u32))) | (v958 + 1)) & 0x7fffff);
     let v963: u64 = (s[3] >> 9) & 0x7;
     let v4520: bool = (v946 >= 1) & (v946 <= 7);
     let v4521: bool = (v954 >= 1) & (v954 <= 7);
@@ -5768,11 +5802,11 @@ fn pruned_34(s: &State, it: &[u64]) -> u32 {
     let v1102: i64 = v1074.wrapping_add(1i64);
     let v1103: i64 = v1100.wrapping_add(1i64);
     let v1104: i64 = if v1101 { v1102 } else { v1103 };
-    let v1105: u64 = ((v1061 >> 7) << 2) | ((v1061 & 0x3).wrapping_sub(1) & 0x3);
+    let v1105: u64 = (((v1061 >> 7) << 2) | (v1061 & 0x3).wrapping_sub(1) & 0x3);
     let v1106: u64 = v1065 & 0x3;
-    let v1107: u64 = (((v1065 >> 2) & 0x7fff) << 3) | v1106;
+    let v1107: u64 = (((((v1065 >> 2) & 0x7fff)) << 3) | v1106);
     let v1108: u64 = v1107 & 0x7;
-    let v1109: u64 = (((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1108) as u32)) | (v1108 + 1)) & 0x7fffff;
+    let v1109: u64 = ((((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1108) as u32))) | (v1108 + 1)) & 0x7fffff);
     let v1113: u64 = (s[3] >> 9) & 0x7;
     let v5565: bool = (v1096 >= 1) & (v1096 <= 7);
     let v5566: bool = (v1098 >= 1) & (v1098 <= 7);
@@ -6861,11 +6895,11 @@ fn pruned_40(s: &State, it: &[u64]) -> u32 {
     let v1252: i64 = v1224.wrapping_add(1i64);
     let v1253: i64 = v1250.wrapping_add(1i64);
     let v1254: i64 = if v1251 { v1252 } else { v1253 };
-    let v1255: u64 = ((v1214 >> 7) << 2) | ((v1214 & 0x3).wrapping_sub(1) & 0x3);
+    let v1255: u64 = (((v1214 >> 7) << 2) | (v1214 & 0x3).wrapping_sub(1) & 0x3);
     let v1256: u64 = v1216 & 0x3;
-    let v1257: u64 = (((v1216 >> 2) & 0x7fff) << 3) | v1256;
+    let v1257: u64 = (((((v1216 >> 2) & 0x7fff)) << 3) | v1256);
     let v1258: u64 = v1257 & 0x7;
-    let v1259: u64 = (((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1258) as u32)) | (v1258 + 1)) & 0x7fffff;
+    let v1259: u64 = ((((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1258) as u32))) | (v1258 + 1)) & 0x7fffff);
     let v1263: u64 = (s[3] >> 9) & 0x7;
     let v6610: bool = (v1246 >= 1) & (v1246 <= 7);
     let v6611: bool = (v1248 >= 1) & (v1248 <= 7);
@@ -7970,18 +8004,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v26: u64 = (s[0] >> 17) & 0x1ffff;
             let v27: u64 = (s[0] >> 34) & 0x1ffff;
             let v34: u64 = v26 & 0x3;
-            let v35: u64 = (((v26 >> 2) & 0x7fff) << 3) | v34;
+            let v35: u64 = (((((v26 >> 2) & 0x7fff)) << 3) | v34);
             let v36: u64 = v35 & 0x7;
-            let v37: u64 = (((v35 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v36) as u32)) | (v36 + 1)) & 0x7fffff;
+            let v37: u64 = ((((v35 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v36) as u32))) | (v36 + 1)) & 0x7fffff);
             let v38: u64 = v27 & 0x3;
-            let v39: u64 = (((v27 >> 2) & 0x7fff) << 3) | v38;
+            let v39: u64 = (((((v27 >> 2) & 0x7fff)) << 3) | v38);
             let v40: u64 = v39 & 0x7;
-            let v41: u64 = (((v39 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v40) as u32)) | (v40 + 1)) & 0x7fffff;
+            let v41: u64 = ((((v39 & !0x7) | (((((v20 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v40) as u32))) | (v40 + 1)) & 0x7fffff);
             let v1359: u64 = v37 & 0x7;
-            let v1360: u64 = (((v37 >> 3) & 0x7fff) << 2) | v1359;
+            let v1360: u64 = (((((v37 >> 3) & 0x7fff)) << 2) | v1359);
             let v1361: u64 = v41 & 0x7;
-            let v1362: u64 = (((v41 >> 3) & 0x7fff) << 2) | v1361;
-            if !((v20 >= 0) && (v20 <= 7) && (v1359 <= 3) && (v1361 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1362: u64 = (((((v41 >> 3) & 0x7fff)) << 2) | v1361);
+            if !(v20 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v20 <= 7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1359 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1361 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x7000000000000000) | (((v20 - 0) as u64) << 60);
             t[3] = (t[3] & !0x7) | (0x1u64 << 0);
             t[0] = (t[0] & !0x3fffe0000) | (v1360 << 17);
@@ -8060,18 +8097,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v109: u64 = (s[0] >> 17) & 0x1ffff;
             let v110: u64 = (s[0] >> 34) & 0x1ffff;
             let v117: u64 = v109 & 0x3;
-            let v118: u64 = (((v109 >> 2) & 0x7fff) << 3) | v117;
+            let v118: u64 = (((((v109 >> 2) & 0x7fff)) << 3) | v117);
             let v119: u64 = v118 & 0x7;
-            let v120: u64 = (((v118 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v119) as u32)) | (v119 + 1)) & 0x7fffff;
+            let v120: u64 = ((((v118 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v119) as u32))) | (v119 + 1)) & 0x7fffff);
             let v121: u64 = v110 & 0x3;
-            let v122: u64 = (((v110 >> 2) & 0x7fff) << 3) | v121;
+            let v122: u64 = (((((v110 >> 2) & 0x7fff)) << 3) | v121);
             let v123: u64 = v122 & 0x7;
-            let v124: u64 = (((v122 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v123) as u32)) | (v123 + 1)) & 0x7fffff;
+            let v124: u64 = ((((v122 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v123) as u32))) | (v123 + 1)) & 0x7fffff);
             let v1363: u64 = v120 & 0x7;
-            let v1364: u64 = (((v120 >> 3) & 0x7fff) << 2) | v1363;
+            let v1364: u64 = (((((v120 >> 3) & 0x7fff)) << 2) | v1363);
             let v1365: u64 = v124 & 0x7;
-            let v1366: u64 = (((v124 >> 3) & 0x7fff) << 2) | v1365;
-            if !((v1363 <= 3) && (v1365 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1366: u64 = (((((v124 >> 3) & 0x7fff)) << 2) | v1365);
+            if !(v1363 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1365 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x7000000000000000) | (0u64 << 60);
             t[3] = (t[3] & !0x7) | (0x0u64 << 0);
             t[0] = (t[0] & !0x3fffe0000) | (v1364 << 17);
@@ -8103,18 +8141,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v180: u64 = (s[1] >> 0) & 0x1ffff;
             let v182: u64 = (s[1] >> 34) & 0x1ffff;
             let v186: u64 = v180 & 0x3;
-            let v187: u64 = (((v180 >> 2) & 0x7fff) << 3) | v186;
+            let v187: u64 = (((((v180 >> 2) & 0x7fff)) << 3) | v186);
             let v188: u64 = v187 & 0x7;
-            let v189: u64 = (((v187 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v188) as u32)) | (v188 + 1)) & 0x7fffff;
+            let v189: u64 = ((((v187 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v188) as u32))) | (v188 + 1)) & 0x7fffff);
             let v190: u64 = v182 & 0x3;
-            let v191: u64 = (((v182 >> 2) & 0x7fff) << 3) | v190;
+            let v191: u64 = (((((v182 >> 2) & 0x7fff)) << 3) | v190);
             let v192: u64 = v191 & 0x7;
-            let v193: u64 = (((v191 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v192) as u32)) | (v192 + 1)) & 0x7fffff;
+            let v193: u64 = ((((v191 & !0x7) | (((((v174 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v192) as u32))) | (v192 + 1)) & 0x7fffff);
             let v1367: u64 = v189 & 0x7;
-            let v1368: u64 = (((v189 >> 3) & 0x7fff) << 2) | v1367;
+            let v1368: u64 = (((((v189 >> 3) & 0x7fff)) << 2) | v1367);
             let v1369: u64 = v193 & 0x7;
-            let v1370: u64 = (((v193 >> 3) & 0x7fff) << 2) | v1369;
-            if !((v174 >= 0) && (v174 <= 7) && (v1367 <= 3) && (v1369 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1370: u64 = (((((v193 >> 3) & 0x7fff)) << 2) | v1369);
+            if !(v174 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v174 <= 7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1367 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1369 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x7000000000000000) | (((v174 - 0) as u64) << 60);
             t[3] = (t[3] & !0x38) | (0x2u64 << 3);
             t[1] = (t[1] & !0x1ffff) | (v1368 << 0);
@@ -8194,18 +8235,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v264: u64 = (s[1] >> 0) & 0x1ffff;
             let v266: u64 = (s[1] >> 34) & 0x1ffff;
             let v270: u64 = v264 & 0x3;
-            let v271: u64 = (((v264 >> 2) & 0x7fff) << 3) | v270;
+            let v271: u64 = (((((v264 >> 2) & 0x7fff)) << 3) | v270);
             let v272: u64 = v271 & 0x7;
-            let v273: u64 = (((v271 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v272) as u32)) | (v272 + 1)) & 0x7fffff;
+            let v273: u64 = ((((v271 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v272) as u32))) | (v272 + 1)) & 0x7fffff);
             let v274: u64 = v266 & 0x3;
-            let v275: u64 = (((v266 >> 2) & 0x7fff) << 3) | v274;
+            let v275: u64 = (((((v266 >> 2) & 0x7fff)) << 3) | v274);
             let v276: u64 = v275 & 0x7;
-            let v277: u64 = (((v275 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v276) as u32)) | (v276 + 1)) & 0x7fffff;
+            let v277: u64 = ((((v275 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v276) as u32))) | (v276 + 1)) & 0x7fffff);
             let v1371: u64 = v273 & 0x7;
-            let v1372: u64 = (((v273 >> 3) & 0x7fff) << 2) | v1371;
+            let v1372: u64 = (((((v273 >> 3) & 0x7fff)) << 2) | v1371);
             let v1373: u64 = v277 & 0x7;
-            let v1374: u64 = (((v277 >> 3) & 0x7fff) << 2) | v1373;
-            if !((v1371 <= 3) && (v1373 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1374: u64 = (((((v277 >> 3) & 0x7fff)) << 2) | v1373);
+            if !(v1371 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1373 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x7000000000000000) | (0u64 << 60);
             t[3] = (t[3] & !0x38) | (0x0u64 << 3);
             t[1] = (t[1] & !0x1ffff) | (v1372 << 0);
@@ -8237,18 +8279,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v336: u64 = (s[2] >> 0) & 0x1ffff;
             let v337: u64 = (s[2] >> 17) & 0x1ffff;
             let v339: u64 = v336 & 0x3;
-            let v340: u64 = (((v336 >> 2) & 0x7fff) << 3) | v339;
+            let v340: u64 = (((((v336 >> 2) & 0x7fff)) << 3) | v339);
             let v341: u64 = v340 & 0x7;
-            let v342: u64 = (((v340 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v341) as u32)) | (v341 + 1)) & 0x7fffff;
+            let v342: u64 = ((((v340 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v341) as u32))) | (v341 + 1)) & 0x7fffff);
             let v343: u64 = v337 & 0x3;
-            let v344: u64 = (((v337 >> 2) & 0x7fff) << 3) | v343;
+            let v344: u64 = (((((v337 >> 2) & 0x7fff)) << 3) | v343);
             let v345: u64 = v344 & 0x7;
-            let v346: u64 = (((v344 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl((3 + 5 * v345) as u32)) | (v345 + 1)) & 0x7fffff;
+            let v346: u64 = ((((v344 & !0x7) | (((((v329 - 0) as u64) << 0) | (2u64 << 3))).wrapping_shl(((3 + 5 * v345) as u32))) | (v345 + 1)) & 0x7fffff);
             let v1375: u64 = v342 & 0x7;
-            let v1376: u64 = (((v342 >> 3) & 0x7fff) << 2) | v1375;
+            let v1376: u64 = (((((v342 >> 3) & 0x7fff)) << 2) | v1375);
             let v1377: u64 = v346 & 0x7;
-            let v1378: u64 = (((v346 >> 3) & 0x7fff) << 2) | v1377;
-            if !((v329 >= 0) && (v329 <= 7) && (v1375 <= 3) && (v1377 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1378: u64 = (((((v346 >> 3) & 0x7fff)) << 2) | v1377);
+            if !(v329 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v329 <= 7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1375 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1377 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x7000000000000000) | (((v329 - 0) as u64) << 60);
             t[3] = (t[3] & !0x1c0) | (0x4u64 << 6);
             t[2] = (t[2] & !0x1ffff) | (v1376 << 0);
@@ -8329,18 +8374,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v421: u64 = (s[2] >> 0) & 0x1ffff;
             let v422: u64 = (s[2] >> 17) & 0x1ffff;
             let v424: u64 = v421 & 0x3;
-            let v425: u64 = (((v421 >> 2) & 0x7fff) << 3) | v424;
+            let v425: u64 = (((((v421 >> 2) & 0x7fff)) << 3) | v424);
             let v426: u64 = v425 & 0x7;
-            let v427: u64 = (((v425 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v426) as u32)) | (v426 + 1)) & 0x7fffff;
+            let v427: u64 = ((((v425 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v426) as u32))) | (v426 + 1)) & 0x7fffff);
             let v428: u64 = v422 & 0x3;
-            let v429: u64 = (((v422 >> 2) & 0x7fff) << 3) | v428;
+            let v429: u64 = (((((v422 >> 2) & 0x7fff)) << 3) | v428);
             let v430: u64 = v429 & 0x7;
-            let v431: u64 = (((v429 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl((3 + 5 * v430) as u32)) | (v430 + 1)) & 0x7fffff;
+            let v431: u64 = ((((v429 & !0x7) | (((0u64 << 0) | (1u64 << 3))).wrapping_shl(((3 + 5 * v430) as u32))) | (v430 + 1)) & 0x7fffff);
             let v1379: u64 = v427 & 0x7;
-            let v1380: u64 = (((v427 >> 3) & 0x7fff) << 2) | v1379;
+            let v1380: u64 = (((((v427 >> 3) & 0x7fff)) << 2) | v1379);
             let v1381: u64 = v431 & 0x7;
-            let v1382: u64 = (((v431 >> 3) & 0x7fff) << 2) | v1381;
-            if !((v1379 <= 3) && (v1381 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1382: u64 = (((((v431 >> 3) & 0x7fff)) << 2) | v1381);
+            if !(v1379 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1381 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x7000000000000000) | (0u64 << 60);
             t[3] = (t[3] & !0x1c0) | (0x0u64 << 6);
             t[2] = (t[2] & !0x1ffff) | (v1380 << 0);
@@ -8370,7 +8416,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v462: u64 = (s[1] >> 0) & 0x1ffff;
             let v468: i64 = (v462 & 0x3) as i64;
             let v471: bool = 1i64 <= v468;
-            if !((v471)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v471)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8405,16 +8451,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v502: i64 = v474.wrapping_add(1i64);
             let v503: i64 = v496.wrapping_add(1i64);
             let v504: i64 = if v501 { v502 } else { v503 };
-            let v505: u64 = ((v462 >> 7) << 2) | ((v462 & 0x3).wrapping_sub(1) & 0x3);
+            let v505: u64 = (((v462 >> 7) << 2) | (v462 & 0x3).wrapping_sub(1) & 0x3);
             let v506: u64 = v460 & 0x3;
-            let v507: u64 = (((v460 >> 2) & 0x7fff) << 3) | v506;
+            let v507: u64 = (((((v460 >> 2) & 0x7fff)) << 3) | v506);
             let v508: u64 = v507 & 0x7;
-            let v509: u64 = (((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v508) as u32)) | (v508 + 1)) & 0x7fffff;
+            let v509: u64 = ((((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v508) as u32))) | (v508 + 1)) & 0x7fffff);
             let v1383: u64 = v509 & 0x7;
-            let v1384: u64 = (((v509 >> 3) & 0x7fff) << 2) | v1383;
-            if !((v471) && (v471)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1384: u64 = (((((v509 >> 3) & 0x7fff)) << 2) | v1383);
+            if !((v471) && (v471)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v504 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v504 >= 1) && (v474 >= 0) && (v474 <= 7) && (v1383 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v504 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v474 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v474 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1383 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x38000000000000) | (((v504 - 1) as u64) << 51);
             t[1] = (t[1] & !0x38000000000000) | (((v474 - 0) as u64) << 51);
             t[0] = (t[0] & !0x3fffe0000) | (v1384 << 17);
@@ -8452,7 +8501,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v517: u64 = (s[1] >> 0) & 0x1ffff;
             let v523: i64 = (v517 & 0x3) as i64;
             let v526: bool = 1i64 <= v523;
-            if !((v526)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v526)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8479,8 +8528,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v526: bool = 1i64 <= v523;
             let v532: u64 = (s[3] >> 0) & 0x7;
             let v535: u64 = v532 | 0x2u64;
-            let v536: u64 = ((v517 >> 7) << 2) | ((v517 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v526) && (v526)) { break 'b (1 << 2) | OVERFLOW; }
+            let v536: u64 = (((v517 >> 7) << 2) | (v517 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v526) && (v526)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x7) | (v535 << 0);
             t[1] = (t[1] & !0x1ffff) | (v536 << 0);
             (1 << 2) | BUILT
@@ -8507,7 +8556,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v565: u64 = (s[1] >> 0) & 0x1ffff;
             let v571: i64 = (v565 & 0x3) as i64;
             let v574: bool = 1i64 <= v571;
-            if !((v574)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v574)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8532,8 +8581,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v565: u64 = (s[1] >> 0) & 0x1ffff;
             let v571: i64 = (v565 & 0x3) as i64;
             let v574: bool = 1i64 <= v571;
-            let v598: u64 = ((v565 >> 7) << 2) | ((v565 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v574) && (v574)) { break 'b (1 << 2) | OVERFLOW; }
+            let v598: u64 = (((v565 >> 7) << 2) | (v565 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v574) && (v574)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x38000000000000) | (0u64 << 51);
             t[1] = (t[1] & !0x1ffff) | (v598 << 0);
             (1 << 2) | BUILT
@@ -8560,7 +8609,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v615: u64 = (s[2] >> 0) & 0x1ffff;
             let v618: i64 = (v615 & 0x3) as i64;
             let v621: bool = 1i64 <= v618;
-            if !((v621)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v621)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8595,16 +8644,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v652: i64 = v624.wrapping_add(1i64);
             let v653: i64 = v646.wrapping_add(1i64);
             let v654: i64 = if v651 { v652 } else { v653 };
-            let v655: u64 = ((v615 >> 7) << 2) | ((v615 & 0x3).wrapping_sub(1) & 0x3);
+            let v655: u64 = (((v615 >> 7) << 2) | (v615 & 0x3).wrapping_sub(1) & 0x3);
             let v656: u64 = v611 & 0x3;
-            let v657: u64 = (((v611 >> 2) & 0x7fff) << 3) | v656;
+            let v657: u64 = (((((v611 >> 2) & 0x7fff)) << 3) | v656);
             let v658: u64 = v657 & 0x7;
-            let v659: u64 = (((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v658) as u32)) | (v658 + 1)) & 0x7fffff;
+            let v659: u64 = ((((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v658) as u32))) | (v658 + 1)) & 0x7fffff);
             let v2428: u64 = v659 & 0x7;
-            let v2429: u64 = (((v659 >> 3) & 0x7fff) << 2) | v2428;
-            if !((v621) && (v621)) { break 'b (1 << 2) | OVERFLOW; }
+            let v2429: u64 = (((((v659 >> 3) & 0x7fff)) << 2) | v2428);
+            if !((v621) && (v621)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v654 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v654 >= 1) && (v624 >= 0) && (v624 <= 7) && (v2428 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v654 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v624 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v624 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v2428 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x38000000000000) | (((v654 - 1) as u64) << 51);
             t[1] = (t[1] & !0x1c0000000000000) | (((v624 - 0) as u64) << 54);
             t[0] = (t[0] & !0x7fffc00000000) | (v2429 << 34);
@@ -8642,7 +8694,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v670: u64 = (s[2] >> 0) & 0x1ffff;
             let v673: i64 = (v670 & 0x3) as i64;
             let v676: bool = 1i64 <= v673;
-            if !((v676)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v676)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8669,8 +8721,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v676: bool = 1i64 <= v673;
             let v682: u64 = (s[3] >> 0) & 0x7;
             let v685: u64 = v682 | 0x4u64;
-            let v686: u64 = ((v670 >> 7) << 2) | ((v670 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v676) && (v676)) { break 'b (1 << 2) | OVERFLOW; }
+            let v686: u64 = (((v670 >> 7) << 2) | (v670 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v676) && (v676)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x7) | (v685 << 0);
             t[2] = (t[2] & !0x1ffff) | (v686 << 0);
             (1 << 2) | BUILT
@@ -8697,7 +8749,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v718: u64 = (s[2] >> 0) & 0x1ffff;
             let v721: i64 = (v718 & 0x3) as i64;
             let v724: bool = 1i64 <= v721;
-            if !((v724)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v724)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8722,8 +8774,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v718: u64 = (s[2] >> 0) & 0x1ffff;
             let v721: i64 = (v718 & 0x3) as i64;
             let v724: bool = 1i64 <= v721;
-            let v748: u64 = ((v718 >> 7) << 2) | ((v718 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v724) && (v724)) { break 'b (1 << 2) | OVERFLOW; }
+            let v748: u64 = (((v718 >> 7) << 2) | (v718 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v724) && (v724)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0x1c0000000000000) | (0u64 << 54);
             t[2] = (t[2] & !0x1ffff) | (v748 << 0);
             (1 << 2) | BUILT
@@ -8750,7 +8802,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v760: u64 = (s[0] >> 17) & 0x1ffff;
             let v768: i64 = (v760 & 0x3) as i64;
             let v771: bool = 1i64 <= v768;
-            if !((v771)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v771)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8785,16 +8837,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v802: i64 = v774.wrapping_add(1i64);
             let v803: i64 = v798.wrapping_add(1i64);
             let v804: i64 = if v801 { v802 } else { v803 };
-            let v805: u64 = ((v760 >> 7) << 2) | ((v760 & 0x3).wrapping_sub(1) & 0x3);
+            let v805: u64 = (((v760 >> 7) << 2) | (v760 & 0x3).wrapping_sub(1) & 0x3);
             let v806: u64 = v762 & 0x3;
-            let v807: u64 = (((v762 >> 2) & 0x7fff) << 3) | v806;
+            let v807: u64 = (((((v762 >> 2) & 0x7fff)) << 3) | v806);
             let v808: u64 = v807 & 0x7;
-            let v809: u64 = (((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v808) as u32)) | (v808 + 1)) & 0x7fffff;
+            let v809: u64 = ((((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v808) as u32))) | (v808 + 1)) & 0x7fffff);
             let v3473: u64 = v809 & 0x7;
-            let v3474: u64 = (((v809 >> 3) & 0x7fff) << 2) | v3473;
-            if !((v771) && (v771)) { break 'b (1 << 2) | OVERFLOW; }
+            let v3474: u64 = (((((v809 >> 3) & 0x7fff)) << 2) | v3473);
+            if !((v771) && (v771)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v804 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v804 >= 1) && (v774 >= 0) && (v774 <= 7) && (v3473 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v804 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v774 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v774 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v3473 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1c0000000000000) | (((v804 - 1) as u64) << 54);
             t[1] = (t[1] & !0xe00000000000000) | (((v774 - 0) as u64) << 57);
             t[0] = (t[0] & !0x3fffe0000) | (v805 << 17);
@@ -8832,7 +8887,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v815: u64 = (s[0] >> 17) & 0x1ffff;
             let v823: i64 = (v815 & 0x3) as i64;
             let v826: bool = 1i64 <= v823;
-            if !((v826)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v826)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8859,8 +8914,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v826: bool = 1i64 <= v823;
             let v833: u64 = (s[3] >> 3) & 0x7;
             let v835: u64 = v833 | 0x1u64;
-            let v836: u64 = ((v815 >> 7) << 2) | ((v815 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v826) && (v826)) { break 'b (1 << 2) | OVERFLOW; }
+            let v836: u64 = (((v815 >> 7) << 2) | (v815 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v826) && (v826)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x38) | (v835 << 3);
             t[0] = (t[0] & !0x3fffe0000) | (v836 << 17);
             (1 << 2) | BUILT
@@ -8887,7 +8942,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v863: u64 = (s[0] >> 17) & 0x1ffff;
             let v871: i64 = (v863 & 0x3) as i64;
             let v874: bool = 1i64 <= v871;
-            if !((v874)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v874)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8912,8 +8967,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v863: u64 = (s[0] >> 17) & 0x1ffff;
             let v871: i64 = (v863 & 0x3) as i64;
             let v874: bool = 1i64 <= v871;
-            let v898: u64 = ((v863 >> 7) << 2) | ((v863 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v874) && (v874)) { break 'b (1 << 2) | OVERFLOW; }
+            let v898: u64 = (((v863 >> 7) << 2) | (v863 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v874) && (v874)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[1] = (t[1] & !0xe00000000000000) | (0u64 << 57);
             t[0] = (t[0] & !0x3fffe0000) | (v898 << 17);
             (1 << 2) | BUILT
@@ -8940,7 +8995,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v916: u64 = (s[2] >> 17) & 0x1ffff;
             let v918: i64 = (v916 & 0x3) as i64;
             let v921: bool = 1i64 <= v918;
-            if !((v921)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v921)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -8975,16 +9030,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v952: i64 = v924.wrapping_add(1i64);
             let v953: i64 = v948.wrapping_add(1i64);
             let v954: i64 = if v951 { v952 } else { v953 };
-            let v955: u64 = ((v916 >> 7) << 2) | ((v916 & 0x3).wrapping_sub(1) & 0x3);
+            let v955: u64 = (((v916 >> 7) << 2) | (v916 & 0x3).wrapping_sub(1) & 0x3);
             let v956: u64 = v914 & 0x3;
-            let v957: u64 = (((v914 >> 2) & 0x7fff) << 3) | v956;
+            let v957: u64 = (((((v914 >> 2) & 0x7fff)) << 3) | v956);
             let v958: u64 = v957 & 0x7;
-            let v959: u64 = (((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v958) as u32)) | (v958 + 1)) & 0x7fffff;
+            let v959: u64 = ((((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v958) as u32))) | (v958 + 1)) & 0x7fffff);
             let v4518: u64 = v959 & 0x7;
-            let v4519: u64 = (((v959 >> 3) & 0x7fff) << 2) | v4518;
-            if !((v921) && (v921)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4519: u64 = (((((v959 >> 3) & 0x7fff)) << 2) | v4518);
+            if !((v921) && (v921)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v954 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v954 >= 1) && (v924 >= 0) && (v924 <= 7) && (v4518 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v954 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v924 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v924 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v4518 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1c0000000000000) | (((v954 - 1) as u64) << 54);
             t[2] = (t[2] & !0x38000000000000) | (((v924 - 0) as u64) << 51);
             t[1] = (t[1] & !0x7fffc00000000) | (v4519 << 34);
@@ -9022,7 +9080,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v971: u64 = (s[2] >> 17) & 0x1ffff;
             let v973: i64 = (v971 & 0x3) as i64;
             let v976: bool = 1i64 <= v973;
-            if !((v976)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v976)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9049,8 +9107,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v976: bool = 1i64 <= v973;
             let v983: u64 = (s[3] >> 3) & 0x7;
             let v985: u64 = v983 | 0x4u64;
-            let v986: u64 = ((v971 >> 7) << 2) | ((v971 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v976) && (v976)) { break 'b (1 << 2) | OVERFLOW; }
+            let v986: u64 = (((v971 >> 7) << 2) | (v971 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v976) && (v976)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x38) | (v985 << 3);
             t[2] = (t[2] & !0x3fffe0000) | (v986 << 17);
             (1 << 2) | BUILT
@@ -9077,7 +9135,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1019: u64 = (s[2] >> 17) & 0x1ffff;
             let v1021: i64 = (v1019 & 0x3) as i64;
             let v1024: bool = 1i64 <= v1021;
-            if !((v1024)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1024)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9102,8 +9160,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1019: u64 = (s[2] >> 17) & 0x1ffff;
             let v1021: i64 = (v1019 & 0x3) as i64;
             let v1024: bool = 1i64 <= v1021;
-            let v1048: u64 = ((v1019 >> 7) << 2) | ((v1019 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1024) && (v1024)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1048: u64 = (((v1019 >> 7) << 2) | (v1019 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1024) && (v1024)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x38000000000000) | (0u64 << 51);
             t[2] = (t[2] & !0x3fffe0000) | (v1048 << 17);
             (1 << 2) | BUILT
@@ -9130,7 +9188,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1061: u64 = (s[0] >> 34) & 0x1ffff;
             let v1068: i64 = (v1061 & 0x3) as i64;
             let v1071: bool = 1i64 <= v1068;
-            if !((v1071)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1071)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9165,16 +9223,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1102: i64 = v1074.wrapping_add(1i64);
             let v1103: i64 = v1100.wrapping_add(1i64);
             let v1104: i64 = if v1101 { v1102 } else { v1103 };
-            let v1105: u64 = ((v1061 >> 7) << 2) | ((v1061 & 0x3).wrapping_sub(1) & 0x3);
+            let v1105: u64 = (((v1061 >> 7) << 2) | (v1061 & 0x3).wrapping_sub(1) & 0x3);
             let v1106: u64 = v1065 & 0x3;
-            let v1107: u64 = (((v1065 >> 2) & 0x7fff) << 3) | v1106;
+            let v1107: u64 = (((((v1065 >> 2) & 0x7fff)) << 3) | v1106);
             let v1108: u64 = v1107 & 0x7;
-            let v1109: u64 = (((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1108) as u32)) | (v1108 + 1)) & 0x7fffff;
+            let v1109: u64 = ((((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1108) as u32))) | (v1108 + 1)) & 0x7fffff);
             let v5563: u64 = v1109 & 0x7;
-            let v5564: u64 = (((v1109 >> 3) & 0x7fff) << 2) | v5563;
-            if !((v1071) && (v1071)) { break 'b (1 << 2) | OVERFLOW; }
+            let v5564: u64 = (((((v1109 >> 3) & 0x7fff)) << 2) | v5563);
+            if !((v1071) && (v1071)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v1104 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v1104 >= 1) && (v1074 >= 0) && (v1074 <= 7) && (v5563 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v1104 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1074 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1074 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v5563 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xe00000000000000) | (((v1104 - 1) as u64) << 57);
             t[2] = (t[2] & !0x1c0000000000000) | (((v1074 - 0) as u64) << 54);
             t[0] = (t[0] & !0x7fffc00000000) | (v1105 << 34);
@@ -9212,7 +9273,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1116: u64 = (s[0] >> 34) & 0x1ffff;
             let v1123: i64 = (v1116 & 0x3) as i64;
             let v1126: bool = 1i64 <= v1123;
-            if !((v1126)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1126)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9239,8 +9300,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1126: bool = 1i64 <= v1123;
             let v1134: u64 = (s[3] >> 6) & 0x7;
             let v1135: u64 = v1134 | 0x1u64;
-            let v1136: u64 = ((v1116 >> 7) << 2) | ((v1116 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1126) && (v1126)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1136: u64 = (((v1116 >> 7) << 2) | (v1116 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1126) && (v1126)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x1c0) | (v1135 << 6);
             t[0] = (t[0] & !0x7fffc00000000) | (v1136 << 34);
             (1 << 2) | BUILT
@@ -9267,7 +9328,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1164: u64 = (s[0] >> 34) & 0x1ffff;
             let v1171: i64 = (v1164 & 0x3) as i64;
             let v1174: bool = 1i64 <= v1171;
-            if !((v1174)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1174)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9292,8 +9353,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1164: u64 = (s[0] >> 34) & 0x1ffff;
             let v1171: i64 = (v1164 & 0x3) as i64;
             let v1174: bool = 1i64 <= v1171;
-            let v1198: u64 = ((v1164 >> 7) << 2) | ((v1164 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1174) && (v1174)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1198: u64 = (((v1164 >> 7) << 2) | (v1164 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1174) && (v1174)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x1c0000000000000) | (0u64 << 54);
             t[0] = (t[0] & !0x7fffc00000000) | (v1198 << 34);
             (1 << 2) | BUILT
@@ -9320,7 +9381,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1214: u64 = (s[1] >> 34) & 0x1ffff;
             let v1218: i64 = (v1214 & 0x3) as i64;
             let v1221: bool = 1i64 <= v1218;
-            if !((v1221)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1221)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9355,16 +9416,19 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1252: i64 = v1224.wrapping_add(1i64);
             let v1253: i64 = v1250.wrapping_add(1i64);
             let v1254: i64 = if v1251 { v1252 } else { v1253 };
-            let v1255: u64 = ((v1214 >> 7) << 2) | ((v1214 & 0x3).wrapping_sub(1) & 0x3);
+            let v1255: u64 = (((v1214 >> 7) << 2) | (v1214 & 0x3).wrapping_sub(1) & 0x3);
             let v1256: u64 = v1216 & 0x3;
-            let v1257: u64 = (((v1216 >> 2) & 0x7fff) << 3) | v1256;
+            let v1257: u64 = (((((v1216 >> 2) & 0x7fff)) << 3) | v1256);
             let v1258: u64 = v1257 & 0x7;
-            let v1259: u64 = (((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1258) as u32)) | (v1258 + 1)) & 0x7fffff;
+            let v1259: u64 = ((((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1258) as u32))) | (v1258 + 1)) & 0x7fffff);
             let v6608: u64 = v1259 & 0x7;
-            let v6609: u64 = (((v1259 >> 3) & 0x7fff) << 2) | v6608;
-            if !((v1221) && (v1221)) { break 'b (1 << 2) | OVERFLOW; }
+            let v6609: u64 = (((((v1259 >> 3) & 0x7fff)) << 2) | v6608);
+            if !((v1221) && (v1221)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !((v1254 <= 6)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v1254 >= 1) && (v1224 >= 0) && (v1224 <= 7) && (v6608 <= 3)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v1254 >= 1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1224 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v1224 <= 7) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v6608 <= 3) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xe00000000000000) | (((v1254 - 1) as u64) << 57);
             t[2] = (t[2] & !0xe00000000000000) | (((v1224 - 0) as u64) << 57);
             t[1] = (t[1] & !0x7fffc00000000) | (v1255 << 34);
@@ -9402,7 +9466,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1269: u64 = (s[1] >> 34) & 0x1ffff;
             let v1273: i64 = (v1269 & 0x3) as i64;
             let v1276: bool = 1i64 <= v1273;
-            if !((v1276)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1276)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9429,8 +9493,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1276: bool = 1i64 <= v1273;
             let v1284: u64 = (s[3] >> 6) & 0x7;
             let v1285: u64 = v1284 | 0x2u64;
-            let v1286: u64 = ((v1269 >> 7) << 2) | ((v1269 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1276) && (v1276)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1286: u64 = (((v1269 >> 7) << 2) | (v1269 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1276) && (v1276)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[3] = (t[3] & !0x1c0) | (v1285 << 6);
             t[1] = (t[1] & !0x7fffc00000000) | (v1286 << 34);
             (1 << 2) | BUILT
@@ -9457,7 +9521,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1317: u64 = (s[1] >> 34) & 0x1ffff;
             let v1321: i64 = (v1317 & 0x3) as i64;
             let v1324: bool = 1i64 <= v1321;
-            if !((v1324)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v1324)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -9482,8 +9546,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1317: u64 = (s[1] >> 34) & 0x1ffff;
             let v1321: i64 = (v1317 & 0x3) as i64;
             let v1324: bool = 1i64 <= v1321;
-            let v1348: u64 = ((v1317 >> 7) << 2) | ((v1317 & 0x3).wrapping_sub(1) & 0x3);
-            if !((v1324) && (v1324)) { break 'b (1 << 2) | OVERFLOW; }
+            let v1348: u64 = (((v1317 >> 7) << 2) | (v1317 & 0x3).wrapping_sub(1) & 0x3);
+            if !((v1324) && (v1324)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0xe00000000000000) | (0u64 << 57);
             t[1] = (t[1] & !0x7fffc00000000) | (v1348 << 34);
             (1 << 2) | BUILT
@@ -11677,7 +11741,7 @@ pub mod trace {
             0 => { v.open(Kind::Seq); v.int((((s[0] >> 51) & 0x7)) as i64 + 1); v.int((((s[0] >> 54) & 0x7)) as i64 + 1); v.int((((s[0] >> 57) & 0x7)) as i64 + 1); v.close(); }
             1 => { v.open(Kind::Seq); v.open(Kind::Seq); v.int((((s[0] >> 60) & 0x7)) as i64 + 0); v.int((((s[1] >> 51) & 0x7)) as i64 + 0); v.int((((s[1] >> 54) & 0x7)) as i64 + 0); v.close(); v.open(Kind::Seq); v.int((((s[1] >> 57) & 0x7)) as i64 + 0); v.int((((s[1] >> 60) & 0x7)) as i64 + 0); v.int((((s[2] >> 51) & 0x7)) as i64 + 0); v.close(); v.open(Kind::Seq); v.int((((s[2] >> 54) & 0x7)) as i64 + 0); v.int((((s[2] >> 57) & 0x7)) as i64 + 0); v.int((((s[2] >> 60) & 0x7)) as i64 + 0); v.close(); v.close(); }
             2 => { v.open(Kind::Seq); v.open(Kind::Set); { let b0: u64 = ((s[3] >> 0) & 0x7); let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); v.open(Kind::Set); { let b0: u64 = ((s[3] >> 3) & 0x7); let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); v.open(Kind::Set); { let b0: u64 = ((s[3] >> 6) & 0x7); let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); v.close(); }
-            3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r0: u64 = ((s[0] >> 0) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[0] >> 17) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[0] >> 34) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r0: u64 = ((s[1] >> 0) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[1] >> 17) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[1] >> 34) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r0: u64 = ((s[2] >> 0) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[2] >> 17) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[2] >> 34) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = (r0 >> (2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } v.close(); v.close(); }
+            3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r0: u64 = ((s[0] >> 0) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[0] >> 17) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[0] >> 34) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r0: u64 = ((s[1] >> 0) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[1] >> 17) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[1] >> 34) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r0: u64 = ((s[2] >> 0) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[2] >> 17) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } { let r0: u64 = ((s[2] >> 34) & 0x1ffff); let n0 = (r0 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i0 = 0u32; while i0 < n0 { let e0: u64 = r0.wrapping_shr((2 + 5 * i0)) & 0x1f; { let r1: u64 = e0; v.open(Kind::Rec); v.field("clock"); v.int((((r1 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r1 >> 3) & 0x3), v); v.close(); } i0 += 1; } v.close(); } v.close(); v.close(); }
             4 => { v.open(Kind::Set); { let b0: u64 = ((s[3] >> 9) & 0x7); let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); }
             _ => {}
         }
@@ -11911,11 +11975,11 @@ pub mod trace {
                 let v502: i64 = v474.wrapping_add(1i64);
                 let v503: i64 = v496.wrapping_add(1i64);
                 let v504: i64 = if v501 { v502 } else { v503 };
-                let v505: u64 = ((v462 >> 7) << 2) | ((v462 & 0x3).wrapping_sub(1) & 0x3);
+                let v505: u64 = (((v462 >> 7) << 2) | (v462 & 0x3).wrapping_sub(1) & 0x3);
                 let v506: u64 = v460 & 0x3;
-                let v507: u64 = (((v460 >> 2) & 0x7fff) << 3) | v506;
+                let v507: u64 = (((((v460 >> 2) & 0x7fff)) << 3) | v506);
                 let v508: u64 = v507 & 0x7;
-                let v509: u64 = (((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v508) as u32)) | (v508 + 1)) & 0x7fffff;
+                let v509: u64 = ((((v507 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v508) as u32))) | (v508 + 1)) & 0x7fffff);
                 let v510: u64 = (s[3] >> 0) & 0x7;
                 let v511: u64 = (s[3] >> 3) & 0x7;
                 let v512: u64 = (s[3] >> 6) & 0x7;
@@ -11924,7 +11988,7 @@ pub mod trace {
                     0 => { v.open(Kind::Seq); v.int(v504); v.int(v498); v.int(v500); v.close(); }
                     1 => { v.open(Kind::Seq); v.open(Kind::Seq); v.int(v478); v.int(v474); v.int(v482); v.close(); v.open(Kind::Seq); v.int(v484); v.int(v486); v.int(v488); v.close(); v.open(Kind::Seq); v.int(v490); v.int(v492); v.int(v494); v.close(); v.close(); }
                     2 => { v.open(Kind::Seq); v.open(Kind::Set); { let b1: u64 = v510; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v511; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v512; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.close(); }
-                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v459; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v509; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v461; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v505; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v463; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v464; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v465; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v466; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v467; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
+                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v459; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v509; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v461; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v505; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v463; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v464; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v465; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v466; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v467; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
                     4 => { v.open(Kind::Set); { let b0: u64 = v513; let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); }
                     _ => {}
                 }
@@ -11968,11 +12032,11 @@ pub mod trace {
                 let v652: i64 = v624.wrapping_add(1i64);
                 let v653: i64 = v646.wrapping_add(1i64);
                 let v654: i64 = if v651 { v652 } else { v653 };
-                let v655: u64 = ((v615 >> 7) << 2) | ((v615 & 0x3).wrapping_sub(1) & 0x3);
+                let v655: u64 = (((v615 >> 7) << 2) | (v615 & 0x3).wrapping_sub(1) & 0x3);
                 let v656: u64 = v611 & 0x3;
-                let v657: u64 = (((v611 >> 2) & 0x7fff) << 3) | v656;
+                let v657: u64 = (((((v611 >> 2) & 0x7fff)) << 3) | v656);
                 let v658: u64 = v657 & 0x7;
-                let v659: u64 = (((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v658) as u32)) | (v658 + 1)) & 0x7fffff;
+                let v659: u64 = ((((v657 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v658) as u32))) | (v658 + 1)) & 0x7fffff);
                 let v660: u64 = (s[3] >> 0) & 0x7;
                 let v661: u64 = (s[3] >> 3) & 0x7;
                 let v662: u64 = (s[3] >> 6) & 0x7;
@@ -11981,7 +12045,7 @@ pub mod trace {
                     0 => { v.open(Kind::Seq); v.int(v654); v.int(v648); v.int(v650); v.close(); }
                     1 => { v.open(Kind::Seq); v.open(Kind::Seq); v.int(v628); v.int(v630); v.int(v624); v.close(); v.open(Kind::Seq); v.int(v634); v.int(v636); v.int(v638); v.close(); v.open(Kind::Seq); v.int(v640); v.int(v642); v.int(v644); v.close(); v.close(); }
                     2 => { v.open(Kind::Seq); v.open(Kind::Set); { let b1: u64 = v660; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v661; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v662; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.close(); }
-                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v609; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v610; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v659; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v612; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v613; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v614; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v655; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v616; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v617; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
+                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v609; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v610; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v659; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v612; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v613; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v614; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v655; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v616; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v617; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
                     4 => { v.open(Kind::Set); { let b0: u64 = v663; let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); }
                     _ => {}
                 }
@@ -12025,11 +12089,11 @@ pub mod trace {
                 let v802: i64 = v774.wrapping_add(1i64);
                 let v803: i64 = v798.wrapping_add(1i64);
                 let v804: i64 = if v801 { v802 } else { v803 };
-                let v805: u64 = ((v760 >> 7) << 2) | ((v760 & 0x3).wrapping_sub(1) & 0x3);
+                let v805: u64 = (((v760 >> 7) << 2) | (v760 & 0x3).wrapping_sub(1) & 0x3);
                 let v806: u64 = v762 & 0x3;
-                let v807: u64 = (((v762 >> 2) & 0x7fff) << 3) | v806;
+                let v807: u64 = (((((v762 >> 2) & 0x7fff)) << 3) | v806);
                 let v808: u64 = v807 & 0x7;
-                let v809: u64 = (((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v808) as u32)) | (v808 + 1)) & 0x7fffff;
+                let v809: u64 = ((((v807 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v808) as u32))) | (v808 + 1)) & 0x7fffff);
                 let v810: u64 = (s[3] >> 0) & 0x7;
                 let v811: u64 = (s[3] >> 3) & 0x7;
                 let v812: u64 = (s[3] >> 6) & 0x7;
@@ -12038,7 +12102,7 @@ pub mod trace {
                     0 => { v.open(Kind::Seq); v.int(v796); v.int(v804); v.int(v800); v.close(); }
                     1 => { v.open(Kind::Seq); v.open(Kind::Seq); v.int(v778); v.int(v780); v.int(v782); v.close(); v.open(Kind::Seq); v.int(v774); v.int(v786); v.int(v788); v.close(); v.open(Kind::Seq); v.int(v790); v.int(v792); v.int(v794); v.close(); v.close(); }
                     2 => { v.open(Kind::Seq); v.open(Kind::Set); { let b1: u64 = v810; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v811; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v812; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.close(); }
-                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v759; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v805; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v761; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v809; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v763; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v764; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v765; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v766; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v767; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
+                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v759; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v805; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v761; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v809; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v763; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v764; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v765; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v766; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v767; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
                     4 => { v.open(Kind::Set); { let b0: u64 = v813; let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); }
                     _ => {}
                 }
@@ -12082,11 +12146,11 @@ pub mod trace {
                 let v952: i64 = v924.wrapping_add(1i64);
                 let v953: i64 = v948.wrapping_add(1i64);
                 let v954: i64 = if v951 { v952 } else { v953 };
-                let v955: u64 = ((v916 >> 7) << 2) | ((v916 & 0x3).wrapping_sub(1) & 0x3);
+                let v955: u64 = (((v916 >> 7) << 2) | (v916 & 0x3).wrapping_sub(1) & 0x3);
                 let v956: u64 = v914 & 0x3;
-                let v957: u64 = (((v914 >> 2) & 0x7fff) << 3) | v956;
+                let v957: u64 = (((((v914 >> 2) & 0x7fff)) << 3) | v956);
                 let v958: u64 = v957 & 0x7;
-                let v959: u64 = (((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v958) as u32)) | (v958 + 1)) & 0x7fffff;
+                let v959: u64 = ((((v957 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v958) as u32))) | (v958 + 1)) & 0x7fffff);
                 let v960: u64 = (s[3] >> 0) & 0x7;
                 let v961: u64 = (s[3] >> 3) & 0x7;
                 let v962: u64 = (s[3] >> 6) & 0x7;
@@ -12095,7 +12159,7 @@ pub mod trace {
                     0 => { v.open(Kind::Seq); v.int(v946); v.int(v954); v.int(v950); v.close(); }
                     1 => { v.open(Kind::Seq); v.open(Kind::Seq); v.int(v928); v.int(v930); v.int(v932); v.close(); v.open(Kind::Seq); v.int(v934); v.int(v936); v.int(v924); v.close(); v.open(Kind::Seq); v.int(v940); v.int(v942); v.int(v944); v.close(); v.close(); }
                     2 => { v.open(Kind::Seq); v.open(Kind::Set); { let b1: u64 = v960; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v961; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v962; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.close(); }
-                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v909; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v910; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v911; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v912; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v913; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v959; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v915; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v955; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v917; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
+                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v909; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v910; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v911; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v912; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v913; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v959; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v915; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v955; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v917; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
                     4 => { v.open(Kind::Set); { let b0: u64 = v963; let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); }
                     _ => {}
                 }
@@ -12139,11 +12203,11 @@ pub mod trace {
                 let v1102: i64 = v1074.wrapping_add(1i64);
                 let v1103: i64 = v1100.wrapping_add(1i64);
                 let v1104: i64 = if v1101 { v1102 } else { v1103 };
-                let v1105: u64 = ((v1061 >> 7) << 2) | ((v1061 & 0x3).wrapping_sub(1) & 0x3);
+                let v1105: u64 = (((v1061 >> 7) << 2) | (v1061 & 0x3).wrapping_sub(1) & 0x3);
                 let v1106: u64 = v1065 & 0x3;
-                let v1107: u64 = (((v1065 >> 2) & 0x7fff) << 3) | v1106;
+                let v1107: u64 = (((((v1065 >> 2) & 0x7fff)) << 3) | v1106);
                 let v1108: u64 = v1107 & 0x7;
-                let v1109: u64 = (((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1108) as u32)) | (v1108 + 1)) & 0x7fffff;
+                let v1109: u64 = ((((v1107 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1108) as u32))) | (v1108 + 1)) & 0x7fffff);
                 let v1110: u64 = (s[3] >> 0) & 0x7;
                 let v1111: u64 = (s[3] >> 3) & 0x7;
                 let v1112: u64 = (s[3] >> 6) & 0x7;
@@ -12152,7 +12216,7 @@ pub mod trace {
                     0 => { v.open(Kind::Seq); v.int(v1096); v.int(v1098); v.int(v1104); v.close(); }
                     1 => { v.open(Kind::Seq); v.open(Kind::Seq); v.int(v1078); v.int(v1080); v.int(v1082); v.close(); v.open(Kind::Seq); v.int(v1084); v.int(v1086); v.int(v1088); v.close(); v.open(Kind::Seq); v.int(v1074); v.int(v1092); v.int(v1094); v.close(); v.close(); }
                     2 => { v.open(Kind::Seq); v.open(Kind::Set); { let b1: u64 = v1110; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v1111; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v1112; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.close(); }
-                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v1059; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1060; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1105; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1062; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1063; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1064; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1109; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1066; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1067; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
+                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v1059; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1060; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1105; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1062; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1063; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1064; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1109; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1066; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1067; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
                     4 => { v.open(Kind::Set); { let b0: u64 = v1113; let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); }
                     _ => {}
                 }
@@ -12196,11 +12260,11 @@ pub mod trace {
                 let v1252: i64 = v1224.wrapping_add(1i64);
                 let v1253: i64 = v1250.wrapping_add(1i64);
                 let v1254: i64 = if v1251 { v1252 } else { v1253 };
-                let v1255: u64 = ((v1214 >> 7) << 2) | ((v1214 & 0x3).wrapping_sub(1) & 0x3);
+                let v1255: u64 = (((v1214 >> 7) << 2) | (v1214 & 0x3).wrapping_sub(1) & 0x3);
                 let v1256: u64 = v1216 & 0x3;
-                let v1257: u64 = (((v1216 >> 2) & 0x7fff) << 3) | v1256;
+                let v1257: u64 = (((((v1216 >> 2) & 0x7fff)) << 3) | v1256);
                 let v1258: u64 = v1257 & 0x7;
-                let v1259: u64 = (((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl((3 + 5 * v1258) as u32)) | (v1258 + 1)) & 0x7fffff;
+                let v1259: u64 = ((((v1257 & !0x7) | (((0u64 << 0) | (0u64 << 3))).wrapping_shl(((3 + 5 * v1258) as u32))) | (v1258 + 1)) & 0x7fffff);
                 let v1260: u64 = (s[3] >> 0) & 0x7;
                 let v1261: u64 = (s[3] >> 3) & 0x7;
                 let v1262: u64 = (s[3] >> 6) & 0x7;
@@ -12209,7 +12273,7 @@ pub mod trace {
                     0 => { v.open(Kind::Seq); v.int(v1246); v.int(v1248); v.int(v1254); v.close(); }
                     1 => { v.open(Kind::Seq); v.open(Kind::Seq); v.int(v1228); v.int(v1230); v.int(v1232); v.close(); v.open(Kind::Seq); v.int(v1234); v.int(v1236); v.int(v1238); v.close(); v.open(Kind::Seq); v.int(v1240); v.int(v1224); v.int(v1244); v.close(); v.close(); }
                     2 => { v.open(Kind::Seq); v.open(Kind::Set); { let b1: u64 = v1260; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v1261; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.open(Kind::Set); { let b1: u64 = v1262; let mut i1 = 0u64; while i1 < 3 { if (b1 >> i1) & 1 != 0 { u0(0 + i1, v); } i1 += 1; } } v.close(); v.close(); }
-                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v1209; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1210; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1211; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1212; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1213; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1255; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1215; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1259; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1217; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = (r2 >> (2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
+                    3 => { v.open(Kind::Seq); v.open(Kind::Seq); { let r2: u64 = v1209; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1210; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1211; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1212; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1213; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1255; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.open(Kind::Seq); { let r2: u64 = v1215; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1259; let n2 = (r2 & 0x7).min(4) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((3 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } { let r2: u64 = v1217; let n2 = (r2 & 0x3).min(3) as u32; v.open(Kind::Seq); let mut i2 = 0u32; while i2 < n2 { let e2: u64 = r2.wrapping_shr((2 + 5 * i2)) & 0x1f; { let r3: u64 = e2; v.open(Kind::Rec); v.field("clock"); v.int((((r3 >> 0) & 0x7)) as i64 + 0); v.field("type"); u1(((r3 >> 3) & 0x3), v); v.close(); } i2 += 1; } v.close(); } v.close(); v.close(); }
                     4 => { v.open(Kind::Set); { let b0: u64 = v1263; let mut i0 = 0u64; while i0 < 3 { if (b0 >> i0) & 1 != 0 { u0(0 + i0, v); } i0 += 1; } } v.close(); }
                     _ => {}
                 }
@@ -12241,8 +12305,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -12253,7 +12318,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;

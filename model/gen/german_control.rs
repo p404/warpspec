@@ -90,6 +90,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -380,7 +384,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v124: u64 = v117 | 0x1u64;
             let v298: u64 = if v123 == 0 { 1u64 } else { if v123 == 1 { 2u64 } else { u64::MAX } };
             let k: u32 = ((v120) as u32);
-            if !((v298 != u64::MAX)) { break 'b (k << 2) | OVERFLOW; }
+            if !(v298 != u64::MAX) { t[0] = 1; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x300) | (v298 << 8);
             t[0] = (t[0] & !0xc000) | (v124 << 14);
             t[0] = (t[0] & !0x400000) | ((v116 as u64) << 22);
@@ -393,7 +397,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v137: bool = v132 == 2;
             let v138: u64 = if v137 { 1u64 } else { 0u64 };
             let v299: u64 = if v138 == 0 { 0u64 } else { if v138 == 1 { 2u64 } else { u64::MAX } };
-            if !((v299 != u64::MAX)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v299 != u64::MAX) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3) | (v299 << 0);
             t[0] = (t[0] & !0x300) | (0u64 << 8);
             (1 << 2) | BUILT
@@ -464,7 +468,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v273: u64 = v266 | 0x2u64;
             let v300: u64 = if v272 == 0 { 1u64 } else { if v272 == 1 { 2u64 } else { u64::MAX } };
             let k: u32 = ((v269) as u32);
-            if !((v300 != u64::MAX)) { break 'b (k << 2) | OVERFLOW; }
+            if !(v300 != u64::MAX) { t[0] = 1; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc00) | (v300 << 10);
             t[0] = (t[0] & !0xc000) | (v273 << 14);
             t[0] = (t[0] & !0x400000) | ((v265 as u64) << 22);
@@ -477,7 +481,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v286: bool = v282 == 2;
             let v287: u64 = if v286 { 1u64 } else { 0u64 };
             let v301: u64 = if v287 == 0 { 0u64 } else { if v287 == 1 { 2u64 } else { u64::MAX } };
-            if !((v301 != u64::MAX)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v301 != u64::MAX) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc) | (v301 << 2);
             t[0] = (t[0] & !0xc00) | (0u64 << 10);
             (1 << 2) | BUILT
@@ -723,7 +727,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v124: u64 = v117 | 0x1u64;
             let v298: u64 = if v123 == 0 { 1u64 } else { if v123 == 1 { 2u64 } else { u64::MAX } };
             let k: u32 = ((v120) as u32);
-            if !((v298 != u64::MAX)) { break 'b (k << 2) | OVERFLOW; }
+            if !(v298 != u64::MAX) { t[0] = 1; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x300) | (v298 << 8);
             t[0] = (t[0] & !0xc000) | (v124 << 14);
             t[0] = (t[0] & !0x400000) | ((v116 as u64) << 22);
@@ -754,7 +758,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v137: bool = v132 == 2;
             let v138: u64 = if v137 { 1u64 } else { 0u64 };
             let v299: u64 = if v138 == 0 { 0u64 } else { if v138 == 1 { 2u64 } else { u64::MAX } };
-            if !((v299 != u64::MAX)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v299 != u64::MAX) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3) | (v299 << 0);
             t[0] = (t[0] & !0x300) | (0u64 << 8);
             (1 << 2) | BUILT
@@ -951,7 +955,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v273: u64 = v266 | 0x2u64;
             let v300: u64 = if v272 == 0 { 1u64 } else { if v272 == 1 { 2u64 } else { u64::MAX } };
             let k: u32 = ((v269) as u32);
-            if !((v300 != u64::MAX)) { break 'b (k << 2) | OVERFLOW; }
+            if !(v300 != u64::MAX) { t[0] = 1; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc00) | (v300 << 10);
             t[0] = (t[0] & !0xc000) | (v273 << 14);
             t[0] = (t[0] & !0x400000) | ((v265 as u64) << 22);
@@ -982,7 +986,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v286: bool = v282 == 2;
             let v287: u64 = if v286 { 1u64 } else { 0u64 };
             let v301: u64 = if v287 == 0 { 0u64 } else { if v287 == 1 { 2u64 } else { u64::MAX } };
-            if !((v301 != u64::MAX)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v301 != u64::MAX) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc) | (v301 << 2);
             t[0] = (t[0] & !0xc00) | (0u64 << 10);
             (1 << 2) | BUILT
@@ -1557,8 +1561,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -1569,7 +1574,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;

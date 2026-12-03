@@ -122,6 +122,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -897,8 +901,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1310: u64 = v339 | 0u64;
             let v1311: u64 = v340 | 0u64;
             let k: u32 = ((v647) as u32);
-            if !((!v986 || (v985)) && (!v1000 || (v990)) && (!v1017 || (v995)) && (!v1009 || (v1008)) && (!v1023 || (v1022)) && (!v1033 || (v1027)) && (!v1040 || (v1039)) && (!v1261 || (v1260))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1261 || (v1263 != u64::MAX)) && (v1307)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v986 || (v985)) && (!v1000 || (v990)) && (!v1017 || (v995)) && (!v1009 || (v1008)) && (!v1023 || (v1022)) && (!v1033 || (v1027)) && (!v1040 || (v1039)) && (!v1261 || (v1260))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1261 || (v1263 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1307) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v1309 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v1310 << 0);
             t[2] = (t[2] & !0xffff) | (v1311 << 0);
@@ -1060,8 +1065,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1998: u64 = v339 | 0u64;
             let v1999: u64 = v340 | 0u64;
             let k: u32 = ((v1335) as u32);
-            if !((!v1674 || (v1673)) && (!v1688 || (v1678)) && (!v1705 || (v1683)) && (!v1697 || (v1696)) && (!v1711 || (v1710)) && (!v1721 || (v1715)) && (!v1728 || (v1727)) && (!v1949 || (v1948))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1949 || (v1951 != u64::MAX)) && (v1995)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v1674 || (v1673)) && (!v1688 || (v1678)) && (!v1705 || (v1683)) && (!v1697 || (v1696)) && (!v1711 || (v1710)) && (!v1721 || (v1715)) && (!v1728 || (v1727)) && (!v1949 || (v1948))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1949 || (v1951 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1995) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v1997 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v1998 << 0);
             t[2] = (t[2] & !0xffff) | (v1999 << 0);
@@ -1222,8 +1228,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v2685: u64 = v339 | 0u64;
             let v2686: u64 = v340 | 0u64;
             let k: u32 = ((v2022) as u32);
-            if !((!v2361 || (v2360)) && (!v2375 || (v2365)) && (!v2392 || (v2370)) && (!v2384 || (v2383)) && (!v2398 || (v2397)) && (!v2408 || (v2402)) && (!v2415 || (v2414)) && (!v2636 || (v2635))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v2636 || (v2638 != u64::MAX)) && (v2682)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v2361 || (v2360)) && (!v2375 || (v2365)) && (!v2392 || (v2370)) && (!v2384 || (v2383)) && (!v2398 || (v2397)) && (!v2408 || (v2402)) && (!v2415 || (v2414)) && (!v2636 || (v2635))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v2636 || (v2638 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v2682) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v2684 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v2685 << 0);
             t[2] = (t[2] & !0xffff) | (v2686 << 0);
@@ -1396,8 +1403,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v3791: u64 = v2822 | 0u64;
             let v3792: u64 = v2823 | 0u64;
             let k: u32 = ((v3128) as u32);
-            if !((!v3467 || (v3466)) && (!v3481 || (v3471)) && (!v3498 || (v3476)) && (!v3490 || (v3489)) && (!v3504 || (v3503)) && (!v3514 || (v3508)) && (!v3521 || (v3520)) && (!v3742 || (v3741))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v3742 || (v3744 != u64::MAX)) && (v3788)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v3467 || (v3466)) && (!v3481 || (v3471)) && (!v3498 || (v3476)) && (!v3490 || (v3489)) && (!v3504 || (v3503)) && (!v3514 || (v3508)) && (!v3521 || (v3520)) && (!v3742 || (v3741))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v3742 || (v3744 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v3788) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v3790 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v3791 << 0);
             t[2] = (t[2] & !0xffff) | (v3792 << 0);
@@ -1559,8 +1567,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v4479: u64 = v2822 | 0u64;
             let v4480: u64 = v2823 | 0u64;
             let k: u32 = ((v3816) as u32);
-            if !((!v4155 || (v4154)) && (!v4169 || (v4159)) && (!v4186 || (v4164)) && (!v4178 || (v4177)) && (!v4192 || (v4191)) && (!v4202 || (v4196)) && (!v4209 || (v4208)) && (!v4430 || (v4429))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v4430 || (v4432 != u64::MAX)) && (v4476)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v4155 || (v4154)) && (!v4169 || (v4159)) && (!v4186 || (v4164)) && (!v4178 || (v4177)) && (!v4192 || (v4191)) && (!v4202 || (v4196)) && (!v4209 || (v4208)) && (!v4430 || (v4429))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v4430 || (v4432 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v4476) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v4478 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v4479 << 0);
             t[2] = (t[2] & !0xffff) | (v4480 << 0);
@@ -1721,8 +1730,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v5166: u64 = v2822 | 0u64;
             let v5167: u64 = v2823 | 0u64;
             let k: u32 = ((v4503) as u32);
-            if !((!v4842 || (v4841)) && (!v4856 || (v4846)) && (!v4873 || (v4851)) && (!v4865 || (v4864)) && (!v4879 || (v4878)) && (!v4889 || (v4883)) && (!v4896 || (v4895)) && (!v5117 || (v5116))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v5117 || (v5119 != u64::MAX)) && (v5163)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v4842 || (v4841)) && (!v4856 || (v4846)) && (!v4873 || (v4851)) && (!v4865 || (v4864)) && (!v4879 || (v4878)) && (!v4889 || (v4883)) && (!v4896 || (v4895)) && (!v5117 || (v5116))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v5117 || (v5119 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v5163) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v5165 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v5166 << 0);
             t[2] = (t[2] & !0xffff) | (v5167 << 0);
@@ -1883,7 +1893,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v5642: u64 = v5439 | v5640;
             let v5643: u64 = v5440 | v5641;
             let v5644: u64 = v5441 | 0u64;
-            if !((v5639)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v5639) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
             t[0] = (t[0] & !0xffffffffffffffff) | (v5642 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v5643 << 0);
@@ -1925,7 +1935,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v5703: u64 = v5439 | v5701;
             let v5704: u64 = v5440 | v5702;
             let v5705: u64 = v5441 | 0u64;
-            if !((v5700)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v5700) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
             t[0] = (t[0] & !0xffffffffffffffff) | (v5703 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v5704 << 0);
@@ -2086,7 +2096,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v6347: u64 = v6145 | 0u64;
             let v6348: u64 = v6146 | v6346;
             let v6349: u64 = v6147 | 0u64;
-            if !((v6345)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v6345) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
             t[0] = (t[0] & !0xffffffffffffffff) | (v6347 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v6348 << 0);
@@ -2127,7 +2137,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v6407: u64 = v6145 | 0u64;
             let v6408: u64 = v6146 | v6406;
             let v6409: u64 = v6147 | 0u64;
-            if !((v6405)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v6405) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
             t[0] = (t[0] & !0xffffffffffffffff) | (v6407 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v6408 << 0);
@@ -2289,7 +2299,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v7052: u64 = v6849 | 0u64;
             let v7053: u64 = v6850 | v7050;
             let v7054: u64 = v6851 | v7051;
-            if !((v7049)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v7049) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
             t[0] = (t[0] & !0xffffffffffffffff) | (v7052 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v7053 << 0);
@@ -2331,7 +2341,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v7113: u64 = v6849 | 0u64;
             let v7114: u64 = v6850 | v7111;
             let v7115: u64 = v6851 | v7112;
-            if !((v7110)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v7110) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
             t[0] = (t[0] & !0xffffffffffffffff) | (v7113 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v7114 << 0);
@@ -2922,8 +2932,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1310: u64 = v339 | 0u64;
             let v1311: u64 = v340 | 0u64;
             let k: u32 = ((v647) as u32);
-            if !((!v986 || (v985)) && (!v1000 || (v990)) && (!v1017 || (v995)) && (!v1009 || (v1008)) && (!v1023 || (v1022)) && (!v1033 || (v1027)) && (!v1040 || (v1039)) && (!v1261 || (v1260))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1261 || (v1263 != u64::MAX)) && (v1307)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v986 || (v985)) && (!v1000 || (v990)) && (!v1017 || (v995)) && (!v1009 || (v1008)) && (!v1023 || (v1022)) && (!v1033 || (v1027)) && (!v1040 || (v1039)) && (!v1261 || (v1260))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1261 || (v1263 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1307) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v1309 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v1310 << 0);
             t[2] = (t[2] & !0xffff) | (v1311 << 0);
@@ -3103,8 +3114,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1998: u64 = v339 | 0u64;
             let v1999: u64 = v340 | 0u64;
             let k: u32 = ((v1335) as u32);
-            if !((!v1674 || (v1673)) && (!v1688 || (v1678)) && (!v1705 || (v1683)) && (!v1697 || (v1696)) && (!v1711 || (v1710)) && (!v1721 || (v1715)) && (!v1728 || (v1727)) && (!v1949 || (v1948))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1949 || (v1951 != u64::MAX)) && (v1995)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v1674 || (v1673)) && (!v1688 || (v1678)) && (!v1705 || (v1683)) && (!v1697 || (v1696)) && (!v1711 || (v1710)) && (!v1721 || (v1715)) && (!v1728 || (v1727)) && (!v1949 || (v1948))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1949 || (v1951 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1995) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v1997 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v1998 << 0);
             t[2] = (t[2] & !0xffff) | (v1999 << 0);
@@ -3283,8 +3295,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v2685: u64 = v339 | 0u64;
             let v2686: u64 = v340 | 0u64;
             let k: u32 = ((v2022) as u32);
-            if !((!v2361 || (v2360)) && (!v2375 || (v2365)) && (!v2392 || (v2370)) && (!v2384 || (v2383)) && (!v2398 || (v2397)) && (!v2408 || (v2402)) && (!v2415 || (v2414)) && (!v2636 || (v2635))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v2636 || (v2638 != u64::MAX)) && (v2682)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v2361 || (v2360)) && (!v2375 || (v2365)) && (!v2392 || (v2370)) && (!v2384 || (v2383)) && (!v2398 || (v2397)) && (!v2408 || (v2402)) && (!v2415 || (v2414)) && (!v2636 || (v2635))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v2636 || (v2638 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v2682) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v2684 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v2685 << 0);
             t[2] = (t[2] & !0xffff) | (v2686 << 0);
@@ -3493,8 +3506,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v3791: u64 = v2822 | 0u64;
             let v3792: u64 = v2823 | 0u64;
             let k: u32 = ((v3128) as u32);
-            if !((!v3467 || (v3466)) && (!v3481 || (v3471)) && (!v3498 || (v3476)) && (!v3490 || (v3489)) && (!v3504 || (v3503)) && (!v3514 || (v3508)) && (!v3521 || (v3520)) && (!v3742 || (v3741))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v3742 || (v3744 != u64::MAX)) && (v3788)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v3467 || (v3466)) && (!v3481 || (v3471)) && (!v3498 || (v3476)) && (!v3490 || (v3489)) && (!v3504 || (v3503)) && (!v3514 || (v3508)) && (!v3521 || (v3520)) && (!v3742 || (v3741))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v3742 || (v3744 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v3788) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v3790 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v3791 << 0);
             t[2] = (t[2] & !0xffff) | (v3792 << 0);
@@ -3674,8 +3688,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v4479: u64 = v2822 | 0u64;
             let v4480: u64 = v2823 | 0u64;
             let k: u32 = ((v3816) as u32);
-            if !((!v4155 || (v4154)) && (!v4169 || (v4159)) && (!v4186 || (v4164)) && (!v4178 || (v4177)) && (!v4192 || (v4191)) && (!v4202 || (v4196)) && (!v4209 || (v4208)) && (!v4430 || (v4429))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v4430 || (v4432 != u64::MAX)) && (v4476)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v4155 || (v4154)) && (!v4169 || (v4159)) && (!v4186 || (v4164)) && (!v4178 || (v4177)) && (!v4192 || (v4191)) && (!v4202 || (v4196)) && (!v4209 || (v4208)) && (!v4430 || (v4429))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v4430 || (v4432 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v4476) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v4478 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v4479 << 0);
             t[2] = (t[2] & !0xffff) | (v4480 << 0);
@@ -3854,8 +3869,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v5166: u64 = v2822 | 0u64;
             let v5167: u64 = v2823 | 0u64;
             let k: u32 = ((v4503) as u32);
-            if !((!v4842 || (v4841)) && (!v4856 || (v4846)) && (!v4873 || (v4851)) && (!v4865 || (v4864)) && (!v4879 || (v4878)) && (!v4889 || (v4883)) && (!v4896 || (v4895)) && (!v5117 || (v5116))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v5117 || (v5119 != u64::MAX)) && (v5163)) { break 'b (k << 2) | OVERFLOW; }
+            if !((!v4842 || (v4841)) && (!v4856 || (v4846)) && (!v4873 || (v4851)) && (!v4865 || (v4864)) && (!v4879 || (v4878)) && (!v4889 || (v4883)) && (!v4896 || (v4895)) && (!v5117 || (v5116))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v5117 || (v5119 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v5163) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xffffffffffffffff) | (v5165 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v5166 << 0);
             t[2] = (t[2] & !0xffff) | (v5167 << 0);
@@ -4070,7 +4086,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v5642: u64 = v5439 | v5640;
             let v5643: u64 = v5440 | v5641;
             let v5644: u64 = v5441 | 0u64;
-            if !((v5639)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v5639) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
             t[0] = (t[0] & !0xffffffffffffffff) | (v5642 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v5643 << 0);
@@ -4130,7 +4146,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v5703: u64 = v5439 | v5701;
             let v5704: u64 = v5440 | v5702;
             let v5705: u64 = v5441 | 0u64;
-            if !((v5700)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v5700) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
             t[0] = (t[0] & !0xffffffffffffffff) | (v5703 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v5704 << 0);
@@ -4453,7 +4469,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v6347: u64 = v6145 | 0u64;
             let v6348: u64 = v6146 | v6346;
             let v6349: u64 = v6147 | 0u64;
-            if !((v6345)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v6345) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
             t[0] = (t[0] & !0xffffffffffffffff) | (v6347 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v6348 << 0);
@@ -4512,7 +4528,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v6407: u64 = v6145 | 0u64;
             let v6408: u64 = v6146 | v6406;
             let v6409: u64 = v6147 | 0u64;
-            if !((v6405)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v6405) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
             t[0] = (t[0] & !0xffffffffffffffff) | (v6407 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v6408 << 0);
@@ -4836,7 +4852,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v7052: u64 = v6849 | 0u64;
             let v7053: u64 = v6850 | v7050;
             let v7054: u64 = v6851 | v7051;
-            if !((v7049)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v7049) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
             t[0] = (t[0] & !0xffffffffffffffff) | (v7052 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v7053 << 0);
@@ -4896,7 +4912,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v7113: u64 = v6849 | 0u64;
             let v7114: u64 = v6850 | v7111;
             let v7115: u64 = v6851 | v7112;
-            if !((v7110)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v7110) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
             t[0] = (t[0] & !0xffffffffffffffff) | (v7113 << 0);
             t[1] = (t[1] & !0xffffffffffffffff) | (v7114 << 0);
@@ -5799,8 +5815,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -5811,7 +5828,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;

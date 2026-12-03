@@ -67,6 +67,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -189,7 +193,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v0: u64 = (s[0] >> 0) & 0x3f;
             let v1: i64 = (v0 as i64) + 0;
             let v9: i64 = v1.wrapping_add(1i64);
-            if !((v9 >= 0) && (v9 <= 61)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v9 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v9 <= 61) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v9 - 0) as u64) << 0);
             (1 << 2) | BUILT
         },
@@ -197,7 +202,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v2: u64 = (s[0] >> 6) & 0x3f;
             let v3: i64 = (v2 as i64) + 0;
             let v12: i64 = v3.wrapping_add(1i64);
-            if !((v12 >= 0) && (v12 <= 61)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v12 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v12 <= 61) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v12 - 0) as u64) << 6);
             (1 << 2) | BUILT
         },
@@ -205,7 +211,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v5: u64 = (s[0] >> 12) & 0x3f;
             let v6: i64 = (v5 as i64) + 0;
             let v15: i64 = v6.wrapping_add(1i64);
-            if !((v15 >= 0) && (v15 <= 61)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 >= 0) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 <= 61) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v15 - 0) as u64) << 12);
             (1 << 2) | BUILT
         },
@@ -217,14 +224,14 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v28: u64 = (s[0] >> 12) & 0x3f;
             let v29: i64 = (v28 as i64) + 0;
             let v31: i64 = v29.wrapping_sub(60i64);
-            if !((v31 != 0)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v31 != 0)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         5 => 'b: {
             let v28: u64 = (s[0] >> 12) & 0x3f;
             let v29: i64 = (v28 as i64) + 0;
             let v31: i64 = v29.wrapping_sub(60i64);
-            if !((v31 != 0)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v31 != 0)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             (1 << 2) | BUILT
         },
         _ => OVERFLOW,
@@ -298,7 +305,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v0: u64 = (s[0] >> 0) & 0x3f;
             let v1: i64 = (v0 as i64) + 0;
             let v9: i64 = v1.wrapping_add(1i64);
-            if !((v9 >= 0) && (v9 <= 61)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v9 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v9 <= 61) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v9 - 0) as u64) << 0);
             (1 << 2) | BUILT
         };
@@ -324,7 +332,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v2: u64 = (s[0] >> 6) & 0x3f;
             let v3: i64 = (v2 as i64) + 0;
             let v12: i64 = v3.wrapping_add(1i64);
-            if !((v12 >= 0) && (v12 <= 61)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v12 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v12 <= 61) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v12 - 0) as u64) << 6);
             (1 << 2) | BUILT
         };
@@ -350,7 +359,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v5: u64 = (s[0] >> 12) & 0x3f;
             let v6: i64 = (v5 as i64) + 0;
             let v15: i64 = v6.wrapping_add(1i64);
-            if !((v15 >= 0) && (v15 <= 61)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 >= 0) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v15 <= 61) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v15 - 0) as u64) << 12);
             (1 << 2) | BUILT
         };
@@ -398,7 +408,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v28: u64 = (s[0] >> 12) & 0x3f;
             let v29: i64 = (v28 as i64) + 0;
             let v31: i64 = v29.wrapping_sub(60i64);
-            if !((v31 != 0)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v31 != 0)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -423,7 +433,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v28: u64 = (s[0] >> 12) & 0x3f;
             let v29: i64 = (v28 as i64) + 0;
             let v31: i64 = v29.wrapping_sub(60i64);
-            if !((v31 != 0)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v31 != 0)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -787,8 +797,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -799,7 +810,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;

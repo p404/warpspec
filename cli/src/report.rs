@@ -118,6 +118,13 @@ pub struct Draft {
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
     pub alias: Option<AliasReport>,
+    /// The overflow sites of the model the check ran, from its generation
+    pub overflow_sites: Vec<crate::widen::Site>,
+    /// Evaluating the constants read or wrote outside the spec and cfg
+    pub effects: bool,
+    /// What adaptive re-layout did, and the layout flags the last run had; set once the
+    /// check is done
+    pub auto_widen: Option<(crate::widen::Log, crate::widen::Room)>,
 }
 
 /// A finished check
@@ -154,6 +161,9 @@ impl Draft {
             stopped_dfid: None,
             diagnostics: Diagnostics::default(),
             alias: None,
+            overflow_sites: Vec::new(),
+            effects: false,
+            auto_widen: None,
         }
     }
 }
@@ -194,9 +204,11 @@ impl Report {
                     }
                     EvalError::InitView => ("view_evaluation", None),
                 };
-                let mut error = json!({ "kind": kind, "invariant": invariant, "message": describe(verdict), "hint": eval_hint(e) });
-                if let EvalError::EncodingOverflow(OverflowSite::Next { action }) = e {
+                let cause = self.overflow_cause();
+                let mut error = json!({ "kind": kind, "invariant": invariant, "message": describe(verdict), "hint": eval_hint(e, cause) });
+                if let EvalError::EncodingOverflow(OverflowSite::Next { action, .. }) = e {
                     error["action"] = json!(action);
+                    error["cause"] = cause.map_or(Value::Null, crate::widen::Cause::to_json);
                 }
                 (Value::Null, error)
             }
@@ -245,6 +257,7 @@ impl Report {
             "checkpoint": self.draft.runner.as_ref().and_then(|r| r.get("checkpoint")).cloned(),
             "runner_log": self.draft.runner_log,
             "runner": self.draft.runner,
+            "auto_widen": self.widened().map_or(Value::Null, |(log, room)| log.to_json(*room)),
         });
         if let Some(a) = &self.draft.alias {
             out["alias"] = a.to_json();
@@ -271,6 +284,20 @@ impl Report {
             out["dump_dot"] = json!(dump);
         }
         out
+    }
+
+    /// What adaptive re-layout did, when it widened the layout or said why it did not
+    fn widened(&self) -> Option<&(crate::widen::Log, crate::widen::Room)> {
+        self.draft
+            .auto_widen
+            .as_ref()
+            .filter(|(log, _)| !log.steps.is_empty() || log.refused.is_some())
+    }
+
+    /// The cause of the overflow in Next the check stopped on, named against its site table
+    /// The cause auto-widening named for the overflow the check stopped on
+    pub fn overflow_cause(&self) -> Option<&crate::widen::Cause> {
+        self.draft.auto_widen.as_ref()?.0.cause.as_ref()
     }
 
     pub fn print_human(&self) {
@@ -350,7 +377,11 @@ impl Report {
                     Some(t) => println!("{t}"),
                     None => println!("{}", describe(&self.verdict)),
                 }
-                if let Some(h) = eval_hint(e) {
+                let cause = self.overflow_cause();
+                if let Some(c) = cause.filter(|c| **c != crate::widen::Cause::Unknown) {
+                    println!("The successor stopped the run because {}.", c.describe());
+                }
+                if let Some(h) = eval_hint(e, cause) {
                     println!("hint: {h}");
                 }
             }
@@ -402,6 +433,19 @@ impl Report {
         }
 
         print_diagnostics(&self.draft.diagnostics);
+        if let Some((log, room)) = self.widened()
+            && !log.steps.is_empty()
+        {
+            let words = room
+                .seq_words
+                .map_or("its default".to_string(), |n| n.to_string());
+            println!(
+                "A successor outgrew the state encoding, so the check ran again from the start with a wider one {} time{}, ending at --int-bits {} and --seq-words {words}.",
+                log.steps.len(),
+                plural(log.steps.len() as u64),
+                room.int_bits
+            );
+        }
         let t = &self.draft.timings;
         if let Some(c) = &self.draft.cache {
             let compile = if c.hit {
@@ -641,26 +685,38 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::Invariant(n)) => format!("Error: Evaluating invariant {n} failed."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a) })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Stopped(s) => format!("{}: {}", serde_json::to_value(s.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default().replace('_', " "), s.message),
         Verdict::Violations { found, .. } => describe(&found.primary().failure.verdict()),
     }
 }
 
-pub fn eval_hint(e: &EvalError) -> Option<&'static str> {
-    match e {
-        EvalError::EncodingOverflow(_) => Some(
-            "if TLC accepts the spec, an integer outgrew its inferred range, a variable changed tuple/record shape from Init without a TypeOK, or a set over a large universe outgrew its member capacity: declare the full domain in TypeOK, add an invariant such as Cardinality(s) <= k, or rerun with a larger --int-bits",
+pub fn eval_hint(e: &EvalError, cause: Option<&crate::widen::Cause>) -> Option<&'static str> {
+    use crate::widen::{Cause, SiteKind};
+    match (e, cause) {
+        (EvalError::EncodingOverflow(_), Some(Cause::EvalError)) => Some(
+            "TLC raises this error too, such as for a division by zero or a function applied outside its domain",
         ),
-        EvalError::Invariant(_) => Some(
+        (EvalError::EncodingOverflow(_), Some(Cause::Site(s))) if s.kind == SiteKind::Int => Some(
+            "bound the integer in TypeOK or a CONSTRAINT; past 32 bits TLC's integers overflow too",
+        ),
+        (EvalError::EncodingOverflow(_), Some(Cause::Site(s))) if s.kind == SiteKind::SeqLen => {
+            Some(
+                "bound the sequence's length with `Len(s) <= k` in TypeOK or a CONSTRAINT, or pass a larger --seq-words",
+            )
+        }
+        (EvalError::EncodingOverflow(_), _) => Some(
+            "if TLC accepts the spec, a value outgrew its inferred encoding (an integer its range, a sequence its words, a set over a large universe its member capacity) or a variable changed tuple/record shape from Init without a TypeOK: declare the full domain in TypeOK, add an invariant such as Cardinality(s) <= k, or rerun with a larger --int-bits or --seq-words",
+        ),
+        (EvalError::Invariant(_), _) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain",
         ),
-        EvalError::InitView => Some(
+        (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain",
         ),
-        EvalError::Assumption(_) => None,
+        (EvalError::Assumption(_), _) => None,
     }
 }
 

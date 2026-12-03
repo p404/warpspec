@@ -307,8 +307,9 @@ pub struct RtConstraint {
     pub stmts: Vec<String>,
     /// Whether the conjuncts hold, which prunes the successor where they do not
     pub holds: String,
-    /// Whether the checks evaluating them raised hold, which stops the run where they do not
-    pub checks: String,
+    /// The checks evaluating them raised, each of which stops the run where it fails, with its
+    /// overflow site (0 for an error TLC raises)
+    pub checks: Vec<(String, u32)>,
     /// The temps of its effects, in evaluation order
     pub effects: Vec<String>,
 }

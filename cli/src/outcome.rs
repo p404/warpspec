@@ -129,9 +129,13 @@ pub enum EvalError {
 pub enum OverflowSite {
     /// Evaluating the named invariant (TLC's exit 76)
     Invariant(String),
-    /// Computing a successor (TLC's exit 75), with the action that overflowed when the
-    /// counterexample trace names it
-    Next { action: Option<String> },
+    /// Computing a successor (TLC's exit 75), with the action that overflowed and the
+    /// overflow site its failed check left when the counterexample trace names them: 0 for
+    /// an error TLC raises too, else an entry of the generator's site table, from 1
+    Next {
+        action: Option<String>,
+        site: Option<u64>,
+    },
 }
 
 /// One kind of failure a `--continue` search counts and traces apart
@@ -157,7 +161,10 @@ impl Failure {
             Self::Evaluation(n) => Verdict::Error(EvalError::Invariant(n.clone())),
             Self::EncodingOverflow(n) => Verdict::Error(EvalError::EncodingOverflow(match n {
                 Some(n) => OverflowSite::Invariant(n.clone()),
-                None => OverflowSite::Next { action: None },
+                None => OverflowSite::Next {
+                    action: None,
+                    site: None,
+                },
             })),
             Self::Deadlock => Verdict::Deadlock,
         }
@@ -648,15 +655,24 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     let msg = report.message();
     let verdict = match msg.split_once("checker error: ") {
         Some((_, errs)) => match checker_errors(errs) {
-            // the trace of an overflow in Next names the action that overflowed
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None })) => {
-                let action = raw
+            // the trace of an overflow in Next names the action that overflowed, and the
+            // site of the check that failed
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+                action: None,
+                site: None,
+            })) => {
+                let violation = raw
                     .as_ref()
                     .map(|v| &v["violation"])
-                    .filter(|v| v["kind"] == "encoding overflow")
+                    .filter(|v| v["kind"] == "encoding overflow");
+                let action = violation
                     .and_then(|v| v["name"].as_str())
                     .map(str::to_string);
-                Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action }))
+                let site = violation.and_then(|v| v["site"].as_u64());
+                Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+                    action,
+                    site,
+                }))
             }
             v => v,
         },
@@ -948,7 +964,10 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
         } else if part == tla_gpu_host::generated::INIT_VIEW_ERROR {
             CheckerError::InitView
         } else if part == "encoding overflow" {
-            CheckerError::Overflow(OverflowSite::Next { action: None })
+            CheckerError::Overflow(OverflowSite::Next {
+                action: None,
+                site: None,
+            })
         } else if part == "deadlock" {
             CheckerError::Deadlock
         } else if matches!(part, "table full" | "frontier full" | "compact set full") {
@@ -1048,6 +1067,7 @@ mod tests {
             },
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
                 action: None,
+                site: None,
             })),
             Verdict::Deadlock,
         ]
@@ -1186,7 +1206,8 @@ mod tests {
         assert!(matches!(
             checker_errors("encoding overflow, table full"),
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
-                action: None
+                action: None,
+                site: None
             }))
         ));
         assert!(matches!(

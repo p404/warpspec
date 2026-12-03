@@ -64,6 +64,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -179,7 +183,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1: i64 = (v0 as i64) + 0;
             let v7: i64 = v1.wrapping_add(1i64);
             let v8: bool = v7 <= 2i64;
-            if !((v8)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v8)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         1 => 'b: {
@@ -195,8 +199,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v14: u64 = if v11 { 1u64 } else { v5 };
             let v15: bool = v10 == 1;
             let v16: u64 = if v15 { 1u64 } else { v6 };
-            if !((v8) && (v8)) { break 'b (1 << 2) | OVERFLOW; }
-            if !((v7 >= 0) && (v7 <= 4)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v8) && (v8)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v7 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v7 <= 4) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc0) | (v14 << 6);
             t[0] = (t[0] & !0x300) | (v16 << 8);
             t[0] = (t[0] & !0x7) | (((v7 - 0) as u64) << 0);
@@ -219,7 +224,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v31: i64 = (v30 as i64) + 0;
             let v35: i64 = v31.wrapping_add(1i64);
             let v36: bool = v35 <= 2i64;
-            if !((v36)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v36)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         4 => 'b: {
@@ -235,8 +240,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v42: u64 = if v39 { 2u64 } else { v33 };
             let v43: bool = v38 == 1;
             let v44: u64 = if v43 { 2u64 } else { v34 };
-            if !((v36) && (v36)) { break 'b (1 << 2) | OVERFLOW; }
-            if !((v35 >= 0) && (v35 <= 4)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v36) && (v36)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v35 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v35 <= 4) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc0) | (v42 << 6);
             t[0] = (t[0] & !0x300) | (v44 << 8);
             t[0] = (t[0] & !0x38) | (((v35 - 0) as u64) << 3);
@@ -326,7 +332,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1: i64 = (v0 as i64) + 0;
             let v7: i64 = v1.wrapping_add(1i64);
             let v8: bool = v7 <= 2i64;
-            if !((v8)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v8)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -360,8 +366,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v14: u64 = if v11 { 1u64 } else { v5 };
             let v15: bool = v10 == 1;
             let v16: u64 = if v15 { 1u64 } else { v6 };
-            if !((v8) && (v8)) { break 'b (1 << 2) | OVERFLOW; }
-            if !((v7 >= 0) && (v7 <= 4)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v8) && (v8)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v7 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v7 <= 4) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc0) | (v14 << 6);
             t[0] = (t[0] & !0x300) | (v16 << 8);
             t[0] = (t[0] & !0x7) | (((v7 - 0) as u64) << 0);
@@ -420,7 +427,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v31: i64 = (v30 as i64) + 0;
             let v35: i64 = v31.wrapping_add(1i64);
             let v36: bool = v35 <= 2i64;
-            if !((v36)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v36)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -454,8 +461,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v42: u64 = if v39 { 2u64 } else { v33 };
             let v43: bool = v38 == 1;
             let v44: u64 = if v43 { 2u64 } else { v34 };
-            if !((v36) && (v36)) { break 'b (1 << 2) | OVERFLOW; }
-            if !((v35 >= 0) && (v35 <= 4)) { break 'b (1 << 2) | OVERFLOW; }
+            if !((v36) && (v36)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v35 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v35 <= 4) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xc0) | (v42 << 6);
             t[0] = (t[0] & !0x300) | (v44 << 8);
             t[0] = (t[0] & !0x38) | (((v35 - 0) as u64) << 3);
@@ -843,8 +851,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -855,7 +864,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;

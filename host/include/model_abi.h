@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 6, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 7, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -14,7 +14,9 @@
  * --coverage need. Version 4 appends runtime, which a model running TLC's TLCGet, TLCSet,
  * Print or PrintT sets. Version 5 appends pruned, for a model that checks the states CONSTRAINT
  * or ACTION_CONSTRAINT prunes. Version 6 appends invariant_failed, which checks one invariant
- * alone so --continue reports every invariant a state violates; a runner reads all six
+ * alone so --continue reports every invariant a state violates. Version 7 appends
+ * overflow_site, which names what an overflowing action's failed check was; a runner reads all
+ * seven
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -23,7 +25,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 6u
+#define WS_ABI_VERSION 7u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -196,6 +198,10 @@ typedef struct {
     /* version 6, optional: the invariants_hold code of the invariant at the 1-based index k
        into invariant_names alone, 0 when it holds; NULL with a runtime table */
     uint32_t (*invariant_failed)(void *ctx, const uint64_t *state, uint32_t k);
+    /* version 7, optional: 1 + the overflow site overflow_slot's failed check left (0 for an
+       error TLC raises too, else an entry of the generator's site table, from 1), or 0 when
+       the model cannot name one */
+    uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
 } ws_model_vtable;
 
 #endif

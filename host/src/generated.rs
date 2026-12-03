@@ -83,8 +83,10 @@ pub trait Spec: 'static {
 /// The action of Next that overflowed from a state, as far as the model can name it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowAction {
-    /// The first slot, in the order `successors` tries them, whose action overflowed
-    Slot(u32),
+    /// The first slot, in the order `successors` tries them, whose action overflowed, with
+    /// the overflow site its failed check left when the model names one: 0 for an error TLC
+    /// raises too, else an entry of the generator's `site:` table, from 1
+    Slot { slot: u32, site: Option<u64> },
     /// An action overflowed, but the model does not say which: a model library's overflow
     /// event names no slot
     #[cfg_attr(not(feature = "dynamic"), allow(dead_code, reason = "only the dynamic feature loads model libraries"))]
@@ -729,8 +731,10 @@ macro_rules! models {
 
                 fn overflow_action(s: &Self::St) -> Option<$crate::generated::OverflowAction> {
                     let mut first = None;
-                    $name::trace::overflows(s, |k| {
-                        first.get_or_insert(k);
+                    $name::trace::overflows(s, |slot, site| {
+                        // the model's NO_SITE, for a check that names none such as the VIEW's
+                        let site = (site != u64::MAX).then_some(site);
+                        first.get_or_insert($crate::generated::OverflowAction::Slot { slot, site });
                     });
                     // a sequence a pruned successor's capacity cut short leaves the encoding
                     // too, as the search counts it; only a fallback, since a run that did not
@@ -738,11 +742,11 @@ macro_rules! models {
                     if first.is_none() {
                         $name::trace::pruned(s, |k, code, _| {
                             if code == $name::PRUNED_TRUNCATED {
-                                first.get_or_insert(k);
+                                first.get_or_insert($crate::generated::OverflowAction::Slot { slot: k, site: None });
                             }
                         });
                     }
-                    first.map($crate::generated::OverflowAction::Slot)
+                    first
                 }
 
                 fn slot_of(fp: u64, cap: u64) -> u64 {
@@ -825,6 +829,7 @@ models! {
     trace_deadlock => "../../model/gen/trace_deadlock.rs",
     trace_rich => "../../model/gen/trace_rich.rs",
     trace_values => "../../model/gen/trace_values.rs",
+    trace_wideseq => "../../model/gen/trace_wideseq.rs",
     trace_twoinv => "../../model/gen/trace_twoinv.rs",
     continue_all => "../../model/gen/continue_all.rs",
     trace_overflow => "../../model/gen/trace_overflow.rs",

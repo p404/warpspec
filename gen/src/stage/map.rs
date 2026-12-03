@@ -5,7 +5,7 @@
 //! so every operation reads a value only under its bit, and packing writes zero bits there,
 //! which keeps equal maps equal as words
 
-use super::{Bind, Cx, Env, Gen, Kind, V, bind, bv, graph, mask};
+use super::{Bind, Cx, Env, Gen, Kind, V, Why, bind, bv, graph, mask, overflow};
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
 use crate::ty::{Lay, Ty};
 use std::collections::BTreeMap;
@@ -623,7 +623,8 @@ impl<'a> Gen<'a> {
 
     /// Raises TLC's error where `sure` holds and stops the run where `unsure` does
     fn raise_sure(&self, cx: &mut Cx, (sure, unsure): (V, V)) -> R<()> {
-        for (c, kind) in [(sure, Kind::Error), (unsure, Kind::Overflow)] {
+        let unsure_kind = overflow(Why::Value, "function", "its keys");
+        for (c, kind) in [(sure, Kind::Error), (unsure, unsure_kind)] {
             if !matches!(c, V::C(CV::Bool(false))) {
                 let ok = self.not(cx, c)?;
                 self.check(cx, bv(&ok)?, kind);
@@ -1003,7 +1004,8 @@ impl<'a> Gen<'a> {
                             crate::stage::want(keys, &CV::Int(k));
                             let ok = self.not(cx, inside)?;
                             if !matches!(ok, V::C(CV::Bool(true))) {
-                                self.check(cx, bv(&ok)?, Kind::Overflow);
+                                let k = overflow(Why::Value, "function", "its keys");
+                                self.check(cx, bv(&ok)?, k);
                             }
                         }
                     }
@@ -1027,7 +1029,8 @@ impl<'a> Gen<'a> {
                     let one =
                         Self::under(cx, &cs, true, |cx| self.as_map(cx, &V::C(x.clone()), keys))?;
                     let Some((d, vs)) = one else {
-                        self.check(cx, format!("{c} != {i}"), Kind::Overflow);
+                        let k = overflow(Why::Value, "function", "its keys");
+                        self.check(cx, format!("{c} != {i}"), k);
                         continue;
                     };
                     let m = V::Map {
@@ -1062,7 +1065,8 @@ impl<'a> Gen<'a> {
                             crate::stage::want(keys, &k);
                             let ok = self.not(cx, has)?;
                             if !matches!(ok, V::C(CV::Bool(true))) {
-                                self.check(cx, bv(&ok)?, Kind::Overflow);
+                                let k = overflow(Why::Value, "function", "its keys");
+                                self.check(cx, bv(&ok)?, k);
                             }
                         }
                     }
@@ -1086,7 +1090,8 @@ impl<'a> Gen<'a> {
                         }
                         None => {
                             crate::stage::want(keys, &k);
-                            self.check(cx, "false".into(), Kind::Overflow);
+                            let k = overflow(Why::Value, "function", "its keys");
+                            self.check(cx, "false".into(), k);
                         }
                     }
                 }
@@ -1335,7 +1340,8 @@ impl<'a> Gen<'a> {
             let both = self.and(cx, other, empty)?;
             if !matches!(both, V::C(CV::Bool(false))) {
                 let ok = self.not(cx, both)?;
-                self.check(cx, bv(&ok)?, Kind::Overflow);
+                let k = overflow(Why::Value, "function", "its keys");
+                self.check(cx, bv(&ok)?, k);
             }
         }
         for i in 0..keys.len() {
@@ -1424,7 +1430,8 @@ impl<'a> Gen<'a> {
         }
         if !matches!(ok, V::C(CV::Bool(true))) {
             self.widen_to_map(elem, cap, &graph);
-            self.check(cx, bv(&ok)?, Kind::Overflow);
+            let k = overflow(Why::Value, "function", "its keys");
+            self.check(cx, bv(&ok)?, k);
         }
         let long = self.and(cx, ok, long)?;
         if !matches!(long, V::C(CV::Bool(false))) {
@@ -1432,7 +1439,7 @@ impl<'a> Gen<'a> {
             let kind = if *cap_c {
                 Kind::Constrained
             } else {
-                Kind::Overflow
+                overflow(Why::SeqLen, "sequence", format!("at most {cap} elements"))
             };
             self.check(cx, bv(&fits)?, kind);
         }
@@ -1454,12 +1461,12 @@ impl<'a> Gen<'a> {
                 _ => unreachable!(),
             };
             if ew > 0 {
-                parts.push(format!("({e} << {})", lw + ew * (k as u32 - 1)));
+                parts.push(wd.shl(&e, lw + ew * (k as u32 - 1)));
             }
         }
         let len = Self::count_code(&select(dom, &held));
         parts.insert(0, wd.up(&format!("({len} as u64)")));
-        Ok(format!("({})", parts.join(" | ")))
+        Ok(format!("({})", wd.or_all(&parts)))
     }
 
     /// `[x \in S |-> e]` over a domain known only at run time: each key S may hold, in it when
@@ -1560,7 +1567,8 @@ impl<'a> Gen<'a> {
         }
         if !matches!(unsure, V::C(CV::Bool(false))) {
             let ok = self.not(cx, unsure)?;
-            self.check(cx, bv(&ok)?, Kind::Overflow);
+            let k = overflow(Why::Value, "function", "its keys");
+            self.check(cx, bv(&ok)?, k);
         }
         Ok(acc)
     }
@@ -2259,7 +2267,11 @@ impl<'a> Gen<'a> {
                 match (v_class(a), v_class(b)) {
                     (Some(x), Some(y)) if clashes(x, y) => {
                         let ok = self.not(cx, both)?;
-                        let kind = if sorted { Kind::Error } else { Kind::Overflow };
+                        let kind = if sorted {
+                            Kind::Error
+                        } else {
+                            overflow(Why::Value, "comparison", "values it orders")
+                        };
                         self.check(cx, bv(&ok)?, kind);
                     }
                     (Some(Class::Fun), Some(Class::Fun)) => {
@@ -2271,7 +2283,7 @@ impl<'a> Gen<'a> {
                             let kind = if sorted && ms.len() == 2 {
                                 Kind::Error
                             } else {
-                                Kind::Overflow
+                                overflow(Why::Value, "comparison", "values it orders")
                             };
                             let ok = self.not(cx, err)?;
                             self.check(cx, bv(&ok)?, kind);
@@ -2324,11 +2336,13 @@ impl<'a> Gen<'a> {
         let ix = match same {
             (V::C(CV::Bool(true)), ix) => ix,
             (V::C(CV::Bool(false)), _) => {
-                self.check(cx, "false".into(), Kind::Overflow);
+                let k = overflow(Why::Value, "function", "its keys");
+                self.check(cx, "false".into(), k);
                 return Ok(None);
             }
             (b, ix) => {
-                self.check(cx, bv(&b)?, Kind::Overflow);
+                let k = overflow(Why::Value, "function", "its keys");
+                self.check(cx, bv(&b)?, k);
                 ix
             }
         };

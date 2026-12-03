@@ -888,6 +888,8 @@ fn action<P: Spec>(slot: Option<u32>) -> &'static str {
 /// for an invariant target. An overflow's trace names the action that overflowed from its
 /// last state
 pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Rendered> {
+    // an overflow's site: what its failed check was, when the model names it
+    let mut site = None;
     let (kind, name, head) = match (path.target, inv) {
         (Target::Deadlock, _) => ("deadlock", None, "Error: Deadlock reached.".to_string()),
         (Target::Overflow, _) => {
@@ -903,8 +905,9 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Re
             let action = P::overflow_action(last);
             crate::rt::mute(was);
             match action.ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
-                OverflowAction::Slot(k) => {
-                    let a = op_name(slot_name::<P>(k));
+                OverflowAction::Slot { slot, site: s } => {
+                    site = s;
+                    let a = op_name(slot_name::<P>(slot));
                     ("encoding overflow", Some(a), format!("Error: Encoding overflow computing a successor of state {n} with action {a}"))
                 }
                 OverflowAction::Unnamed => ("encoding overflow", None, format!("Error: Encoding overflow computing a successor of state {n}")),
@@ -962,7 +965,11 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Re
         steps.push(step_json::<P>(s, i + 1, action::<P>(*slot), *slot)?);
     }
 
-    Ok(Rendered { text, json: json!({"violation": {"kind": kind, "name": name}, "trace": steps}) })
+    let mut violation = json!({"kind": kind, "name": name});
+    if let Some(s) = site {
+        violation["site"] = json!(s);
+    }
+    Ok(Rendered { text, json: json!({"violation": violation, "trace": steps}) })
 }
 
 /// A liveness counterexample: a behavior that runs from an initial state through `stem` into
@@ -1122,7 +1129,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::generated::{pruned_kept_trace, pruned_unshown, trace_deadinv, trace_deadlock, trace_diehard, trace_hanoi, trace_invdepths, trace_mcdieharder, trace_missionaries, trace_overflow, trace_pruned, trace_pruned_init, trace_rich, trace_samelevel, trace_twoinv, trace_values};
+    use crate::generated::{pruned_kept_trace, pruned_unshown, trace_deadinv, trace_deadlock, trace_diehard, trace_hanoi, trace_invdepths, trace_mcdieharder, trace_missionaries, trace_overflow, trace_pruned, trace_pruned_init, trace_rich, trace_samelevel, trace_twoinv, trace_values, trace_wideseq};
 
     /// One state of a TLC counterexample: the action into it and each variable's value
     #[derive(Debug)]
@@ -1493,6 +1500,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sequences_past_two_words_print_as_tlc() {
+        type P = trace_wideseq::Params;
+        const { assert!(trace_wideseq::W >= 4) };
+        let p = check::<P>(Want::Invariant("Bad"), "regress/trace_wideseq-w1.log", true);
+        let last = p.states.last().unwrap();
+        let s = P::meta().var_names.iter().position(|x| *x == "s").unwrap();
+        let want: Vec<i64> = (4..=19).map(|i| 50 * i).collect();
+        assert_eq!(P::decode_var(last, s).unwrap().to_json(), json!(want));
+        let mut text = String::new();
+        P::fmt_var(last, s, &mut text).unwrap();
+        let items: Vec<String> = want.iter().map(i64::to_string).collect();
+        assert_eq!(text, format!("<<{}>>", items.join(", ")));
+    }
+
+    #[test]
     fn canon_sorts() {
         assert_eq!(canon("{m1, c1}"), canon("{c1,  m1}"));
         assert_eq!(canon("[E |-> {m1, c2}, W |-> {}]"), canon("[W |-> {}, E |-> {c2, m1}]"));
@@ -1554,6 +1576,7 @@ pub(crate) mod tests {
         text_matches_model::<trace_values::Params>();
         text_matches_model::<trace_rich::Params>();
         text_matches_model::<trace_hanoi::Params>();
+        text_matches_model::<trace_wideseq::Params>();
     }
 
     #[test]
@@ -1721,7 +1744,7 @@ pub(crate) mod tests {
         let r = render::<P>(&p, None).unwrap();
         assert!(r.text.starts_with("Error: Encoding overflow computing a successor of state 3 with action Div.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", r.text);
         assert!(r.text.ends_with("State 3: <Inc>\nx = 2\n\n"), "{}", r.text);
-        assert_eq!(r.json["violation"], json!({"kind": "encoding overflow", "name": "Div"}));
+        assert_eq!(r.json["violation"], json!({"kind": "encoding overflow", "name": "Div", "site": 0}));
         assert_eq!(r.json["trace"][2]["vars"], json!({"x": 2}));
     }
 

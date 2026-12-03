@@ -468,8 +468,9 @@ fn state_ty(m: &Module) -> Ty {
 /// `ws_traced_successors`: the model's successors with the slot that built each, in the order
 /// `successors` emits them, as the generated Rust `trace::successors` walks them over the slot
 /// functions every generated model has, `enabled`, `build` and, for a family slot, `cursor_done`;
-/// and `ws_overflow_slot`: 1 + the first slot whose action overflows, as `trace::overflows`
-/// finds it, or 0
+/// `ws_overflow_slot`: 1 + the first slot whose action overflows, as `trace::overflows`
+/// finds it, or 0; and `ws_overflow_site`: 1 + the overflow site that slot's failed check
+/// left in its successor's first word, or 0
 fn traced_successors(types: &mut Types, m: &Module) -> R<String> {
     let state_t = state_ty(m);
     let state = types.name(&state_t)?;
@@ -585,7 +586,12 @@ fn traced_successors(types: &mut Types, m: &Module) -> R<String> {
         "                if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {\n                    return k + 1u;\n                }\n",
         "    return 0u;\n",
     );
-    Ok(traced + &overflow)
+    let site = walk(
+        "static WS_UNUSED uint64_t ws_overflow_site(const uint64_t *s)",
+        "                if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {\n                    return t.v[0] + 1u;\n                }\n",
+        "    return 0u;\n",
+    );
+    Ok(traced + &overflow + &site)
 }
 
 /// What a function's body needs known before it is written

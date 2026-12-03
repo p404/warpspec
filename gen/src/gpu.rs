@@ -178,7 +178,9 @@ fn pruned_checks(skips: &str, b: Blocker, model: &Model, src: Option<&Source>) -
 /// Calls `f` with the path, type and width of every wide sequence under `lay`
 fn wides(lay: &Lay, path: &str, f: &mut impl FnMut(&str, &Ty, u32)) {
     match lay {
-        Lay::Wide(lo, hi, t) => f(path, t, lo.width + hi.width),
+        // only a u128 is a wide integer; a wider sequence is a `[u64; n]` of words
+        Lay::Wide(ps, t) if ps.len() == 2 => f(path, t, ps.iter().map(|p| p.width).sum()),
+        Lay::Wide(..) => {}
         Lay::Rec(fs) => fs
             .iter()
             .for_each(|(n, l)| wides(l, &format!("{path}.{n}"), f)),

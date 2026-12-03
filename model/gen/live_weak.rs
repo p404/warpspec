@@ -61,6 +61,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -134,7 +138,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v3: u64 = (s[0] >> 0) & 0x1f;
             let v4: i64 = (v3 as i64) + 0;
             let v5: i64 = 1i64.wrapping_sub(v4);
-            if !((v5 >= 0) && (v5 <= 31)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v5 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v5 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1f) | (((v5 - 0) as u64) << 0);
             (1 << 2) | BUILT
         },
@@ -213,7 +218,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v3: u64 = (s[0] >> 0) & 0x1f;
             let v4: i64 = (v3 as i64) + 0;
             let v5: i64 = 1i64.wrapping_sub(v4);
-            if !((v5 >= 0) && (v5 <= 31)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v5 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v5 <= 31) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1f) | (((v5 - 0) as u64) << 0);
             (1 << 2) | BUILT
         };
@@ -550,8 +556,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -562,7 +569,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;

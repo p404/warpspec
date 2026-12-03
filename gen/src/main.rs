@@ -53,6 +53,11 @@ struct Args {
     /// a value below them
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=32))]
     int_bits: Option<u32>,
+    /// Words for a sequence whose type and constraints give no length bound: it holds as
+    /// many elements as that many 64-bit words fit, 1 to 16. When not given, one word, or
+    /// two when one holds fewer than 8 elements
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16))]
+    seq_words: Option<u32>,
     /// Extra directories to look for EXTENDS modules in, before the built-in CommunityModules
     #[arg(long)]
     lib: Vec<PathBuf>,
@@ -1265,8 +1270,8 @@ pub struct Slot {
 /// value the constraint prunes need not fit the layout, as TLC needs no encoding for it
 pub struct SlotConstraint {
     /// The checks evaluating the constraint raised, each of which stops the run when it fails,
-    /// as TLC's error would
-    pub checks: Vec<String>,
+    /// as TLC's error would, with its overflow site (0 for an error TLC raises)
+    pub checks: Vec<(String, u32)>,
     /// The constraint itself
     pub holds: String,
 }
@@ -1342,6 +1347,8 @@ pub struct Model {
     pub live: liveness::LiveCode,
     /// what TLC's runtime operators need, for a model that runs them as the search does
     pub rt: Option<rt::RtModel>,
+    /// The overflow sites the slots' checks name, `stage::SiteId(i + 1)` for entry i
+    pub sites: Vec<stage::Site>,
 }
 
 /// The cfg's VIEW staged over `s`: the statements, the checks evaluating it raised (joined, or
@@ -1722,6 +1729,8 @@ fn compile(
     promoted: &mut BTreeSet<String>,
 ) -> Result<(Model, Report)> {
     cv::UNDECIDED_ORDER.with(|u| u.take());
+    stage::SITES.with(|t| *t.borrow_mut() = Default::default());
+    stage::reset_word_helpers();
     promoted.clear();
     let res = compile_staged(args, extra, reach, promoted).map_err(|e| {
         if promoted.is_empty() {
@@ -2303,7 +2312,8 @@ fn compile_staged(
         types.iter_mut().for_each(|(_, t)| t.unclaim());
     }
     for (n, t) in &mut types {
-        t.close(int_bits, n, &mut notes).map_err(e)?;
+        t.close(int_bits, args.seq_words, n, &mut notes)
+            .map_err(e)?;
         // after `close`, so the slack an open side gets still counts from the invariant's
         // bound rather than from past it
         t.widen(int_bits, reach, &mut notes);
@@ -2353,7 +2363,8 @@ fn compile_staged(
     let view = match view_def {
         None => None,
         Some((n, body, kept)) => {
-            let (code, line) = view_code(&g, n, body, kept, int_bits, &mut notes)?;
+            let (code, line) =
+                view_code(&g, n, body, kept, (int_bits, args.seq_words), &mut notes)?;
             type_lines.push(line);
             notes.push(format!(
                 "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which can differ from TLC's even with one worker: TLC orders strings by their first appearance in the spec, and several threads or the GPU fix no order"
@@ -2709,7 +2720,12 @@ fn compile_staged(
         let mut missing = Vec::new();
         for (n, l) in &lay.vars {
             match b.assigns.get(n).cloned() {
-                Some(v) => g.write_lay(&mut b, l, &v, &mut writes).map_err(e)?,
+                Some(v) => {
+                    stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
+                    let wrote = g.write_lay(&mut b, l, &v, &mut writes);
+                    stage::STORE.with(|s| *s.borrow_mut() = None);
+                    wrote.map_err(e)?
+                }
                 None => missing.push(n.clone()),
             }
         }
@@ -2728,7 +2744,8 @@ fn compile_staged(
             // slot stops the run once its guards hold, before any CONSTRAINT could prune it
             incomplete.push(format!("{label} ({})", missing.join(", ")));
             b.checks.clear();
-            b.checks.push(("false".into(), stage::Kind::Overflow));
+            let k = stage::overflow(stage::Why::Value, "Next", "a value for every variable");
+            b.checks.push(("false".into(), k));
             writes.clear();
         } else {
             // an ACTION_CONSTRAINT prunes the transition as a CONSTRAINT prunes the state; its
@@ -2863,19 +2880,21 @@ fn compile_staged(
         };
         // a check raised while evaluating the constraint stops the run, as TLC's error
         // would, rather than pruning the successor
-        let ovf: Vec<String> = cx.checks.iter().map(|(c, _)| format!("({c})")).collect();
-        let join = |xs: &[String]| {
-            if xs.is_empty() {
-                "true".to_string()
-            } else {
-                xs.join(" && ")
-            }
+        let ovf: Vec<(String, u32)> = cx
+            .checks
+            .iter()
+            .map(|(c, k)| (format!("({c})"), stage::site_of(*k)))
+            .collect();
+        let expr = if parts.is_empty() {
+            "true".to_string()
+        } else {
+            parts.join(" && ")
         };
         let effects = cx.effects.take_run();
         Some(rt::RtConstraint {
             stmts: cx.stmts,
-            holds: join(&parts),
-            checks: join(&ovf),
+            holds: expr,
+            checks: ovf,
             effects,
         })
     } else {
@@ -3116,6 +3135,7 @@ fn compile_staged(
         init_error,
         live,
         rt,
+        sites: stage::SITES.with(|t| t.borrow().0.clone()),
     };
     notes.extend(g.builtins.take_notes());
     let report = Report {
@@ -3172,7 +3192,11 @@ fn stage_constraint<'a>(
             Err(m) => return Err(m),
         }
     }
-    let checks: Vec<String> = cx.checks.iter().map(|(c, _)| format!("({c})")).collect();
+    let checks: Vec<(String, u32)> = cx
+        .checks
+        .iter()
+        .map(|(c, k)| (format!("({c})"), stage::site_of(*k)))
+        .collect();
     if parts.is_empty() && checks.is_empty() {
         return Ok(None);
     }
@@ -3949,6 +3973,14 @@ fn run(args: &Args) -> Result<()> {
             }
         }
     }
+    // each overflow site a slot's `build` may leave in t[0], which a run that stops on an
+    // overflow reports and `warpspec check` reads to widen the encoding
+    for (i, site) in model.sites.iter().enumerate() {
+        eprintln!(
+            "site: {}",
+            serde_json::json!({ "id": i + 1, "kind": site.why.name(), "at": site.at, "detail": site.detail })
+        );
+    }
     eprintln!(
         "{}: {} words, {} slots, {} initial states, deadlock check {}, {} liveness checks",
         args.out.display(),
@@ -4332,7 +4364,7 @@ fn view_code<'a>(
     n: &str,
     body: &'a Ast,
     kept: bool,
-    int_bits: u32,
+    (int_bits, seq_words): (u32, Option<u32>),
     notes: &mut Vec<String>,
 ) -> Result<(ViewCode, String)> {
     let mut cx = Cx::on("s");
@@ -4366,7 +4398,7 @@ fn view_code<'a>(
             "VIEW {n}: its value can be a set of values TLC cannot order, such as {{TRUE, 1}}, which TLC fails to fingerprint on the states holding one; such a view is not supported"
         );
     }
-    t.close(int_bits, VIEW_PATH, notes)
+    t.close(int_bits, seq_words, VIEW_PATH, notes)
         .map_err(|m| eyre!("VIEW {n}: {m}"))?;
     let line = format!("VIEW {n}: {}", describe(&t));
     let mut layout =
@@ -6845,21 +6877,25 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         }
     }
 
-    /// A sequence of 12 10-bit elements fits two words; one of 13 needs more than 128 bits
+    /// A sequence of 12 10-bit elements fits two words, one of 13 three, and one of 101
+    /// sixteen, the most a sequence spans; one of 102 needs 1027 bits
     #[test]
-    fn sequences_wider_than_two_words_are_refused() {
+    fn sequences_span_up_to_sixteen_words() {
         let main = |k: u32| {
             format!(
                 "EXTENDS Naturals, Sequences\nVARIABLE s\nTypeOK == s \\in Seq(0..1023) /\\ Len(s) <= {k}\nInit == s = <<>>\nNext == Len(s) < {k} /\\ s' = Append(s, 1023)"
             )
         };
         let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-        let fits = compile_main("wide12", &[("Main", &main(12))], cfg);
-        assert!(fits.is_ok(), "{fits:?}");
-        let err = compile_main("wide13", &[("Main", &main(13))], cfg)
-            .expect_err("a 134-bit sequence is refused");
+        for (k, words) in [(12, 2), (13, 3), (101, 16)] {
+            let (m, _) = compile_model(&format!("wide{k}"), &[("Main", &main(k))], cfg)
+                .unwrap_or_else(|e| panic!("{k} elements: {e:?}"));
+            assert_eq!(m.layout.words, words, "{k} elements");
+        }
+        let err = compile_main("wide102", &[("Main", &main(102))], cfg)
+            .expect_err("a 1027-bit sequence is refused");
         assert!(
-            format!("{err:?}").contains("a sequence of 134 bits does not fit 128 bits"),
+            format!("{err:?}").contains("a sequence of 1027 bits does not fit 16 words"),
             "{err:?}"
         );
         // a function whose domain is not 1..n is no sequence, though its values would fit one

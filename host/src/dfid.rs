@@ -536,7 +536,7 @@ mod tests {
         let stop = stopped::<trace_overflow::Params>(10);
         assert_eq!(stop.cause, Cause::Overflow);
         let r = stop.trace.as_ref().expect("a trace");
-        assert_eq!(r.json["violation"], json!({"kind": "encoding overflow", "name": "Div"}));
+        assert_eq!(r.json["violation"], json!({"kind": "encoding overflow", "name": "Div", "site": 0}));
         assert_eq!(trace_states(&stop), vec![json!({"x": 0}), json!({"x": 1}), json!({"x": 2})]);
         assert!(r.text.starts_with("Error: Encoding overflow computing a successor of state 3 with action Div.\n"), "{}", r.text);
     }

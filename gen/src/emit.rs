@@ -105,35 +105,33 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
         sl.cx
             .cut
             .iter()
-            .filter(|c| c.kind == Kind::Overflow)
+            .filter(|c| c.kind.overflows())
             .map(|c| c.ix)
-            .filter(|i| {
-                sl.cx
-                    .checks
-                    .get(*i)
-                    .is_some_and(|(_, k)| *k == Kind::Overflow)
-            })
+            .filter(|i| sl.cx.checks.get(*i).is_some_and(|(_, k)| k.overflows()))
             .collect()
     } else {
         Vec::new()
     };
-    let pick_cut = |range: std::ops::Range<usize>| -> Vec<String> {
+    let pick_cut = |range: std::ops::Range<usize>| -> Vec<(String, u32)> {
         let mut ix: Vec<usize> = cut.iter().copied().filter(|i| range.contains(i)).collect();
         ix.sort_unstable();
         ix.dedup();
         ix.iter()
-            .map(|i| format!("({})", sl.cx.checks[*i].0))
+            .map(|i| {
+                let (c, k) = &sl.cx.checks[*i];
+                (format!("({c})"), crate::stage::site_of(*k))
+            })
             .collect()
     };
     let next_cut = pick_cut(0..next.len());
     let action_cut = pick_cut(next.len()..sl.cx.checks.len());
-    let ovf: Vec<String> = sl
+    let ovf: Vec<(String, u32)> = sl
         .cx
         .checks
         .iter()
         .enumerate()
-        .filter(|(i, (_, k))| *k == Kind::Overflow && !cut.contains(i))
-        .map(|(_, (c, _))| format!("({c})"))
+        .filter(|(i, (_, k))| k.overflows() && !cut.contains(i))
+        .map(|(_, (c, k))| (format!("({c})"), crate::stage::site_of(*k)))
         .collect();
     let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
     let mut roots: Vec<&str> = Vec::new();
@@ -142,11 +140,11 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
     roots.extend(cons.iter().map(|s| s.as_str()));
     roots.extend(action_err.iter().map(|s| s.as_str()));
     roots.extend(action_cons.iter().map(|s| s.as_str()));
-    roots.extend(next_cut.iter().map(|s| s.as_str()));
-    roots.extend(action_cut.iter().map(|s| s.as_str()));
-    roots.extend(ovf.iter().map(|s| s.as_str()));
+    roots.extend(next_cut.iter().map(|(s, _)| s.as_str()));
+    roots.extend(action_cut.iter().map(|(s, _)| s.as_str()));
+    roots.extend(ovf.iter().map(|(s, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
-        roots.extend(c.checks.iter().map(|s| s.as_str()));
+        roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
         roots.push(&c.holds);
     }
     roots.extend(sl.writes.iter().map(|w| w.3.as_str()));
@@ -219,11 +217,13 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
     if !post.is_empty() {
         writeln!(o, "{ind}    if !({}) {{ break 'b DISABLED; }}", conj(&post)).unwrap();
     }
+    // a failed check leaves its overflow site in t[0], which is otherwise unused when the
+    // slot stops the run, and 0 for an error TLC raises, so a replay can name the cause
     if sl.cx.probe {
         // an error TLC raises before evaluating the branch's later guards, which may be false
         writeln!(
             o,
-            "{ind}    if !({}) {{ break 'b (1 << 2) | OVERFLOW; }}",
+            "{ind}    if !({}) {{ t[0] = 0; break 'b (1 << 2) | OVERFLOW; }}",
             conj(&err)
         )
         .unwrap();
@@ -242,8 +242,17 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
         if !xs.is_empty() {
             writeln!(
                 o,
-                "{ind}    if !({}) {{ break 'b ({kc} << 2) | OVERFLOW; }}",
+                "{ind}    if !({}) {{ t[0] = 0; break 'b ({kc} << 2) | OVERFLOW; }}",
                 conj(xs)
+            )
+            .unwrap();
+        }
+    };
+    let stop_at = |o: &mut String, xs: &[(String, u32)]| {
+        for (c, site) in xs {
+            writeln!(
+                o,
+                "{ind}    if !{c} {{ t[0] = {site}; break 'b ({kc} << 2) | OVERFLOW; }}"
             )
             .unwrap();
         }
@@ -259,25 +268,18 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
         }
     };
     stop(&mut o, &err);
-    stop(&mut o, &next_cut);
+    stop_at(&mut o, &next_cut);
     prune(&mut o, &cons);
     if let Some(c) = &sl.constraint {
-        stop(&mut o, &c.checks);
+        stop_at(&mut o, &c.checks);
         if c.holds != "true" {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
     }
     stop(&mut o, &action_err);
-    stop(&mut o, &action_cut);
+    stop_at(&mut o, &action_cut);
     prune(&mut o, &action_cons);
-    if !ovf.is_empty() {
-        writeln!(
-            o,
-            "{ind}    if !({}) {{ break 'b ({kc} << 2) | OVERFLOW; }}",
-            conj(&ovf)
-        )
-        .unwrap();
-    }
+    stop_at(&mut o, &ovf);
     for (w, off, width, raw) in &sl.writes {
         let mask = crate::stage::mask(*width) << off;
         writeln!(
@@ -298,15 +300,16 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
         };
         writeln!(
             o,
-            "{ind}    let cs: u32 = constraint_status(t);\n{ind}    if cs == 2 {{ break 'b ({kc} << 2) | OVERFLOW; }}\n{ind}    if cs == 1 {{ {pruned}break 'b ({kc} << 2) | CONSTRAINED; }}"
+            "{ind}    let cs: u64 = constraint_status(t);\n{ind}    if cs >= 2 {{ t[0] = cs - 2; break 'b ({kc} << 2) | OVERFLOW; }}\n{ind}    if cs == 1 {{ {pruned}break 'b ({kc} << 2) | CONSTRAINED; }}"
         )
         .unwrap();
     }
-    // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error
+    // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
+    // the view's checks name no site
     if m.view.as_ref().is_some_and(|v| v.ok != "true") {
         writeln!(
             o,
-            "{ind}    if !view_ok(t) {{ break 'b ({kc} << 2) | OVERFLOW; }}"
+            "{ind}    if !view_ok(t) {{ t[0] = NO_SITE; break 'b ({kc} << 2) | OVERFLOW; }}"
         )
         .unwrap();
     }
@@ -743,6 +746,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 "#,
     );
@@ -895,13 +902,24 @@ const OVERFLOW: u32 = 3;
         // TLC checks the invariants on a successor the CONSTRAINT prunes too, so what they
         // print is printed; the pruned checks leave out an invariant that runs TLC's
         // operators, which the generator refuses where it may fail
-        writeln!(o, "/// The CONSTRAINT conjuncts not compiled into bounds, evaluated as TLC evaluates them:\n/// 0 when they hold, 1 when they prune the state, 2 when a check they raised fails\n#[inline(always)]\nfn constraint_status(t: &State) -> u32 {{").unwrap();
-        let mut roots: Vec<&str> = vec![&c.holds, &c.checks];
+        writeln!(o, "/// The CONSTRAINT conjuncts not compiled into bounds, evaluated as TLC evaluates them:\n/// 0 when they hold, 1 when they prune the state, 2 + the overflow site of the first check\n/// they raised that fails (0 for an error TLC raises)\n#[inline(always)]\nfn constraint_status(t: &State) -> u64 {{").unwrap();
+        let mut roots: Vec<&str> = vec![&c.holds];
+        roots.extend(c.checks.iter().map(|(c, _)| c.as_str()));
         roots.extend(c.effects.iter().map(String::as_str));
         for s in needed(&c.stmts, &roots) {
             writeln!(o, "    {s}").unwrap();
         }
-        writeln!(o, "    if !({}) {{\n        2\n    }} else if !({}) {{\n        1\n    }} else {{\n        0\n    }}\n}}\n", c.checks, c.holds).unwrap();
+        let mut status = format!(
+            "if !({}) {{\n        1\n    }} else {{\n        0\n    }}",
+            c.holds
+        );
+        for (ok, site) in c.checks.iter().rev() {
+            status = format!(
+                "if !{ok} {{\n        {}\n    }} else {status}",
+                u64::from(*site) + 2
+            );
+        }
+        writeln!(o, "    {status}\n}}\n").unwrap();
     }
     let inv = &m.invariants;
     let names: Vec<String> = inv.each.iter().map(|i| text::str_lit(&i.name)).collect();
@@ -1119,6 +1137,12 @@ pub fn slot_of(fp: u64, cap: u64) -> u64 {
     live(&mut o, &m.live);
     let helpers = sparse_helpers(&o);
     o.push_str(&helpers);
+    // last, as emitting the trace decoders may call helpers too
+    let helpers = crate::stage::word_helpers();
+    if !helpers.is_empty() {
+        o.push_str("\n/// Operations on sequences wider than two words, held as `[u64; n]`, low word first\n");
+        o.push_str(&helpers);
+    }
     o
 }
 
@@ -1666,12 +1690,12 @@ fn ty_calls(t: &Ty, raw: &str, l: usize, us: &mut Univs, o: &mut String) -> usiz
             let lw = crate::ty::clog2(cap as u128 + 1);
             let ew = elem.width().unwrap_or(0);
             let w = crate::stage::Word::of(t);
-            let e = w.down(&format!("(r{l} >> ({lw} + {ew} * i{l})) & {:#x}", mask(ew)));
+            let e = w.field_dyn(&format!("r{l}"), &format!("({lw} + {ew} * i{l})"), ew);
+            let n = w.low(&format!("r{l}"), lw);
             write!(
                 o,
-                "{{ let r{l}: {} = {raw}; let n{l} = (r{l} & {:#x}).min({cap}) as u32; v.open(Kind::Seq); let mut i{l} = 0u32; while i{l} < n{l} {{ let e{l}: u64 = {e}; ",
+                "{{ let r{l}: {} = {raw}; let n{l} = ({n}).min({cap}) as u32; v.open(Kind::Seq); let mut i{l} = 0u32; while i{l} < n{l} {{ let e{l}: u64 = {e}; ",
                 w.ty(),
-                mask(lw),
             )
             .unwrap();
             let d = ty_calls(elem, &format!("e{l}"), l + 1, us, o);
@@ -1846,19 +1870,15 @@ fn lay_calls(lay: &Lay, l: usize, us: &mut Univs, o: &mut String) -> usize {
     };
     match lay {
         Lay::Leaf(p, t) => ty_calls(t, &leaf(p), l, us, o),
-        Lay::Wide(lo, hi, t) => ty_calls(
-            t,
-            &format!(
-                "((s[{}] as u128) | (((s[{}] >> {}) & {:#x}) as u128) << 64)",
-                lo.w,
-                hi.w,
-                hi.off,
-                mask(hi.width)
-            ),
-            l,
-            us,
-            o,
-        ),
+        Lay::Wide(ps, t) => {
+            // every part but the last fills its word
+            let words: Vec<String> = ps.iter().map(leaf).collect();
+            let raw = match words.as_slice() {
+                [lo, hi] => format!("(({lo} as u128) | ({hi} as u128) << 64)"),
+                _ => format!("[{}]", words.join(", ")),
+            };
+            ty_calls(t, &raw, l, us, o)
+        }
         Lay::Map {
             keys,
             dom,
@@ -2130,7 +2150,7 @@ fn trace_module(m: &Model, families: bool) -> String {
     };
     // once per copy, as `successors` emits them, so each copy keeps the slot that built it
     let build = slot_body("BUILT", "for _ in 0..r >> 2 { f(k, &t); }");
-    let overflow = slot_body("OVERFLOW", "f(k);");
+    let overflow = slot_body("OVERFLOW", "f(k, t[0]);");
     // a model that runs TLC's runtime operators builds every slot in order, as its
     // `successors` does, so a slot's guard reads the registers the slots before it wrote
     let (mask, past) = if m.rt.is_some() {
@@ -2144,6 +2164,17 @@ fn trace_module(m: &Model, families: bool) -> String {
     let build = format!("{past}{build}");
     let overflow = format!("{past}{overflow}");
     // one pass, as the arms and universes quote spec strings that may spell a placeholder
+    // the decoders above have registered every helper they call; each group is imported
+    // whole, though the decoders call only some of it
+    let names = crate::stage::word_helper_names();
+    let helpers = if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n    #[allow(unused_imports)]\n    use super::{{{}}};",
+            names.join(", ")
+        )
+    };
     text::fill(
         TRACE_MODULE,
         &[
@@ -2156,6 +2187,7 @@ fn trace_module(m: &Model, families: bool) -> String {
             ("@PRUNED_BUILD@", pruned_build),
             ("@PRUNED_ARMS@", pruned_arms.trim_end()),
             ("@INIT_ARMS@", init_arms.trim_end()),
+            ("@HELPERS@", &helpers),
         ],
     )
 }
@@ -2166,7 +2198,7 @@ const TRACE_MODULE: &str = r#"
 /// host only so the device code is unchanged
 #[cfg(not(target_arch = "nvptx64"))]
 pub mod trace {
-    use super::{State, MASK_WORDS};
+    use super::{State, MASK_WORDS};@HELPERS@
     use core::fmt::{self, Write};
 
     /// How deep values nest in this model's states
@@ -2395,8 +2427,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         @MASK@
         let mut w = 0;
         while w < MASK_WORDS {

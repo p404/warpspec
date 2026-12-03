@@ -15,10 +15,13 @@ use crate::download;
 use crate::eligibility::{self, Gpu};
 use crate::generator::{self, GenFlags, Generated};
 use crate::nvrtc_install;
-use crate::outcome::{Diagnostics, Failure, Stop, StopKind, Verdict, parse_runner};
+use crate::outcome::{
+    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
+};
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
 use crate::runtime;
+use crate::widen;
 use crate::zero_rustc;
 
 /// `--threads`
@@ -136,6 +139,8 @@ pub struct CheckOptions {
     pub dfid: Option<NonZeroU32>,
     /// Report no deadlock whatever the cfg says, a runner flag that keeps the cache key
     pub no_deadlock: bool,
+    /// Check again with a wider layout when a successor leaves the state encoding (`widen`)
+    pub auto_widen: bool,
     pub no_trace: bool,
     pub trace_limit: Option<u64>,
     /// `--continue`: search on past every failure and report them all
@@ -217,23 +222,120 @@ impl Inputs {
     }
 }
 
-/// Runs a whole check; every failure ends up as the report's verdict
-pub fn run(opts: CheckOptions) -> Report {
+/// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
+/// an encoding overflow computing a successor runs again from scratch with a wider layout
+/// while one holds the value (`widen`), and the report is the last run's
+pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
-    let mut draft = Draft::new(Some(&opts.spec));
-    draft.mode = match (opts.simulate, opts.dfid) {
-        (Some(_), _) => Mode::Simulate,
-        (None, Some(_)) => Mode::Dfid,
-        (None, None) => Mode::Exhaustive,
-    };
-    let mut alias = None;
-    let mut verdict = run_into(&opts, &mut draft, &mut alias).unwrap_or_else(Verdict::Stopped);
-    // every backend's trace is in the draft by now, so one pass aliases them all
-    if let Some(a) = &alias {
-        crate::alias::apply(a, &mut draft, &mut verdict);
+    let mut log = widen::Log::default();
+    loop {
+        let mut draft = Draft::new(Some(&opts.spec));
+        draft.mode = match (opts.simulate, opts.dfid) {
+            (Some(_), _) => Mode::Simulate,
+            (None, Some(_)) => Mode::Dfid,
+            (None, None) => Mode::Exhaustive,
+        };
+        let mut alias = None;
+        let mut verdict = run_into(&opts, &mut draft, &mut alias).unwrap_or_else(Verdict::Stopped);
+        log.cause = widen::Cause::of(&verdict, &draft.overflow_sites);
+        if let Some(cause) = &log.cause {
+            match next_room(&opts, &draft, &verdict, &log, cause) {
+                Ok(to) => {
+                    let step = widen::Step {
+                        cause: cause.clone(),
+                        action: overflow_action(&verdict),
+                        from: widen::Room::of(&opts.generator),
+                        to,
+                    };
+                    // stderr either way, as the rerun changes what the report describes
+                    eprintln!("warpspec: {}", step.describe());
+                    opts.generator = to.apply(&opts.generator);
+                    log.steps.push(step);
+                    continue;
+                }
+                Err(why) => log.refused = why,
+            }
+        }
+        // every backend's trace is in the draft by now, so one pass aliases them all
+        if let Some(a) = &alias {
+            crate::alias::apply(a, &mut draft, &mut verdict);
+        }
+        if let Some(why) = &log.refused {
+            note_to(
+                &mut draft,
+                &opts,
+                format!("not checked again with a wider layout: {why}"),
+            );
+        }
+        draft.auto_widen = Some((log, widen::Room::of(&opts.generator)));
+        draft.timings.total_s = start.elapsed().as_secs_f64();
+        return Report { draft, verdict };
     }
-    draft.timings.total_s = start.elapsed().as_secs_f64();
-    Report { draft, verdict }
+}
+
+/// The action an overflow in Next names, when its trace names one
+fn overflow_action(verdict: &Verdict) -> Option<String> {
+    match verdict {
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action, .. })) => {
+            action.clone()
+        }
+        _ => None,
+    }
+}
+
+/// The room the next run of the check gets for an overflow at `cause`; `Err(None)` when
+/// auto-widening is off, else `Err` says why no wider layout is tried
+fn next_room(
+    opts: &CheckOptions,
+    draft: &Draft,
+    verdict: &Verdict,
+    log: &widen::Log,
+    cause: &widen::Cause,
+) -> Result<widen::Room, Option<String>> {
+    // an error TLC raises, or a value of a kind the encoding lacks, is no layout's to hold
+    let fixed = matches!(cause, widen::Cause::EvalError)
+        || matches!(cause, widen::Cause::Site(s) if s.kind == widen::SiteKind::Value);
+    if !opts.auto_widen || fixed {
+        return Err(None);
+    }
+    if opts.checkpoint.is_some() {
+        return Err(Some(
+            "a checkpoint holds states of one layout, so --checkpoint and --recover never widen it; pass a larger --int-bits or --seq-words from the start".into(),
+        ));
+    }
+    // a rerun would search again for what this one reported, and a spec that outgrows each
+    // layout would rerun ever larger searches before it reported anything
+    if let Verdict::Violations { found, .. } = verdict
+        && found
+            .all()
+            .iter()
+            .any(|f| f.failure != Failure::EncodingOverflow(None))
+    {
+        return Err(Some(
+            "--continue had found violations already; pass a larger --int-bits or --seq-words to search past the overflow".into(),
+        ));
+    }
+    if draft.effects {
+        return Err(Some(
+            "evaluating the constants read or wrote outside the spec, which a second run would do again".into(),
+        ));
+    }
+    if log.steps.len() >= widen::MAX_WIDENINGS {
+        return Err(Some(format!(
+            "it was widened {} times already",
+            widen::MAX_WIDENINGS
+        )));
+    }
+    // the last widening left this check's bound where it was, so the flag does not set it
+    if let (widen::Cause::Site(_), Some(last)) = (cause, log.steps.last())
+        && last.cause == *cause
+    {
+        return Err(Some(format!(
+            "{}, which the last widening did not move",
+            cause.describe()
+        )));
+    }
+    widen::Room::of(&opts.generator).widen(cause).map_err(Some)
 }
 
 /// Runs the check into `report`, setting `alias` when the cfg names an ALIAS its traces are
@@ -425,6 +527,8 @@ fn run_into(
         report.notes.push(n.clone());
     }
     report.prints = earlier_prints.unwrap_or_else(|| generated.prints.clone());
+    report.overflow_sites = generated.sites.clone();
+    report.effects = !generated.effects.is_empty();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
     // it to the CPU before anything is built for the GPU
@@ -1417,6 +1521,7 @@ mod tests {
             lowered: None,
             prints: Vec::new(),
             effects: Vec::new(),
+            sites: Vec::new(),
             seconds: 0.0,
             io_record: None,
         }

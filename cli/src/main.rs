@@ -39,6 +39,7 @@ mod report;
 mod runner;
 mod runtime;
 mod tlc;
+mod widen;
 mod zero_rustc;
 
 use std::ffi::OsString;
@@ -152,6 +153,10 @@ struct GeneratorFlags {
     /// TLC's integers are 32-bit
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
     int_bits: Option<u32>,
+    /// Words, of 64 bits, a sequence whose type and constraints leave its length unbounded may
+    /// fill: 1 to 16 [default: one, or two when one holds fewer than 8 elements]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    seq_words: Option<u32>,
     /// Skip liveness, action and initial-state PROPERTY checks (required for --compact, and
     /// for --gpu on NVIDIA; Metal checks them on the GPU)
     #[arg(long)]
@@ -268,6 +273,13 @@ struct CheckArgs {
     /// reused, as this is a runtime flag
     #[arg(long)]
     no_deadlock: bool,
+    /// Stop on an encoding overflow computing a successor instead of checking again with a
+    /// wider --int-bits or --seq-words. Without it, a check whose integer or unbounded
+    /// sequence outgrew its encoding reruns from scratch with that flag doubled, up to 32
+    /// and 16, and the report lists each widening; --checkpoint and --recover never widen,
+    /// as a checkpoint holds states of one layout
+    #[arg(long)]
+    no_auto_widen: bool,
     /// Do not reconstruct or print a counterexample trace on a violation, a deadlock or an
     /// overflow computing a successor
     #[arg(long)]
@@ -371,6 +383,7 @@ fn main() -> ExitCode {
             let flags = generator::GenFlags {
                 libs: args.generator.libs,
                 int_bits: args.generator.int_bits,
+                seq_words: args.generator.seq_words,
                 skip_liveness: args.generator.skip_liveness,
                 no_effects: false,
                 io_replay: None,
@@ -531,6 +544,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         generator: generator::GenFlags {
             libs: args.generator.libs,
             int_bits: args.generator.int_bits,
+            seq_words: args.generator.seq_words,
             skip_liveness: args.generator.skip_liveness,
             no_effects: false,
             io_replay: None,
@@ -538,6 +552,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
+        auto_widen: !args.no_auto_widen,
         no_trace: args.no_trace,
         trace_limit: args.trace_limit,
         continue_search: args.continue_search,

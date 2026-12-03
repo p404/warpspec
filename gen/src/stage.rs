@@ -19,9 +19,12 @@ use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
 
 mod map;
+mod words;
 use map::holds_map;
 mod rtfun;
 mod sparse;
+pub use words::Word;
+pub use words::{names as word_helper_names, reset as reset_word_helpers, source as word_helpers};
 
 #[derive(Clone, Debug)]
 pub enum V {
@@ -121,13 +124,24 @@ pub enum Kind {
     /// outside a CONSTRAINT bound: generated, not explored
     Constrained,
     /// outside a CONSTRAINT bound like `Constrained`, where the value staged for the successor
-    /// no longer holds it (an Append past the cap its word holds), so nothing TLC still
+    /// no longer holds it (an Append past the cap its carrier holds), so nothing TLC still
     /// evaluates on a pruned successor, such as an invariant, can be evaluated on it
     Truncated,
-    /// outside the encoding: the run must stop with an error
-    Overflow,
+    /// outside the encoding: the run must stop with an error, which names the site
+    Overflow(SiteId),
     /// an error TLC raises while building the successor, such as a failed Assert: the run
     /// stops even if a CONSTRAINT or ACTION_CONSTRAINT would prune the successor
+    Error,
+}
+
+/// What decides whether two checks of one condition merge into one: overflow sites of one
+/// kind do, keeping the first site, since either widens the same flag, so a condition checked
+/// for several such sites is evaluated once
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckClass {
+    Constrained,
+    Truncated,
+    Overflow(Why),
     Error,
 }
 
@@ -135,6 +149,22 @@ impl Kind {
     /// Whether a failed check of this kind prunes the successor rather than stopping the run
     pub fn prunes(self) -> bool {
         matches!(self, Kind::Constrained | Kind::Truncated)
+    }
+
+    /// Whether a failed check of this kind leaves the encoding, whatever its site
+    pub fn overflows(self) -> bool {
+        matches!(self, Kind::Overflow(_))
+    }
+
+    pub fn class(self) -> CheckClass {
+        match self {
+            Kind::Constrained => CheckClass::Constrained,
+            Kind::Truncated => CheckClass::Truncated,
+            Kind::Overflow(id) => {
+                CheckClass::Overflow(SITES.with(|t| t.borrow().0[id.0 as usize - 1].why))
+            }
+            Kind::Error => CheckClass::Error,
+        }
     }
 }
 
@@ -152,7 +182,7 @@ pub struct Cx {
     pub checks: Vec<(String, Kind)>,
     /// Where each condition's check is in `checks`, its guard temp (None: unguarded), and
     /// for `Kind::Error` its entry in `err_at`
-    pub check_ix: HashMap<(String, Kind), CheckIx>,
+    pub check_ix: HashMap<(String, CheckClass), CheckIx>,
     /// Checks before this index are not merged into, so a check raised for one invariant
     /// stays apart from the invariants before it
     pub check_floor: usize,
@@ -247,6 +277,30 @@ pub struct Cx {
     pub when: crate::rt::When,
     /// The runtime effects (Print, PrintT, TLCSet) staged on this branch (`crate::rt`)
     pub effects: crate::rt::Effects,
+}
+
+/// The overflow site a failed check of kind `k` leaves in `t[0]`: its entry in the site
+/// table, or 0 for an error TLC raises
+pub fn site_of(k: Kind) -> u32 {
+    match k {
+        Kind::Overflow(site) => site.0,
+        _ => 0,
+    }
+}
+
+/// The kind of a check that fails for a value of kind `why` the encoding cannot hold where
+/// `op` builds it, which the site names by the variable being stored when there is one
+pub fn overflow(why: Why, op: &str, detail: impl Into<String>) -> Kind {
+    let at = STORE
+        .with(|s| s.borrow().clone())
+        .as_deref()
+        .unwrap_or(op)
+        .to_string();
+    Kind::Overflow(site_id(Site {
+        why,
+        at,
+        detail: detail.into(),
+    }))
 }
 
 /// The name TLC gives an action: the cfg's NEXT, or the last operator Next reaches through
@@ -628,69 +682,6 @@ fn mentions(a: &Ast, n: &str) -> bool {
             .any(|c| mentions(c, n))
 }
 
-/// The Rust integer a packed sequence lives in: u64, or u128 for one wider than a word.
-/// Every u64 sequence's code reads as it did before wide ones existed
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Word {
-    wide: bool,
-}
-
-impl Word {
-    pub fn of(t: &Ty) -> Word {
-        Word { wide: t.is_wide() }
-    }
-
-    /// The bits a sequence of this word may grow to, so a u64 sequence never turns u128
-    pub fn room(self) -> u32 {
-        if self.wide { crate::ty::WIDE_BITS } else { 64 }
-    }
-
-    pub fn ty(self) -> &'static str {
-        if self.wide { "u128" } else { "u64" }
-    }
-
-    pub fn zero(self) -> &'static str {
-        if self.wide { "0u128" } else { "0u64" }
-    }
-
-    /// `e`, a u64, as this word
-    pub fn up(self, e: &str) -> String {
-        if self.wide {
-            format!("(({e}) as u128)")
-        } else {
-            e.to_string()
-        }
-    }
-
-    /// `e`, of this word and at most 64 bits wide, as a u64
-    pub fn down(self, e: &str) -> String {
-        if self.wide {
-            format!("(({e}) as u64)")
-        } else {
-            e.to_string()
-        }
-    }
-
-    /// The low `width` bits, as a literal of this word
-    pub fn mask(self, width: u32) -> String {
-        if self.wide && width > 64 {
-            let m = if width >= 128 {
-                u128::MAX
-            } else {
-                (1u128 << width) - 1
-            };
-            format!("{m:#x}")
-        } else {
-            format!("{:#x}", mask(width))
-        }
-    }
-
-    /// The literal word `n`
-    pub fn lit(self, n: impl std::fmt::Display) -> String {
-        format!("{n}{}", self.ty())
-    }
-}
-
 fn bv(v: &V) -> R<String> {
     match v {
         V::C(CV::Bool(b)) => Ok(b.to_string()),
@@ -796,6 +787,70 @@ thread_local! {
     /// How far successors were staged to reach past invariant integer bounds, by leaf; the
     /// driver widens those bounds and generates again (see `Ty::widen`)
     pub static REACH: RefCell<BTreeMap<Rc<str>, Reach>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What kind of value leaves the state encoding at an overflow site, which says what a
+/// wider layout would have to hold
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Why {
+    /// An integer past the range its encoding holds, which `--int-bits` sets where no
+    /// invariant, TypeOK or CONSTRAINT bounds it
+    Int,
+    /// A sequence longer than its encoding holds, which `--seq-words` sets where no
+    /// invariant, TypeOK or CONSTRAINT bounds its length
+    SeqLen,
+    /// A value no wider layout holds: one outside a finite universe, record shape or
+    /// function domain, or an error TLC raises too
+    Value,
+}
+
+impl Why {
+    pub fn name(self) -> &'static str {
+        match self {
+            Why::Int => "int",
+            Why::SeqLen => "seq_len",
+            Why::Value => "value",
+        }
+    }
+}
+
+/// An overflow check's place in the site table (`SITES`), from 1: the model's `build`
+/// leaves it in `t[0]` when the check fails, and 0 there is an evaluation error TLC raises
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SiteId(pub u32);
+
+/// Where an overflow check is staged and why it fails
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Site {
+    pub why: Why,
+    /// The variable being stored, or the operator whose result leaves the encoding
+    pub at: String,
+    /// What the encoding holds there, such as `at most 36` or `at most 12 elements`
+    pub detail: String,
+}
+
+thread_local! {
+    /// The overflow sites one compile raised, in order, with the id each was given; the
+    /// driver reads them out with the model the compile built
+    pub static SITES: RefCell<(Vec<Site>, HashMap<Site, SiteId>)> =
+        RefCell::new((Vec::new(), HashMap::new()));
+}
+
+thread_local! {
+    /// The variable whose value is being stored into the state, which names the overflow
+    /// sites its encoding raises; kept off `Cx` so the recursive staging frames stay small
+    pub static STORE: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+}
+
+/// The id of `site` in this compile's table, adding it the first time
+pub fn site_id(site: Site) -> SiteId {
+    SITES.with(|t| {
+        let (list, ix) = &mut *t.borrow_mut();
+        *ix.entry(site.clone()).or_insert_with(|| {
+            list.push(site);
+            SiteId(list.len() as u32)
+        })
+    })
 }
 
 /// Files a request to widen the invariant bounds of an integer leaf that a value in
@@ -1911,7 +1966,7 @@ impl<'a> Gen<'a> {
             Some(g) => format!("!{g} || ({ok})"),
         };
         let pos = (cx.pre.len(), cx.post.len(), cx.family.len());
-        let key = (ok.clone(), kind);
+        let key = (ok.clone(), kind.class());
         if !cx.no_merge
             && let Some((i, old, err_ix)) = cx.check_ix.get(&key).cloned()
             && i >= cx.check_floor
@@ -3496,7 +3551,7 @@ impl<'a> Gen<'a> {
                 let w = Word::of(&t);
                 Seq(
                     t,
-                    self.t(cx, w.ty(), format!("if {cs} {{ {x} }} else {{ {y} }}")),
+                    self.t(cx, &w.ty(), format!("if {cs} {{ {x} }} else {{ {y} }}")),
                 )
             }
             (Set(..), _) | (_, Set(..)) => {
@@ -3650,7 +3705,8 @@ impl<'a> Gen<'a> {
                     e = format!("if {c} == {i} {{ {j} }} else {{ {e} }}");
                 }
                 let r = self.t(cx, "u64", e);
-                self.check(cx, format!("{r} != u64::MAX"), Kind::Overflow);
+                let k = overflow(Why::Value, "enum", "a value of its universe");
+                self.check(cx, format!("{r} != u64::MAX"), k);
                 Ok(r)
             }
             _ => {
@@ -3695,7 +3751,8 @@ impl<'a> Gen<'a> {
                     };
                 }
                 let r = self.t(cx, "u64", e);
-                self.check(cx, format!("{r} != u64::MAX"), Kind::Overflow);
+                let k = overflow(Why::Value, "enum", "a value of its universe");
+                self.check(cx, format!("{r} != u64::MAX"), k);
                 Ok(r)
             }
         }
@@ -3728,7 +3785,8 @@ impl<'a> Gen<'a> {
             .map(|(i, _)| format!("{c} == {i}"))
             .collect::<Vec<_>>()
             .join(" || ");
-        self.check(cx, ok, Kind::Overflow);
+        let k = overflow(Why::Value, "enum", "a value of its universe");
+        self.check(cx, ok, k);
         let mut e = format!("{lo}i64");
         for (i, k) in ints.iter().rev() {
             e = format!("if {c} == {i} {{ {k}i64 }} else {{ {e} }}");
@@ -3747,7 +3805,8 @@ impl<'a> Gen<'a> {
                         Some(i) => ws[i / 64] |= 1 << (i % 64),
                         None => {
                             want(u, &x);
-                            self.check(cx, "false".into(), Kind::Overflow)
+                            let k = overflow(Why::Value, "set", "members of its universe");
+                            self.check(cx, "false".into(), k)
                         }
                     }
                 }
@@ -3770,7 +3829,8 @@ impl<'a> Gen<'a> {
                         }
                         None => {
                             want(u, x);
-                            self.check(cx, format!("{bit} == 0"), Kind::Overflow)
+                            let k = overflow(Why::Value, "set", "members of its universe");
+                            self.check(cx, format!("{bit} == 0"), k)
                         }
                     }
                 }
@@ -3811,7 +3871,8 @@ impl<'a> Gen<'a> {
                         any = self.or(cx, any, hit)?;
                     }
                     let ok = bv(&any)?;
-                    self.check(cx, ok, Kind::Overflow);
+                    let k = overflow(Why::Value, "set", "members of its universe");
+                    self.check(cx, ok, k);
                 }
                 Ok(terms
                     .into_iter()
@@ -3840,7 +3901,8 @@ impl<'a> Gen<'a> {
                 let n = self.count(cx, bits.clone())?;
                 let all = self.eq(cx, &inside, &n)?;
                 let ok = bv(&all)?;
-                self.check(cx, ok, Kind::Overflow);
+                let k = overflow(Why::Value, "set", "members of its universe");
+                self.check(cx, ok, k);
                 let V::Set(_, ws) = self.bits_to_set(cx, u.clone(), bits)? else {
                     unreachable!()
                 };
@@ -5101,11 +5163,8 @@ impl<'a> Gen<'a> {
             return v.clone();
         }
         let (lw, _, cap) = Self::seq_parts(t);
-        let v = self.ti(
-            cx,
-            format!("({c} & {:#x}) as i64", mask(lw)),
-            Some((0, cap as i64)),
-        );
+        let len = Word::of(t).low(c, lw);
+        let v = self.ti(cx, format!("({len}) as i64"), Some((0, cap as i64)));
         cx.cache.insert(key, v.clone());
         v
     }
@@ -5124,25 +5183,14 @@ impl<'a> Gen<'a> {
                 self.check(cx, "false".into(), Kind::Error);
                 "0u64".to_string()
             }
-            V::C(CV::Int(k)) => self.t(
-                cx,
-                "u64",
-                w.down(&format!(
-                    "({c} >> {}) & {:#x}",
-                    lw as i64 + ew as i64 * (k - 1),
-                    mask(ew)
-                )),
-            ),
+            V::C(CV::Int(k)) => {
+                let at = lw + ew * (*k as u32 - 1);
+                self.t(cx, "u64", w.field(c, at, ew))
+            }
             _ => {
                 let k = iv(i)?;
-                self.t(
-                    cx,
-                    "u64",
-                    w.down(&format!(
-                        "{c}.wrapping_shr(({lw} + {ew} * ({k} - 1)) as u32) & {:#x}",
-                        mask(ew)
-                    )),
-                )
+                let at = format!("(({lw} + {ew} * ({k} - 1)) as u32)");
+                self.t(cx, "u64", w.field_dyn(c, &at, ew))
             }
         };
         self.decode(cx, elem, &raw)
@@ -5181,70 +5229,61 @@ impl<'a> Gen<'a> {
         let (lw, ew, _) = Self::seq_parts(t);
         let w = Word::of(t);
         let m = mask(lw);
+        // a u64 or u128 carrier decrements in place, as models built before `[u64; n]`
+        // carriers did, so their generated code is unchanged
+        let len = if w.room() <= 128 {
+            format!("({c} & {m:#x}).wrapping_sub(1) & {m:#x}")
+        } else {
+            w.up(&format!("({}).wrapping_sub(1) & {m:#x}", w.low(c, lw)))
+        };
         // a one-element sequence filling the word has no second element to shift down
         if lw + ew >= w.room() {
-            return V::Seq(
-                t.clone(),
-                self.t(
-                    cx,
-                    w.ty(),
-                    format!("({c} & {m:#x}).wrapping_sub(1) & {m:#x}"),
-                ),
-            );
+            return V::Seq(t.clone(), self.t(cx, &w.ty(), len));
         }
-        V::Seq(
-            t.clone(),
-            self.t(
-                cx,
-                w.ty(),
-                format!(
-                    "(({c} >> {}) << {lw}) | (({c} & {m:#x}).wrapping_sub(1) & {m:#x})",
-                    lw + ew
-                ),
-            ),
-        )
+        let rest = w.shl(&w.shr(c, lw + ew), lw);
+        V::Seq(t.clone(), self.t(cx, &w.ty(), w.or(&rest, &len)))
     }
 
     fn seq_append(&self, cx: &mut Cx, t: &Rc<Ty>, c: &str, x: &V) -> R<V> {
         let (lw, ew, cap) = Self::seq_parts(t);
-        let w = Word::of(t);
         let Ty::Seq { elem, cap_c, .. } = &**t else {
             unreachable!()
         };
-        let raw = w.up(&format!("({})", self.encode(cx, elem, x)?));
-        // the result gets one more slot when it still fits its word, so an Append that a Tail
-        // trims back (`IF Len(s) > L THEN Tail(s) ELSE s`) stays in range; storing it into a
-        // variable checks the length against that variable's cap and kind. The wider type is
-        // no CONSTRAINT bound, so a further Append past its physical room is an overflow
+        let raw = format!("({})", self.encode(cx, elem, x)?);
+        // the result gets one more slot, in a wider carrier when its own is full, so an
+        // Append that a Tail trims back (`Tail(Append(s, x))` at s's cap) stays in range;
+        // storing it into a variable checks the length against that variable's cap and
+        // kind. The wider type is no CONSTRAINT bound, so a further Append past the widest
+        // carrier is an overflow
         let wide = Ty::Seq {
             elem: elem.clone(),
             cap: Some(cap + 1),
             cap_c: false,
         };
         let (wl, _, _) = Self::seq_parts(&wide);
-        if wl + ew * (cap as u32 + 1) <= w.room() {
+        if wl + ew * (cap as u32 + 1) <= crate::ty::MAX_SEQ_BITS {
+            let w = Word::of(&wide);
             let c = self.seq_cast(cx, t, c, &wide);
-            let len = self.t(cx, "u64", w.down(&format!("{c} & {:#x}", mask(wl))));
-            let full = w.mask(wl + ew * (cap as u32 + 1));
-            let next = w.up(&format!("({len} + 1)"));
-            return Ok(V::Seq(Rc::new(wide), self.t(cx, w.ty(), format!("((({c} & !{:#x}) | {raw}.wrapping_shl(({wl} + {ew} * {len}) as u32)) | {next}) & {full}", mask(wl)))));
+            let len = self.t(cx, "u64", w.low(&c, wl));
+            let code = Self::seq_put(w, &c, (wl, ew), &raw, &len, wl + ew * (cap as u32 + 1));
+            return Ok(V::Seq(Rc::new(wide), self.t(cx, &w.ty(), code)));
         }
         // no room for another slot: past a CONSTRAINT cap the successor is pruned, which is
         // exact when the result is stored as is; a Tail that trims it back in the same action
-        // would lose a state, and only a wider word would keep it. The value staged here then
-        // drops the appended element, so it is truncated rather than merely constrained
-        let len = self.t(cx, "u64", w.down(&format!("{c} & {:#x}", mask(lw))));
+        // would lose a state, and only a wider carrier would keep it. The value staged here
+        // then drops the appended element, so it is truncated rather than merely constrained
+        let w = Word::of(t);
+        let len = self.t(cx, "u64", w.low(c, lw));
         let ok = format!("{len} < {cap}");
         let kind = if *cap_c {
             Kind::Truncated
         } else {
-            Kind::Overflow
+            overflow(Why::SeqLen, "Append", format!("at most {cap} elements"))
         };
         self.check(cx, ok.clone(), kind);
-        let ix = cx.check_ix.get(&(ok.clone(), kind)).map(|e| e.0);
-        let full = w.mask(lw + ew * cap as u32);
-        let next = w.up(&format!("({len} + 1)"));
-        let v = self.t(cx, w.ty(), format!("((({c} & !{:#x}) | {raw}.wrapping_shl(({lw} + {ew} * {len}) as u32)) | {next}) & {full}", mask(lw)));
+        let ix = cx.check_ix.get(&(ok.clone(), kind.class())).map(|e| e.0);
+        let code = Self::seq_put(w, c, (lw, ew), &raw, &len, lw + ew * cap as u32);
+        let v = self.t(cx, &w.ty(), code);
         // a check one of its own conds states was never raised, so nothing is cut
         if let Some(ix) = ix {
             cx.cut.push(Cut {
@@ -5255,6 +5294,17 @@ impl<'a> Gen<'a> {
             });
         }
         Ok(V::Seq(t.clone(), v))
+    }
+
+    /// Sequence `c` in carrier `w`, of `lw`-bit length `len` and `ew`-bit elements, with
+    /// element `raw` (a u64) put after its last and its length one more, keeping its low
+    /// `full` bits
+    fn seq_put(w: Word, c: &str, (lw, ew): (u32, u32), raw: &str, len: &str, full: u32) -> String {
+        let at = format!("(({lw} + {ew} * {len}) as u32)");
+        let body = w.and(c, &w.not_mask(lw));
+        let elem = w.shl_dyn(&w.up(raw), &at);
+        let next = w.up(&format!("({len} + 1)"));
+        w.and(&w.or(&w.or(&body, &elem), &next), &w.mask(full))
     }
 
     /// Moves each Truncated check whose cut-short value guard `c` reads to `err_at`, at the
@@ -5272,15 +5322,19 @@ impl<'a> Gen<'a> {
             let Some((code, kind)) = cx.checks.get(c.ix).cloned() else {
                 continue;
             };
-            let key = (c.ok.clone(), c.kind);
+            let key = (c.ok.clone(), c.kind.class());
             // the condition's entry is this check's unless a later one took it over; then
             // whether this one was raised shows in err_at
             let entry = cx.check_ix.get(&key).cloned().filter(|e| e.0 == c.ix);
             let raised = match &entry {
                 Some((_, _, err_ix)) => err_ix.is_some(),
-                None => cx.err_at.iter().any(|e| e.0 == code && e.4 == kind),
+                None => cx
+                    .err_at
+                    .iter()
+                    .any(|e| e.0 == code && e.4.class() == kind.class()),
             };
-            if kind != c.kind || raised || !reads(&cx.stmts, &c.value) {
+            // a merged check keeps the first site of its class, so the classes are compared
+            if kind.class() != c.kind.class() || raised || !reads(&cx.stmts, &c.value) {
                 continue;
             }
             if let Some((i, g, None)) = entry {
@@ -5346,46 +5400,28 @@ impl<'a> Gen<'a> {
             if wf == wt {
                 return c.to_string();
             }
-            return self.t(cx, wt.ty(), Self::conv(wf, wt, c));
+            return self.t(cx, &wt.ty(), Word::conv(wf, wt, c));
         }
-        let len = self.t(cx, "u64", wf.down(&format!("{c} & {:#x}", mask(fl))));
+        let len = self.t(cx, "u64", wf.low(c, fl));
         if fcap > tcap {
             let Ty::Seq { cap_c, .. } = to else {
                 unreachable!()
             };
-            self.check(
-                cx,
-                format!("{len} <= {tcap}"),
-                if *cap_c {
-                    Kind::Constrained
-                } else {
-                    Kind::Overflow
-                },
-            );
+            let k = if *cap_c {
+                Kind::Constrained
+            } else {
+                overflow(Why::SeqLen, "sequence", format!("at most {tcap} elements"))
+            };
+            self.check(cx, format!("{len} <= {tcap}"), k);
         }
-        let body = wf.mask(ew * fcap.min(tcap) as u32);
         if fl == tl {
             // same length field, so only the slots past `to`'s cap go
-            return self.t(
-                cx,
-                wt.ty(),
-                Self::conv(wf, wt, &format!("{c} & {}", wf.mask(tl + ew * tcap as u32))),
-            );
+            let kept = wf.and(c, &wf.mask(tl + ew * tcap as u32));
+            return self.t(cx, &wt.ty(), Word::conv(wf, wt, &kept));
         }
-        let moved = Self::conv(wf, wt, &format!("(({c} >> {fl}) & {body})"));
-        self.t(cx, wt.ty(), format!("({moved} << {tl}) | {}", wt.up(&len)))
-    }
-
-    /// `e`, held in word `from`, as word `to`; narrowing keeps the low 64 bits, which hold
-    /// all of a value that fits `to`
-    fn conv(from: Word, to: Word, e: &str) -> String {
-        if from == to {
-            e.to_string()
-        } else if !from.wide {
-            to.up(e)
-        } else {
-            from.down(e)
-        }
+        let body = wf.and(&wf.shr(c, fl), &wf.mask(ew * fcap.min(tcap) as u32));
+        let moved = format!("({})", Word::conv(wf, wt, &body));
+        self.t(cx, &wt.ty(), wt.or(&wt.shl(&moved, tl), &wt.up(&len)))
     }
 
     /// `c`, a packed sequence of type `from`, repacked as `to`, a sequence type with another
@@ -5402,17 +5438,14 @@ impl<'a> Gen<'a> {
         else {
             unreachable!()
         };
-        let len = self.t(cx, "u64", wf.down(&format!("{c} & {:#x}", mask(fl))));
+        let len = self.t(cx, "u64", wf.low(c, fl));
         if fcap > tcap {
-            self.check(
-                cx,
-                format!("{len} <= {tcap}"),
-                if *cap_c {
-                    Kind::Constrained
-                } else {
-                    Kind::Overflow
-                },
-            );
+            let k = if *cap_c {
+                Kind::Constrained
+            } else {
+                overflow(Why::SeqLen, "sequence", format!("at most {tcap} elements"))
+            };
+            self.check(cx, format!("{len} <= {tcap}"), k);
         }
         let mut parts = vec![wt.up(&len)];
         for k in 1..=fcap.min(tcap) {
@@ -5422,14 +5455,11 @@ impl<'a> Gen<'a> {
                 self.encode(cx, telem, &x)
             })?;
             if tew > 0 {
-                parts.push(format!(
-                    "(if {inside} {{ {} << {} }} else {{ 0 }})",
-                    wt.up(&format!("({raw})")),
-                    tl + tew * (k as u32 - 1)
-                ));
+                let at = wt.shl(&wt.up(&format!("({raw})")), tl + tew * (k as u32 - 1));
+                parts.push(format!("(if {inside} {{ {at} }} else {{ {} }})", wt.zero()));
             }
         }
-        Ok(self.t(cx, wt.ty(), parts.join(" | ")))
+        Ok(self.t(cx, &wt.ty(), wt.or_all(&parts)))
     }
 
     /// The packed type of a runtime value's every possible value, when it has one: integers
@@ -6127,18 +6157,22 @@ impl<'a> Gen<'a> {
                 });
             }
             // an inferred universe Next has not widened yet holds no value
-            return Ok(acc.unwrap_or_else(|| Word::of(t).zero().into()));
+            return Ok(acc.unwrap_or_else(|| Word::of(t).zero()));
         }
         Ok(match t {
             Ty::Int { lo, hi, lo_e, hi_e } => {
                 let (lo, hi) = (lo.unwrap(), hi.unwrap());
-                let kind = |e: &Edge| {
+                let kind = |e: &Edge, detail: String| {
                     if e.is_constraint() {
                         Kind::Constrained
                     } else {
-                        Kind::Overflow
+                        overflow(Why::Int, "integer", detail)
                     }
                 };
+                let (klo, khi) = (
+                    kind(lo_e, format!("at least {lo}")),
+                    kind(hi_e, format!("at most {hi}")),
+                );
                 let v = &self.int_of(cx, v.clone())?;
                 if matches!(v, V::C(CV::Int(_)) | V::I(_)) {
                     reach(self.irange(v), lo, hi, lo_e, hi_e);
@@ -6146,16 +6180,16 @@ impl<'a> Gen<'a> {
                 match v {
                     V::C(CV::Int(x)) => {
                         if *x < lo {
-                            self.check(cx, "false".into(), kind(lo_e));
+                            self.check(cx, "false".into(), klo);
                         }
                         if *x > hi {
-                            self.check(cx, "false".into(), kind(hi_e));
+                            self.check(cx, "false".into(), khi);
                         }
                         format!("{}u64", (x - lo).clamp(0, hi - lo))
                     }
                     V::I(c) => {
-                        self.check(cx, format!("{c} >= {lo}"), kind(lo_e));
-                        self.check(cx, format!("{c} <= {hi}"), kind(hi_e));
+                        self.check(cx, format!("{c} >= {lo}"), klo);
+                        self.check(cx, format!("{c} <= {hi}"), khi);
                         if w == 0 {
                             "0u64".into()
                         } else {
@@ -6170,7 +6204,8 @@ impl<'a> Gen<'a> {
                         if let Edge::Inferred { leaf, .. } = lo_e {
                             WIDEN.with(|w| w.borrow_mut().push((leaf.to_string(), x.clone())));
                         }
-                        self.check(cx, "false".into(), Kind::Overflow);
+                        let k = overflow(Why::Value, "integer", "integers only");
+                        self.check(cx, "false".into(), k);
                         "0u64".into()
                     }
                     _ => return Err(format!("expected an integer for {t:?}, got {v:?}")),
@@ -6185,7 +6220,8 @@ impl<'a> Gen<'a> {
                 let code = match v {
                     V::C(x) if !u.idx.contains_key(x) => {
                         want(u, x);
-                        self.check(cx, "false".into(), Kind::Overflow);
+                        let k = overflow(Why::Value, "enum", "a value of its universe");
+                        self.check(cx, "false".into(), k);
                         "0u64".into()
                     }
                     _ => self.enum_code(cx, v, u)?,
@@ -6227,28 +6263,27 @@ impl<'a> Gen<'a> {
                     // values as one would make it equal to one
                     if seq_graph(v).is_none() {
                         self.widen_to_map(elem, cap.unwrap_or(0), &g);
-                        self.check(cx, "false".into(), Kind::Overflow);
-                        return Ok(wd.zero().into());
+                        let k = overflow(Why::Value, "sequence", "sequences only");
+                        self.check(cx, "false".into(), k);
+                        return Ok(wd.zero());
                     }
 
                     if g.len() > cap.unwrap() {
-                        self.check(
-                            cx,
-                            "false".into(),
-                            if *cap_c {
-                                Kind::Constrained
-                            } else {
-                                Kind::Overflow
-                            },
-                        );
-                        return Ok(wd.zero().into());
+                        let k = if *cap_c {
+                            Kind::Constrained
+                        } else {
+                            let n = cap.unwrap();
+                            overflow(Why::SeqLen, "sequence", format!("at most {n} elements"))
+                        };
+                        self.check(cx, "false".into(), k);
+                        return Ok(wd.zero());
                     }
                     let mut parts = vec![wd.lit(g.len())];
                     for (i, (_, x)) in g.iter().enumerate() {
                         let e = self.encode(cx, elem, x)?;
-                        parts.push(format!("({} << {})", wd.up(&e), lw + ew * i as u32));
+                        parts.push(wd.shl(&wd.up(&e), lw + ew * i as u32));
                     }
-                    format!("({})", parts.join(" | "))
+                    format!("({})", wd.or_all(&parts))
                 }
             },
             // the field set's index, then each field the record has; a field it lacks is
@@ -6261,7 +6296,8 @@ impl<'a> Gen<'a> {
                 match &shape {
                     V::C(x) if !shapes.idx.contains_key(x) => {
                         want(shapes, x);
-                        self.check(cx, "false".into(), Kind::Overflow);
+                        let k = overflow(Why::Value, "record", "records of its shapes");
+                        self.check(cx, "false".into(), k);
                         return Ok("0u64".into());
                     }
                     _ => parts.push(self.enum_code(cx, &shape, shapes)?),
@@ -6303,7 +6339,8 @@ impl<'a> Gen<'a> {
                     return Err(format!("expected an aggregate for {t:?}, got {v:?}"));
                 };
                 if g.len() != kv.len() || g.iter().zip(&kv).any(|((a, _), (b, _))| a != b) {
-                    self.check(cx, "false".into(), Kind::Overflow);
+                    let k = overflow(Why::Value, "function", "its fixed domain");
+                    self.check(cx, "false".into(), k);
                     return Ok("0u64".into());
                 }
                 let mut off = 0;
@@ -6414,6 +6451,36 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// The words of a constant sequence of type `t` spanning several words, low first
+    fn encode_seq_words(&self, t: &Ty, v: &CV) -> R<Vec<u64>> {
+        let bad = || format!("initial value {v} does not fit {t:?}");
+        let Ty::Seq { elem, cap, .. } = t else {
+            return Err(bad());
+        };
+        let (lw, ew, _) = Self::seq_parts(t);
+        let g = v.graph().ok_or_else(bad)?;
+        let keyed = g
+            .iter()
+            .enumerate()
+            .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
+        if g.len() > cap.unwrap() || !keyed {
+            return Err(bad());
+        }
+        let mut ws = vec![0u64; t.width()?.div_ceil(64) as usize];
+        let mut put = |at: u32, x: u64| {
+            let (i, off) = ((at / 64) as usize, at % 64);
+            ws[i] |= x << off;
+            if off > 0 && i + 1 < ws.len() {
+                ws[i + 1] |= x >> (64 - off);
+            }
+        };
+        put(0, g.len() as u64);
+        for (i, (_, x)) in g.iter().enumerate() {
+            put(lw + ew * i as u32, self.encode_const(elem, x)? as u64);
+        }
+        Ok(ws)
+    }
+
     /// Packs a constant variable value into `words`
     pub fn pack_const(&self, lay: &Lay, v: &CV, words: &mut [u64]) -> R<()> {
         match lay {
@@ -6423,10 +6490,11 @@ impl<'a> Gen<'a> {
                     words[p.w] |= bits << p.off;
                 }
             }
-            Lay::Wide(lo, hi, t) => {
-                let bits = self.encode_const(t, v)?;
-                words[lo.w] |= bits as u64;
-                words[hi.w] |= ((bits >> 64) as u64) << hi.off;
+            Lay::Wide(ps, t) => {
+                let ws = self.encode_seq_words(t, v)?;
+                for (p, x) in ps.iter().zip(ws) {
+                    words[p.w] |= x << p.off;
+                }
             }
             Lay::Set(u, ps) => {
                 for x in v.elems()? {
@@ -6519,19 +6587,22 @@ impl<'a> Gen<'a> {
                 }
                 v
             }
-            Lay::Wide(lo, hi, t) => {
-                let raw = self.t(
-                    cx,
-                    "u128",
-                    format!(
-                        "({src}[{}] as u128) | ((({src}[{}] >> {}) & {:#x}) as u128) << 64",
-                        lo.w,
-                        hi.w,
-                        hi.off,
-                        mask(hi.width)
-                    ),
-                );
-                self.reads.borrow_mut().insert(raw.clone(), (src, lo.id));
+            Lay::Wide(ps, t) => {
+                let w = Word::of(t);
+                // every part but the last fills its word
+                let words: Vec<String> = ps
+                    .iter()
+                    .map(|p| match p.width {
+                        64 => format!("{src}[{}]", p.w),
+                        _ => format!("(({src}[{}] >> {}) & {:#x})", p.w, p.off, mask(p.width)),
+                    })
+                    .collect();
+                let code = match words.as_slice() {
+                    [lo, hi] => format!("({lo} as u128) | ({hi} as u128) << 64"),
+                    _ => format!("[{}]", words.join(", ")),
+                };
+                let raw = self.t(cx, &w.ty(), code);
+                self.reads.borrow_mut().insert(raw.clone(), (src, ps[0].id));
                 V::Seq(Rc::new(t.clone()), raw)
             }
             Lay::Set(u, ps) => {
@@ -6586,16 +6657,23 @@ impl<'a> Gen<'a> {
                     out.push((p.w, p.off, p.width, raw));
                 }
             }
-            Lay::Wide(lo, hi, t) => {
+            Lay::Wide(ps, t) => {
                 if let V::Seq(_, c) = v
-                    && self.is_read(c, lo.id)
+                    && self.is_read(c, ps[0].id)
                 {
                     return Ok(());
                 }
+                let w = Word::of(t);
                 let raw = self.encode(cx, t, v)?;
-                let raw = self.t(cx, "u128", raw);
-                out.push((lo.w, lo.off, lo.width, format!("({raw} as u64)")));
-                out.push((hi.w, hi.off, hi.width, format!("(({raw} >> 64) as u64)")));
+                let raw = self.t(cx, &w.ty(), raw);
+                for (i, p) in ps.iter().enumerate() {
+                    let word = match ps.len() {
+                        2 if i == 0 => format!("({raw} as u64)"),
+                        2 => format!("(({raw} >> 64) as u64)"),
+                        _ => format!("{raw}[{i}]"),
+                    };
+                    out.push((p.w, p.off, p.width, word));
+                }
             }
             Lay::Set(u, ps) => {
                 let ws = self.to_mask(cx, v, u)?;
@@ -6645,7 +6723,8 @@ impl<'a> Gen<'a> {
                     return Err(format!("expected an aggregate, got {v:?}"));
                 };
                 if g.len() != kl.len() || g.iter().zip(&kl).any(|((a, _), (b, _))| a != b) {
-                    self.check(cx, "false".into(), Kind::Overflow);
+                    let k = overflow(Why::Value, "function", "its fixed domain");
+                    self.check(cx, "false".into(), k);
                     return Ok(());
                 }
                 for ((_, x), (_, l)) in g.iter().zip(kl) {
@@ -6764,7 +6843,8 @@ impl<'a> Gen<'a> {
         self.check(cx, bv(&raised)?, Kind::Error);
         let unordered = self.and(cx, err, decided)?;
         let unordered = self.not(cx, unordered)?;
-        self.check(cx, bv(&unordered)?, Kind::Overflow);
+        let k = overflow(Why::Value, "comparison", "values it orders");
+        self.check(cx, bv(&unordered)?, k);
         let some = self.any(cx, outs)?;
         if forall { self.not(cx, some) } else { Ok(some) }
     }
@@ -8857,14 +8937,9 @@ impl<'a> Gen<'a> {
         let m = mask(ew);
         let w = Word::of(t);
         let bits = w.up(&format!("(({raw}) & {m:#x})"));
-        let upd = self.t(
-            cx,
-            w.ty(),
-            format!(
-                "({c} & !({}.wrapping_shl({shift}))) | {bits}.wrapping_shl({shift})",
-                w.lit(format!("{m:#x}"))
-            ),
-        );
+        let slot = w.shl_dyn(&w.lit(format!("{m:#x}")), &shift);
+        let hole = w.and(c, &w.not(&format!("({slot})")));
+        let upd = self.t(cx, &w.ty(), w.or(&hole, &w.shl_dyn(&bits, &shift)));
         self.select(
             cx,
             &inside,
@@ -8947,24 +9022,20 @@ impl<'a> Gen<'a> {
         let (la, _, _) = Self::seq_parts(&ta);
         let (lb, _, _) = Self::seq_parts(&tb);
         let w = Word::of(&t);
-        let na = self.t(cx, "u64", wa.down(&format!("{ca} & {:#x}", mask(la))));
-        let nb = self.t(cx, "u64", wb.down(&format!("{cb} & {:#x}", mask(lb))));
-        self.check(cx, format!("{na} + {nb} <= {cap}"), Kind::Overflow);
-        // each operand's elements, in the result's word; the check above keeps both in it
-        let body_a = self.t(cx, w.ty(), Self::conv(wa, w, &format!("{ca} >> {la}")));
-        let body_b = self.t(cx, w.ty(), Self::conv(wb, w, &format!("{cb} >> {lb}")));
-        let full = w.mask(lw + ew * cap as u32);
+        let na = self.t(cx, "u64", wa.low(&ca, la));
+        let nb = self.t(cx, "u64", wb.low(&cb, lb));
+        let k = overflow(Why::SeqLen, "\\o", format!("at most {cap} elements"));
+        self.check(cx, format!("{na} + {nb} <= {cap}"), k);
+        // each operand's elements, in the result's carrier; the check above keeps both in it
+        let body_a = self.t(cx, &w.ty(), Word::conv(wa, w, &wa.shr(&ca, la)));
+        let body_b = self.t(cx, &w.ty(), Word::conv(wb, w, &wb.shr(&cb, lb)));
+        let both = w.or(
+            &body_a,
+            &w.shl_dyn(&body_b, &format!("(({ew} * {na}) as u32)")),
+        );
         let n = w.up(&format!("({na} + {nb})"));
-        Ok(V::Seq(
-            t,
-            self.t(
-                cx,
-                w.ty(),
-                format!(
-                    "((({body_a} | {body_b}.wrapping_shl(({ew} * {na}) as u32)) << {lw}) | {n}) & {full}"
-                ),
-            ),
-        ))
+        let code = w.and(&w.or(&w.shl(&both, lw), &n), &w.mask(lw + ew * cap as u32));
+        Ok(V::Seq(t, self.t(cx, &w.ty(), code)))
     }
 
     /// AreConnectedIn(m, n, G): a path of G's edges from m to n through nodes of G, as TLC's
@@ -9176,7 +9247,7 @@ impl<'a> Gen<'a> {
         let w = Word::of(t);
         // each kept element goes in the next free slot; the length field in the low bits
         // counts them, and never passes Len(s), so it never carries into the elements
-        let mut acc = w.zero().to_string();
+        let mut acc = w.zero();
         for k in 1..=cap {
             let x = self.seq_at(cx, t, c, &V::C(CV::Int(k as i64)))?;
             let inside = self.arith(cx, "<=", V::C(CV::Int(k as i64)), len.clone())?;
@@ -9186,11 +9257,12 @@ impl<'a> Gen<'a> {
                 continue;
             }
             let raw = w.up(&format!("({})", self.encode(cx, elem, &x)?));
-            let n = self.t(cx, "u64", w.down(&format!("{acc} & {:#x}", mask(lw))));
-            let next = format!("(({acc} | {raw}.wrapping_shl(({lw} + {ew} * {n}) as u32)) + 1)");
+            let n = self.t(cx, "u64", w.low(&acc, lw));
+            let at = format!("(({lw} + {ew} * {n}) as u32)");
+            let next = w.inc(&w.or(&acc, &w.shl_dyn(&raw, &at)));
             acc = self.t(
                 cx,
-                w.ty(),
+                &w.ty(),
                 format!("if {} {{ {next} }} else {{ {acc} }}", bv(&keep)?),
             );
         }
@@ -9208,7 +9280,8 @@ impl<'a> Gen<'a> {
         let bad = self.not(cx, inside)?;
         let bad = self.and(cx, nonempty.clone(), bad)?;
         let ok = self.not(cx, bad)?;
-        self.check(cx, bv(&ok)?, Kind::Overflow);
+        let k = overflow(Why::Value, "SubSeq", "indices inside the sequence");
+        self.check(cx, bv(&ok)?, k);
         let (mi, ni) = (iv(m)?, iv(n)?);
         let k = self.t(
             cx,
@@ -9216,22 +9289,18 @@ impl<'a> Gen<'a> {
             format!("if {ni} >= {mi} {{ ({ni} - {mi} + 1) as u64 }} else {{ 0 }}"),
         );
         let w = Word::of(t);
-        let (wt, bits) = (w.ty(), w.room());
-        let body = self.t(
-            cx,
-            wt,
-            format!(
-                "({c} >> {lw}).wrapping_shr(({ew} * ({mi} - 1)) as u32) & (if {k} * {ew} >= {bits} {{ {wt}::MAX }} else {{ (1{wt} << ({k} * {ew})) - 1 }})"
-            ),
-        );
+        let from = format!("(({ew} * ({mi} - 1)) as u32)");
+        let kept = w.mask_dyn(&format!("(({k} * {ew}) as u32)"));
+        let body = self.t(cx, &w.ty(), w.and(&w.shr_dyn(&w.shr(c, lw), &from), &kept));
         let _ = cap;
         let k_up = w.up(&k);
+        let some = w.or(&w.shl(&body, lw), &k_up);
         Ok(V::Seq(
             t.clone(),
             self.t(
                 cx,
-                wt,
-                format!("if {k} == 0 {{ 0 }} else {{ ({body} << {lw}) | {k_up} }}"),
+                &w.ty(),
+                format!("if {k} == 0 {{ {} }} else {{ {some} }}", w.zero()),
             ),
         ))
     }
@@ -9260,7 +9329,8 @@ impl<'a> Gen<'a> {
                 let hit = self.eq(cx, &v, &V::C(x.clone()))?;
                 let ok = self.not(cx, hit)?;
                 let ok = bv(&ok)?;
-                self.check(cx, ok, Kind::Overflow);
+                let k = overflow(Why::Value, "record", "records of its shapes");
+                self.check(cx, ok, k);
             }
         }
         let mut fs = Vec::new();
@@ -10321,7 +10391,7 @@ impl<'a> Gen<'a> {
             let reached = bv(&self.and(out, pg, open.clone())?)?;
             // a cut-short value is no error TLC raises, only one the encoding cannot hold
             let kind = if *k == Kind::Truncated {
-                Kind::Overflow
+                overflow(Why::Value, "Append", "a sequence past its CONSTRAINT cap")
             } else {
                 Kind::Error
             };
@@ -10332,8 +10402,8 @@ impl<'a> Gen<'a> {
             oks.push((format!("!({all}) || (false)"), Kind::Error));
         }
         for (ok, k) in &b.checks {
-            if *k == Kind::Overflow && ok != "true" {
-                oks.push((format!("!({all}) || ({ok})"), Kind::Overflow));
+            if matches!(k, Kind::Overflow(_)) && ok != "true" {
+                oks.push((format!("!({all}) || ({ok})"), *k));
             }
         }
         Ok(oks)

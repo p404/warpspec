@@ -61,6 +61,10 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -128,7 +132,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v7: bool = v5 | v6;
             let v8: u64 = ((v5 as u64) << 0) | ((v6 as u64) << 1);
             if !((v4 <= 1)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v4 >= 0) && (v7)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v4 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x10000) | (((v4 - 0) as u64) << 16);
             t[0] = (t[0] & !0xc000) | (v8 << 14);
             (1 << 2) | BUILT
@@ -232,7 +237,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v7: bool = v5 | v6;
             let v8: u64 = ((v5 as u64) << 0) | ((v6 as u64) << 1);
             if !((v4 <= 1)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v4 >= 0) && (v7)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v4 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
+            if !(v7) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x10000) | (((v4 - 0) as u64) << 16);
             t[0] = (t[0] & !0xc000) | (v8 << 14);
             (1 << 2) | BUILT
@@ -590,8 +596,9 @@ pub mod trace {
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// an evaluation error, in the order `successors` tries them, with the overflow site of
+    /// the check that failed (0 for an error TLC raises, NO_SITE for one that names none)
+    pub fn overflows<F: FnMut(u32, u64)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -602,7 +609,7 @@ pub mod trace {
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
                 if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                    f(k, t[0]);
                 }
             }
             w += 1;

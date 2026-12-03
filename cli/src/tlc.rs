@@ -519,6 +519,9 @@ impl Invocation {
             no_trace: false,
             trace_limit: None,
             continue_search: self.continue_search,
+            // TLC's own integers and sequences need no layout, so an overflow of the inferred
+            // one widens it as `warpspec check` does
+            auto_widen: true,
             cache_dir: None,
             no_cache: false,
             build_only: false,
@@ -874,7 +877,13 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock) {
         }
         Verdict::Violations { found, .. } => {
             for f in found.all() {
-                failure(out, &f.failure.verdict(), f.trace_text.as_deref(), dfid);
+                failure(
+                    out,
+                    &f.failure.verdict(),
+                    f.trace_text.as_deref(),
+                    dfid,
+                    report.overflow_cause(),
+                );
                 if let Some(e) = &f.trace_error {
                     out.push(Msg::new(
                         CODE_GENERAL,
@@ -904,7 +913,13 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock) {
             Class::Info,
             report::describe(verdict),
         )),
-        v => failure(out, v, draft.trace_text.as_deref(), dfid),
+        v => failure(
+            out,
+            v,
+            draft.trace_text.as_deref(),
+            dfid,
+            report.overflow_cause(),
+        ),
     }
     if let Some(s) = counted
         && dfid
@@ -991,7 +1006,13 @@ fn finish(out: &mut Lines, clock: &Clock) {
 
 /// TLC's messages for one failure: what failed, then the counterexample in `trace_text`, the
 /// runner's TLC-format trace, when there is one
-fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool) {
+fn failure(
+    out: &mut Lines,
+    v: &Verdict,
+    trace_text: Option<&str>,
+    dfid: bool,
+    cause: Option<&crate::widen::Cause>,
+) {
     let steps = trace_text.map(steps).unwrap_or_default();
     let error = |code: u16, text: String| Msg::new(code, Class::Error, text);
     let behavior = || error(2121, "The behavior up to this point is:".into());
@@ -1059,7 +1080,7 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool) {
                 }
             };
             let mut text = text;
-            if let Some(h) = report::eval_hint(e) {
+            if let Some(h) = report::eval_hint(e, cause) {
                 text.push_str(&format!("\nhint: {h}"));
             }
             out.push(error(code, text));

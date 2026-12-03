@@ -6292,9 +6292,9 @@ fn verdict(v: &Value) -> Value {
 }
 
 /// Each CPU backend checks a model to the same verdict, counts and trace, which are TLC's: a
-/// pass, invariant violations and a deadlock with their traces, an encoding overflow with the
-/// action that raised it, an invariant's evaluation error, and under `--no-deadlock` the pass
-/// or the violation past the deadlock
+/// pass, invariant violations and a deadlock with their traces, an error in Next with the
+/// action that raised it, an invariant's evaluation error, one past a widened encoding
+/// included, and under `--no-deadlock` the pass or the violation past the deadlock
 #[test]
 fn cpu_backends_agree_with_each_other_and_tlc() {
     let cases: [(&str, &[&str], &str, i32); 10] = [
@@ -6305,7 +6305,9 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         ("TraceDeadlock", &["--no-deadlock"], "ok", 0),
         ("DeadBeforeInv", &[], "deadlock", 11),
         ("DeadBeforeInv", &["--no-deadlock"], "violation", 12),
-        ("IntOverflow", &[], "error", 75),
+        // x outgrows its 5-bit encoding, and the check widened past it reaches TLC's 32-bit
+        // overflow evaluating Inv at x = 128
+        ("IntOverflow", &[], "error", 76),
         ("TraceOverflow", &[], "error", 75),
         ("MemoChecks", &[], "error", 76),
     ];

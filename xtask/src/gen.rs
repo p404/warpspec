@@ -256,6 +256,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "trace_wideseq",
+        "regress",
+        "TraceWideSeq.tla",
+        "TraceWideSeq.cfg",
+        &[],
+    ),
+    m(
         "trace_twoinv",
         "regress",
         "TraceTwoInv.tla",
