@@ -816,6 +816,18 @@ fn widen_to_seq(kv: &[(CV, Lay)]) {
     }
 }
 
+/// The path `Ty::infer` typed a record laid out as `fs` under, as `Ty::rec_path` reads it
+fn lay_rec_path(fs: &[(String, Lay)]) -> Option<String> {
+    fs.iter().find_map(|(n, l)| {
+        let p = match l {
+            Lay::Leaf(_, t) => t.inferred_path()?.to_string(),
+            Lay::Rec(inner) => lay_rec_path(inner)?,
+            _ => return None,
+        };
+        p.strip_suffix(&format!(".{n}")).map(str::to_string)
+    })
+}
+
 /// The key `Gen::card_bounds` files a runtime bitset under: the codes of its words, which
 /// decide how many members it holds wherever they are evaluated
 fn set_key(ws: &[(String, u64)]) -> String {
@@ -5667,6 +5679,9 @@ impl<'a> Gen<'a> {
                     return Err(format!("expected an aggregate for {t:?}, got {v:?}"));
                 };
                 if g.len() != kv.len() || g.iter().zip(&kv).any(|((a, _), (b, _))| a != b) {
+                    if let Ty::Rec(fs) = t {
+                        self.widen_rec_shape(Ty::rec_path(fs), v);
+                    }
                     self.check(cx, "false".into(), Kind::Overflow);
                     return Ok("0u64".into());
                 }
@@ -5927,6 +5942,25 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// Requests that a record type `Ty::infer` gave under `path` be typed again for a
+    /// record `v` of other fields Next stores into it, such as one of several event kinds: one
+    /// value of `v`'s shape filed under the record's path makes the next round type it as an
+    /// enum of the records stored, which then widens by value. A record type an invariant
+    /// gave stays a refusal
+    fn widen_rec_shape(&self, path: Option<String>, v: &V) {
+        let is_rec = match v {
+            V::Rec(_) => true,
+            V::C(c) => matches!(c, CV::Rec(_)),
+            _ => false,
+        };
+        if let Some(path) = path
+            && is_rec
+            && let Some(rep) = shape(self, v)
+        {
+            want(&Univ::tagged(vec![], path), &rep);
+        }
+    }
+
     fn is_read(&self, code: &str, id: usize) -> bool {
         self.reads.borrow().get(code) == Some(&("s", id))
     }
@@ -5996,6 +6030,9 @@ impl<'a> Gen<'a> {
                     return Err(format!("expected an aggregate, got {v:?}"));
                 };
                 if g.len() != kl.len() || g.iter().zip(&kl).any(|((a, _), (b, _))| a != b) {
+                    if let Lay::Rec(fs) = lay {
+                        self.widen_rec_shape(lay_rec_path(fs), v);
+                    }
                     self.check(cx, "false".into(), Kind::Overflow);
                     return Ok(());
                 }

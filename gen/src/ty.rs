@@ -630,7 +630,11 @@ impl Ty {
                 all.dedup();
                 Ty::Set(Rc::new(Univ::tagged(all, t)))
             }
-            CV::Rec(fs) if vals.iter().all(|v| matches!(v, CV::Rec(g) if g.iter().map(|x| &x.0).eq(fs.iter().map(|x| &x.0)))) => {
+            // records of one shape; a record of other fields Next stores, filed under the
+            // record's path, makes it an enum of the records stored, as one Init gives does
+            CV::Rec(fs)
+                if vals.iter().chain(&more(path)).all(|v| matches!(v, CV::Rec(g) if g.iter().map(|x| &x.0).eq(fs.iter().map(|x| &x.0)))) =>
+            {
                 let mut out = Vec::new();
                 for (i, (n, _)) in fs.iter().enumerate() {
                     let col: Vec<CV> = vals.iter().map(|v| if let CV::Rec(g) = v { g[i].1.clone() } else { unreachable!() }).collect();
@@ -717,6 +721,19 @@ impl Ty {
             } => Some(leaf),
             _ => None,
         }
+    }
+
+    /// The path `Ty::infer` typed a record of fields `fs` under, read off a field typed from
+    /// Init's values, whose path is the record's then `.field`; None for a record an
+    /// invariant typed
+    pub fn rec_path(fs: &[(String, Ty)]) -> Option<String> {
+        fs.iter().find_map(|(n, t)| {
+            let p = match t {
+                Ty::Rec(inner) => Ty::rec_path(inner)?,
+                t => t.inferred_path()?.to_string(),
+            };
+            p.strip_suffix(&format!(".{n}")).map(str::to_string)
+        })
     }
 
     /// Marks every integer bound of a type an invariant conjunct gives, such as TypeOK's
