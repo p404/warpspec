@@ -3155,6 +3155,18 @@
           "stateDepth": 5
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternTemps.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternTemps.cfg",
+          "result": "success",
+          "distinctStates": 121,
+          "totalStates": 121,
+          "stateDepth": 5
+        }
+      ]
     }
   ]
 }

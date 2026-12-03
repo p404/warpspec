@@ -116,6 +116,10 @@ struct Args {
     /// `generate_interned`)
     #[arg(skip)]
     dyn_vars: BTreeMap<String, String>,
+    /// Why the model computes temporaries in the interned arena, when a runtime set has no
+    /// packed type but no variable stores it; set by `generate_interned`
+    #[arg(skip)]
+    arena_temps: Option<String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
     /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
     /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`
@@ -1556,6 +1560,7 @@ fn new_gen<'a>(
         tmp: Default::default(),
         reads: Default::default(),
         depth: Default::default(),
+        h_rec: Default::default(),
         rec_cache: Default::default(),
         ibounds: Default::default(),
         card_bounds: Default::default(),
@@ -1692,6 +1697,11 @@ fn compile_staged(
     let mut types: Vec<(String, Ty)> = Vec::new();
     // Init's constant values, for variables TypeOK does not describe
     let mut init_vals: Option<HashMap<String, Vec<CV>>> = None;
+    if let Some(why) = &args.arena_temps {
+        notes.push(format!(
+            "the model computes values in its interned arena, so it runs on the CPU only: {why}"
+        ));
+    }
     for v in &g.vars {
         if let Some(why) = args.dyn_vars.get(v) {
             notes.push(format!(
@@ -1864,7 +1874,9 @@ fn compile_staged(
         .iter()
         .map(|(n, t)| format!("{n}: {}", describe(t)))
         .collect();
-    g.layout = Some(Layout::build(&types).map_err(e)?);
+    let mut layout = Layout::build(&types).map_err(e)?;
+    layout.arena_temps = args.arena_temps.clone();
+    g.layout = Some(layout);
 
     let canon = match &cfg.symmetry {
         None => None,
@@ -2257,7 +2269,7 @@ fn compile_staged(
         }
     }
     let layout = g.layout.take().unwrap();
-    let intern = if layout.vars.iter().any(|(_, l)| l.holds_dyn()) {
+    let intern = if layout.uses_arena() {
         Some(g.seeds.take().prelude())
     } else {
         None
@@ -2410,6 +2422,10 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                 && !args.dyn_vars.contains_key(&v)
             {
                 args.dyn_vars.insert(v, why);
+            } else if args.arena_temps.is_none()
+                && let Some(why) = temp_candidate(&format!("{e:#}"))
+            {
+                args.arena_temps = Some(why);
             } else {
                 return Err(e);
             }
@@ -2418,6 +2434,23 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
             bail!("more than {MAX_DYN} variables need interned handles");
         }
     }
+}
+
+/// The reason a generation error gives for a runtime set no packed type holds, when the
+/// model can compute it in the interned arena instead
+fn temp_candidate(msg: &str) -> Option<String> {
+    const TEMP: [&str; 3] = [
+        "a set literal whose runtime elements have no known range",
+        "on set literals with runtime elements",
+        "SUBSET of a runtime set of up to",
+    ];
+    let line = msg.lines().find(|l| TEMP.iter().any(|w| l.contains(w)))?;
+    // the reason up to the value it quotes, which can run to pages
+    let line = line
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':')
+        .trim();
+    Some(line.split(": Elems(").next().unwrap_or(line).to_string())
 }
 
 /// The variable a generation error says no packed type holds, with why, when it is one an

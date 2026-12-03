@@ -1062,6 +1062,9 @@ pub struct Layout {
     pub words: usize,
     /// one line per leaf, for the generated file's header
     pub table: Vec<String>,
+    /// Why the model computes values in the interned arena though no variable holds one: a
+    /// runtime set whose members have no packed type, which the state never stores
+    pub arena_temps: Option<String>,
 }
 
 impl Lay {
@@ -1101,6 +1104,12 @@ impl Lay {
 }
 
 impl Layout {
+    /// Whether the model's code reads or writes the interned arena, for a variable or a
+    /// temporary
+    pub fn uses_arena(&self) -> bool {
+        self.arena_temps.is_some() || self.vars.iter().any(|(_, l)| l.holds_dyn())
+    }
+
     /// The number of bits used in word `w`
     pub fn used_bits(&self, w: usize) -> u32 {
         let mut ps = Vec::new();
@@ -1299,6 +1308,7 @@ impl Layout {
                 .into_iter()
                 .map(|(w, o, s)| format!("word {w} bit {o:2}: {s}"))
                 .collect(),
+            arena_temps: None,
         })
     }
 }

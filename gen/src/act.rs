@@ -285,6 +285,17 @@ impl<'a> Gen<'a> {
                 }
                 V::X(sx) => match &**sx {
                     SetX::Subset(V::H(h)) => Some(self.h_call(&mut b0, "u32", "powerset", h)),
+                    // a runtime set too wide for the bitset cursor below: the arena lists
+                    // the subsets of the members it holds
+                    SetX::Subset(inner) if self.interned() => {
+                        match self.materialize(&mut b0, inner)? {
+                            s @ V::Set(..) if matches!(&s, V::Set(u, _) if u.len() > 63) => {
+                                let h = self.lift(&mut b0, &s)?;
+                                Some(self.h_call(&mut b0, "u32", "powerset", &h))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -345,11 +356,13 @@ impl<'a> Gen<'a> {
     }
 
     pub fn enumerate(&self, e: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
-        // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks
+        // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks; once
+        // every variable is assigned a primed one is a value too, which an arena model folds
+        // as well, as its runtime sets can be too wide to fork per member
         if !br.init
             && (matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
                 || self.is_let_fn_app(env, e))
-            && self.is_primeless(e, env)
+            && (self.is_primeless(e, env) || (self.interned() && self.all_assigned(&br)))
         {
             let folded = self.count_guard(br.clone(), env, e);
             // a search for a witness stops at the first disjunct or instance that holds, so
@@ -363,6 +376,12 @@ impl<'a> Gen<'a> {
             if !(br.witness && fails) {
                 return Ok(folded?.into_iter().collect());
             }
+        }
+        if matches!(e, Ast::Quant(..))
+            && self.interned()
+            && let Some(brs) = self.enumerate_h_quant(e, env, &br)?
+        {
+            return Ok(brs);
         }
         match e {
             Ast::And(xs) => {
@@ -436,30 +455,6 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
-            Ast::Quant(false, bounds, body)
-                if (br.witness || self.all_assigned(&br))
-                    && self.interned()
-                    && self.h_bounds(&br, env, bounds)? =>
-            {
-                // a search for a witness over a set of interned values: a primeless body, or
-                // one whose successor is already known (a liveness step atom), is a guard whose
-                // bound no later conjunct sees, so the loop that evaluates it stops where TLC's
-                // walk of the witnesses would; the last step of the action is searched member
-                // by member
-                if self.is_primeless(e, env) || self.all_assigned(&br) {
-                    return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
-                }
-                if self.cont.get() {
-                    return Err(
-                        "ENABLED of an action whose \\E over a set of interned values assigns before more conjuncts"
-                            .into(),
-                    );
-                }
-                let Some((b, g)) = self.h_witness(&br, env, bounds, body)? else {
-                    unreachable!("h_bounds found an interned set")
-                };
-                Ok(self.guard(b, g)?.into_iter().collect())
-            }
             Ast::Quant(false, bounds, body) => {
                 // a body the loop cannot stage, or whose forks it would undercount, or that
                 // hits a fatal evaluation error on one iteration, unrolls
@@ -468,26 +463,6 @@ impl<'a> Gen<'a> {
                     Err(m) if m.starts_with(EVAL_ERROR) => None,
                     r => r?,
                 };
-                if std::env::var_os("DBG_H").is_some() {
-                    match &fam {
-                        Some((b, e2)) => {
-                            let r = self.enumerate(body, e2, b.clone());
-                            eprintln!(
-                                "DBGFAM {:?}",
-                                r.as_ref().map(|o| o
-                                    .iter()
-                                    .map(|b| (b.collapsed, b.failed.clone()))
-                                    .collect::<Vec<_>>())
-                            );
-                        }
-                        None => eprintln!(
-                            "DBGFAM none fam={} nofam={} init={}",
-                            br.family.len(),
-                            br.no_family,
-                            br.init
-                        ),
-                    }
-                }
                 if let Some((b, e2)) = fam
                     && let Ok(out) = self.enumerate(body, &e2, b)
                     && !out.iter().any(|b| b.collapsed || b.failed.is_some())
@@ -532,16 +507,6 @@ impl<'a> Gen<'a> {
             // TLC walks an action-level \A as the conjunction of its instances, each one
             // an action, so an \E inside forks once per witness per instance
             // (Tool.java getNextStates, case OPCODE_bf)
-            // a primeless \A over a set of interned values, searched for a witness, or one
-            // whose successor is known (a liveness step atom), is a guard the loop evaluates,
-            // as for \E above
-            Ast::Quant(true, bounds, _)
-                if self.interned()
-                    && ((br.witness && self.is_primeless(e, env)) || self.all_assigned(&br))
-                    && self.h_bounds(&br, env, bounds)? =>
-            {
-                self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
-            }
             Ast::Quant(true, bounds, body) => {
                 let mut b0 = br;
                 b0.act.fixed = true;
@@ -680,19 +645,7 @@ impl<'a> Gen<'a> {
                         return Ok(vec![b0]);
                     };
                     if let V::H(h) = &s {
-                        // an interned set: a family level walks its members in TLC's order
-                        if b0.family.len() >= FAMILY_LEVELS {
-                            return Err(format!(
-                                "{v}' \\in S over a set of interned values needs a loop level, \
-                                 past the {FAMILY_LEVELS} levels of an action"
-                            ));
-                        }
-                        let (cur, level) = self.h_level(&mut b0, h);
-                        b0.family.push(level);
-                        b0.act.fixed = true;
-                        b0.label.push(format!("{v}'=*"));
-                        b0.assigns.insert(v.clone(), cur);
-                        return Ok(vec![b0]);
+                        return self.assign_h_member(b0, &v, h);
                     }
                     let mark = (b0.checks.len(), b0.err_at.len());
                     let mut dom = match self.domain_of(&mut b0, &s) {
@@ -807,6 +760,68 @@ impl<'a> Gen<'a> {
                 Ok(out)
             }
         }
+    }
+
+    /// `v' \\in S` for an interned set `S`: a family level walks its members in TLC's
+    /// order. Apart from `enumerate` so its frame stays small for deep recursion
+    fn assign_h_member(&self, mut b0: Cx, v: &str, h: &str) -> R<Vec<Cx>> {
+        if b0.family.len() >= FAMILY_LEVELS {
+            return Err(format!(
+                "{v}' \\in S over a set of interned values needs a loop level, \
+                 past the {FAMILY_LEVELS} levels of an action"
+            ));
+        }
+        let (cur, level) = self.h_level(&mut b0, h);
+        b0.family.push(level);
+        b0.act.fixed = true;
+        b0.label.push(format!("{v}'=*"));
+        b0.assigns.insert(v.to_string(), cur);
+        Ok(vec![b0])
+    }
+
+    /// `enumerate` for a quantifier over a set of interned values that becomes a guard: in a
+    /// search for a witness, or once every variable is assigned (a liveness step atom). None
+    /// when the quantifier is enumerated as usual. Apart from `enumerate` so the latter's
+    /// frame stays small for deep recursion
+    fn enumerate_h_quant(&self, e: &'a Ast, env: &Env<'a>, br: &Cx) -> R<Option<Vec<Cx>>> {
+        let Ast::Quant(all, bounds, body) = e else {
+            return Ok(None);
+        };
+        let assigned = self.all_assigned(br);
+        if *all {
+            // a primeless \A searched for a witness, or one whose successor is known, is a
+            // guard the loop evaluates, as for \E below
+            if !((br.witness && self.is_primeless(e, env)) || assigned)
+                || !self.h_bounds(br, env, bounds)?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(
+                self.guard_expr(br.clone(), env, e)?.into_iter().collect(),
+            ));
+        }
+        if !(br.witness || assigned) || !self.h_bounds(br, env, bounds)? {
+            return Ok(None);
+        }
+        // a search for a witness over a set of interned values: a primeless body, or one
+        // whose successor is already known (a liveness step atom), is a guard whose bound no
+        // later conjunct sees, so the loop that evaluates it stops where TLC's walk of the
+        // witnesses would; the last step of the action is searched member by member
+        if self.is_primeless(e, env) || assigned {
+            return Ok(Some(
+                self.guard_expr(br.clone(), env, e)?.into_iter().collect(),
+            ));
+        }
+        if self.cont.get() {
+            return Err(
+                "ENABLED of an action whose \\E over a set of interned values assigns before more conjuncts"
+                    .into(),
+            );
+        }
+        let Some((b, g)) = self.h_witness(br, env, bounds, body)? else {
+            unreachable!("h_bounds found an interned set")
+        };
+        Ok(Some(self.guard(b, g)?.into_iter().collect()))
     }
 
     /// An action-level \\A over the instances `combos`. TLC walks the first instance, then

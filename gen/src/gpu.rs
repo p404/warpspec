@@ -78,7 +78,23 @@ pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker
 /// only the CPU keeps: where the spec declares it, why it has no packed type, and how to give
 /// it one
 pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
-    model
+    let temps = model.layout.arena_temps.iter().map(|why| {
+        // the generator's reasons name the invariant or operator they come from first
+        let def = why
+            .split_once(':')
+            .and_then(|(head, _)| head.split_whitespace().nth(1))
+            .filter(|n| why.starts_with("invariant ") && !n.is_empty());
+        let b = Blocker::new(
+            Kind::InternedHandle,
+            format!("the model computes values in the interned-value arena, which only the CPU keeps: {why}"),
+            "bound the set's members in an invariant such as TypeOK so each has a packed type",
+        );
+        match def {
+            Some(n) => b.about(SubjectKind::Operator, n).at(src.and_then(|s| s.definition(n))),
+            None => b,
+        }
+    });
+    let vars = model
         .interned
         .iter()
         .map(|(name, why)| {
@@ -95,8 +111,8 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
             )
             .about(SubjectKind::Variable, name)
             .at(src.and_then(|s| s.variable(name)))
-        })
-        .collect()
+        });
+    vars.chain(temps).collect()
 }
 
 /// The blockers for `backend` behind the lowering's blocker `b`: a wide integer becomes one

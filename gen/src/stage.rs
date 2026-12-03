@@ -435,6 +435,9 @@ pub struct Gen<'a> {
     pub reads: RefCell<HashMap<String, (&'static str, usize)>>,
     /// nesting of user operator calls being staged, to stop recursion that never folds
     pub depth: Cell<u32>,
+    /// Nesting of recursive operator calls given a value read from the interned arena, which
+    /// never folds at generation time
+    pub h_rec: Cell<u32>,
     /// whether an operator (by name and body) calls itself
     pub rec_cache: RefCell<HashMap<(String, usize), bool>>,
     /// Bounds known at generation time for runtime integer temps, by temp name
@@ -484,6 +487,10 @@ type StopRows = Rc<Vec<(Vec<usize>, Vec<usize>)>>;
 /// this many nested calls means it recurses on a runtime value and never will. The
 /// generator thread's stack (`GEN_STACK` in main.rs) is sized to reach it
 const MAX_CALL_DEPTH: u32 = 4096;
+
+/// The most recursive calls given interned values that nest while staging: their recursion
+/// depth is known only at run time, and each level copies the staged code so far
+const MAX_H_RECURSION: u32 = 8;
 /// The most constant cases a recursive call's runtime arguments are split into
 const MAX_SPLIT: usize = 256;
 /// The most `let` temporaries one generation stages before it gives up
@@ -3918,9 +3925,15 @@ impl<'a> Gen<'a> {
     pub fn materialize(&self, cx: &mut Cx, v: &V) -> R<V> {
         match v {
             V::Elems(_) => {
-                let u = self.elems_univ(&[v]).ok_or_else(|| {
-                    format!("a set literal whose runtime elements have no known range: {v:?}")
-                })?;
+                let Some(u) = self.elems_univ(&[v]) else {
+                    // in a model with an arena, the members are interned instead
+                    if self.interned() {
+                        return Ok(V::H(self.lift(cx, v)?));
+                    }
+                    return Err(format!(
+                        "a set literal whose runtime elements have no known range: {v:?}"
+                    ));
+                };
                 let ws = self.to_mask(cx, v, &u)?;
                 Ok(V::Set(u, ws))
             }
@@ -4025,6 +4038,9 @@ impl<'a> Gen<'a> {
                     _ => return Err("union of a non-set".into()),
                 }
                 return Ok(V::Elems(xs));
+            }
+            if self.interned() {
+                return self.h_set_op(cx, op, &a, &b);
             }
             return Err(format!("{op} on set literals with runtime elements"));
         };
@@ -6884,7 +6900,25 @@ impl<'a> Gen<'a> {
             }
             _ => op.clone(),
         };
+        if args.iter().any(Self::holds_h) {
+            return self.call_rec_h(cx, &op, n, args);
+        }
         self.nested(n, || self.call_split(cx, &op, args))
+    }
+
+    /// `call_rec` given an interned value, refused past `MAX_H_RECURSION` such calls; apart
+    /// so the plain call's frame stays small for deep recursion that folds
+    fn call_rec_h(&self, cx: &mut Cx, op: &Bind<'a>, n: &str, args: Vec<V>) -> R<V> {
+        let d = self.h_rec.get();
+        if d >= MAX_H_RECURSION {
+            return Err(format!(
+                "{n}: RECURSIVE over a value read from the interned arena recurses as deep as the value at run time, which does not unroll at generation time"
+            ));
+        }
+        self.h_rec.set(d + 1);
+        let r = self.nested(n, || self.call_split(cx, op, args));
+        self.h_rec.set(d);
+        r
     }
 
     /// `f` one user operator call deeper, refused past `MAX_CALL_DEPTH` nested calls
@@ -8736,6 +8770,50 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// `SUBSET`, `UNION` or `DOMAIN` of `x`; apart from `ev_node` so its frame stays small for
+    /// deep recursion
+    fn ev_prefix(&self, cx: &mut Cx, env: &Env<'a>, op: &str, x: &'a Ast) -> R<V> {
+        use V::C;
+        let v = self.ev(cx, env, x)?;
+        Ok(match (op, v) {
+            ("SUBSET", C(c)) => C(CV::powerset(c)),
+            ("SUBSET", v @ (V::Set(..) | V::Elems(_) | V::H(_))) => V::X(Box::new(SetX::Subset(v))),
+            // a runtime set with no listing, whose subsets the arena lists
+            ("SUBSET", v @ V::X(_)) if self.interned() => {
+                let h = self.lift(cx, &v)?;
+                V::X(Box::new(SetX::Subset(V::H(h))))
+            }
+            // a member that is infinite keeps the union described
+            ("UNION", C(c)) => {
+                let mut acc = CV::Set(vec![]);
+                for s in c.elems()? {
+                    acc = CV::cup(acc, s)?;
+                }
+                C(acc)
+            }
+            ("UNION", v) => self.union_of(cx, v)?,
+            ("DOMAIN", V::H(h)) => V::H(self.h_call(cx, "u32", "domain", &h)),
+            ("DOMAIN", v) => match &v {
+                V::Map { keys, dom, .. } => V::Set(keys.clone(), dom.clone()),
+                V::Seq(t, c) => {
+                    let len = self.seq_len(cx, t, c);
+                    self.runtime_range(cx, &C(CV::Int(1)), &len)?
+                }
+                V::E(..) => self
+                    .enum_domain(cx, &v)?
+                    .ok_or("DOMAIN of a non-function")?,
+                _ => C(CV::set(
+                    graph(&v)
+                        .ok_or("DOMAIN of a non-function")?
+                        .into_iter()
+                        .map(|(k, _)| k)
+                        .collect(),
+                )),
+            },
+            (op, v) => Err(format!("{op} of {v:?}"))?,
+        })
+    }
+
     fn ev_node(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         use V::C;
         // binders over sets of interned values loop at run time
@@ -8852,48 +8930,7 @@ impl<'a> Gen<'a> {
                     V::X(Box::new(SetX::Product(vs)))
                 }
             }
-            Ast::Prefix(op, x) => {
-                let v = self.ev(cx, env, x)?;
-                match (*op, v) {
-                    ("SUBSET", C(c)) => C(CV::powerset(c)),
-                    ("SUBSET", v @ (V::Set(..) | V::Elems(_) | V::H(_))) => {
-                        V::X(Box::new(SetX::Subset(v)))
-                    }
-                    // a runtime set with no listing, whose subsets the arena lists
-                    ("SUBSET", v @ V::X(_)) if self.interned() => {
-                        let h = self.lift(cx, &v)?;
-                        V::X(Box::new(SetX::Subset(V::H(h))))
-                    }
-                    // a member that is infinite keeps the union described
-                    ("UNION", C(c)) => {
-                        let mut acc = CV::Set(vec![]);
-                        for s in c.elems()? {
-                            acc = CV::cup(acc, s)?;
-                        }
-                        C(acc)
-                    }
-                    ("UNION", v) => self.union_of(cx, v)?,
-                    ("DOMAIN", V::H(h)) => V::H(self.h_call(cx, "u32", "domain", &h)),
-                    ("DOMAIN", v) => match &v {
-                        V::Map { keys, dom, .. } => V::Set(keys.clone(), dom.clone()),
-                        V::Seq(t, c) => {
-                            let len = self.seq_len(cx, t, c);
-                            self.runtime_range(cx, &C(CV::Int(1)), &len)?
-                        }
-                        V::E(..) => self
-                            .enum_domain(cx, &v)?
-                            .ok_or("DOMAIN of a non-function")?,
-                        _ => C(CV::set(
-                            graph(&v)
-                                .ok_or("DOMAIN of a non-function")?
-                                .into_iter()
-                                .map(|(k, _)| k)
-                                .collect(),
-                        )),
-                    },
-                    (op, v) => return Err(format!("{op} of {v:?}")),
-                }
-            }
+            Ast::Prefix(op, x) => self.ev_prefix(cx, env, op, x)?,
             Ast::If(c, a, b) => {
                 let cv = self.ev(cx, env, c)?;
                 match cv {

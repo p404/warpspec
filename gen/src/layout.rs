@@ -36,6 +36,11 @@ pub fn describe(m: &Model) -> Result<desc::Layout, String> {
             "variable `{name}` holds handles into the interned arena, which only the rustc runner decodes"
         ));
     }
+    if let Some(why) = &m.layout.arena_temps {
+        return Err(format!(
+            "the model computes values in the interned arena, which only the rustc runner links: {why}"
+        ));
+    }
     let mut us = Univs::default();
     let vars = m
         .layout

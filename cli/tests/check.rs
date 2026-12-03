@@ -3304,6 +3304,13 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
     assert_eq!(sym.status.code(), Some(0), "{v}");
     assert_eq!(counts(&v), (31, 86, 3), "{v}");
 
+    // an invariant's set of runtime sequences too many to list, computed in the arena
+    // though no variable holds a handle
+    let temps = run(&["check", "specs/regress/InternTemps.tla", "--cpu", "--json"]);
+    let v = json(&temps);
+    assert_eq!(temps.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (121, 121, 5), "{v}");
+
     // the trace decodes each handle back into the set it names
     let trace_cfg = "specs/regress/InternSetOfSetsTrace.cfg";
     let (out, v) = cpu(trace_cfg, &[]);
@@ -3471,6 +3478,27 @@ fn interned_values_keep_a_model_on_the_cpu() {
     assert_eq!(v["blockers"][0]["kind"], "interned_handle", "{v}");
     assert_eq!(v["blockers"][0]["subject"]["name"], "s", "{v}");
     assert!(!msl.exists(), "no MSL for a model Metal cannot hold");
+
+    // a model that computes in the arena with no interned variable names the invariant
+    let gen_out = Command::new(generator())
+        .arg(repo().join("specs/regress/InternTemps.tla"))
+        .arg(repo().join("specs/regress/InternTemps.cfg"))
+        .arg(dir.path().join("temps.rs"))
+        .arg("--gpu-eligibility")
+        .arg(&gpu)
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(gen_out.status.success(), "{gen_out:?}");
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json")).expect("JSON");
+    let b = &v["blockers"][0];
+    assert_eq!(b["kind"], "interned_handle", "{v}");
+    assert_eq!(
+        (&b["subject"]["kind"], &b["subject"]["name"]),
+        (&"operator".into(), &"TypeOK".into()),
+        "{v}"
+    );
+    assert_eq!(b["location"]["line"], 15, "{v}");
 }
 
 #[cfg(unix)]

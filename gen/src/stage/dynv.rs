@@ -161,9 +161,7 @@ impl Gen<'_> {
     /// Whether the model holds interned values at all, so no other model pays for the
     /// checks that look for them
     pub fn interned(&self) -> bool {
-        self.layout
-            .as_ref()
-            .is_some_and(|l| l.vars.iter().any(|(_, l)| l.holds_dyn()))
+        self.layout.as_ref().is_some_and(Layout::uses_arena)
     }
 
     /// A family slot's loop level over the members of the handle `h` (`act::family`): the
@@ -642,10 +640,11 @@ impl Gen<'_> {
     /// by listing it in the arena: a set with no finite listing, or a described one such as
     /// a set of records, whose listing may run to thousands of values
     fn tests_lazily(&self, c: &CV) -> R<bool> {
-        if c.elems().is_err() || !c.finite()? {
-            return Ok(true);
+        match c {
+            // listing a described set only to learn it is listable can exhaust memory
+            CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_)) => Ok(true),
+            _ => Ok(c.elems().is_err() || !c.finite()?),
         }
-        Ok(matches!(c, CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_))))
     }
 
     /// `x \subseteq c` for the interned set `x` and a constant `c` tested lazily
@@ -936,7 +935,11 @@ impl<'a> Gen<'a> {
         for b in bounds {
             sets.push(self.ev(&mut probe, env, &b.set)?);
         }
-        if !sets.iter().any(Self::h_set) {
+        // a set literal whose members have no listing is interned too, in a model with an
+        // arena, since no bitset holds it
+        let unlisted =
+            |s: &V| self.interned() && matches!(s, V::Elems(_)) && self.elems_univ(&[s]).is_none();
+        if !sets.iter().any(|s| Self::h_set(s) || unlisted(s)) {
             return Ok(None);
         }
         *cx = probe;
@@ -965,7 +968,11 @@ impl<'a> Gen<'a> {
         for b in bounds {
             sets.push(self.ev(&mut probe, env, &b.set)?);
         }
-        if !sets.iter().any(Self::h_set) {
+        // a set literal whose members have no listing is interned too, in a model with an
+        // arena, since no bitset holds it
+        let unlisted =
+            |s: &V| self.interned() && matches!(s, V::Elems(_)) && self.elems_univ(&[s]).is_none();
+        if !sets.iter().any(|s| Self::h_set(s) || unlisted(s)) {
             return Ok(None);
         }
         *cx = probe;
