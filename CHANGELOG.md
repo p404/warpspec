@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Check RECURSIVE operators and recursive functions that recurse on a state's values without unrolling them at generation time. A recursion whose body is `IF c THEN base ELSE step`, with the step a tail call or a chain of `\o`, `\cup` or `Append` around one recursive call, now runs as a loop in the generated model, on every backend including the GPUs. `MCbtree` and `TLCSailfish1` from tlaplus/Examples, which used to time out at generation, now generate in under 3 s and match TLC's counts (374,727 and 109,604 distinct states), and `TLCSailfish2`, refused before, generates. Recursion that never ends on a reachable state is an evaluation error at the state where TLC overflows its stack. Operators that call each other, such as `RECURSIVE IsEven(_), IsOdd(_)`, are split into cases over a small runtime argument like other recursion, where they used to nest until the generator gave up, and a recursive predicate on a runtime value in `Next` with no `\/`, quantifier or `=>` is one guard instead of being expanded without end. Recursion the generator still cannot stage is refused with the `file:line:col` of the operator's definition. Generating also no longer formats an error message for every successful record field read, so `CoffeeCan` with 1000 beans generates in 5.9 s instead of 13.8 s
+- Fix a LET definition that redefines a built-in infix operator, such as `LET s \o t == s IN s \o <<1>>`, being ignored for the standard operator. `specs/regress/RecLetShadow.tla` matches TLC's counts
+
 ## [0.2.1] - 2026-12-03
 
 - The five platform binary npm packages moved to the `@warpspec` scope: `@warpspec/linux-x64-gnu`, `@warpspec/linux-arm64-gnu`, `@warpspec/darwin-arm64`, `@warpspec/darwin-x64` and `@warpspec/win32-x64-msvc`. npm's spam check refused the unscoped Windows package name, so scoped names let Windows npm installs work. `npx warpspec` and `npm install -g warpspec` are unchanged.
