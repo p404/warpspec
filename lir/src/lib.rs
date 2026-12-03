@@ -141,7 +141,7 @@ fn lower_module(mut module: ir::Module, name: &str, dialect: Dialect) -> Result<
             Err(e) => unsupported(LiveOff::Atoms(e)),
         },
     };
-    let meta = ModelMeta::new(name, &module.meta, liveness);
+    let meta = ModelMeta::new(name, &module.meta, liveness, module.widest_int());
     Ok(Lowered {
         code,
         module,

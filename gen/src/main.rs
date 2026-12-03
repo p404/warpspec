@@ -1383,6 +1383,11 @@ fn describe(t: &Ty) -> String {
             cap.map_or("?".into(), |c| c.to_string()),
             if *cap_c { "[c]" } else { "" }
         ),
+        Ty::Map { keys, val } => format!(
+            "function over a subset of {} keys -> {}",
+            keys.len(),
+            describe(val)
+        ),
     }
 }
 
@@ -2510,6 +2515,8 @@ fn show(g: &Gen, cx: &mut Cx, v: &V) -> cv::R<V> {
                 .collect::<cv::R<_>>()?,
         ),
         V::Tup(xs) => V::Tup(xs.iter().map(|x| show(g, cx, x)).collect::<cv::R<_>>()?),
+        // the trace decoders print a map only as the layout packs it
+        V::Map { .. } => return Err("a function whose domain is known only at run time".into()),
         _ => v.clone(),
     })
 }
