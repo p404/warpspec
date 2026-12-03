@@ -175,6 +175,11 @@ pub const WIDE_BITS: u32 = 128;
 /// below that a sequence holds what one word fits
 const MIN_UNBOUNDED_SEQ: usize = 8;
 
+/// The suffix of the path under which a staged Next files that it stores a sequence of a
+/// runtime length into a variable Init gives tuples of one length, so the next round types
+/// the variable as a sequence
+pub const SEQ_TAG: &str = "[seq]";
+
 /// Where a value is stored, which bounds how wide a sequence there may grow
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {
@@ -628,12 +633,14 @@ impl Ty {
                 }
                 Ty::Rec(out)
             }
-            // a tuple that is empty or whose length differs between initial states is a
-            // sequence; its elements' type widens from what Next appends, and its length is
-            // bounded by an invariant or CONSTRAINT, or else by what one word holds
+            // a tuple that is empty, whose length differs between initial states, or into
+            // which Next stores a sequence of a length known only at run time is a sequence;
+            // its elements' type widens from what Next appends, and its length is bounded by
+            // an invariant or CONSTRAINT, or else by what one word holds
             CV::Tup(_)
                 if vals.iter().all(|v| matches!(v, CV::Tup(_)))
-                    && vals.iter().any(|v| !matches!(v, CV::Tup(x) if !x.is_empty() && x.len() == first_len(vals))) =>
+                    && (vals.iter().any(|v| !matches!(v, CV::Tup(x) if !x.is_empty() && x.len() == first_len(vals)))
+                        || !more(&format!("{path}{SEQ_TAG}")).is_empty()) =>
             {
                 let t = format!("{path}[_]");
                 let elems: Vec<CV> = vals.iter().flat_map(|v| if let CV::Tup(x) = v { x.clone() } else { unreachable!() }).collect();
@@ -692,6 +699,19 @@ impl Ty {
             _ if vals.iter().all(|v| !matches!(v, CV::Int(_) | CV::Bool(_) | CV::Set(_) | CV::Fun(_) | CV::Tup(_) | CV::Sym(_))) => atoms(path, vals.to_vec()),
             _ => return Err(format!("{path}: Init gives it values of different kinds")),
         })
+    }
+
+    /// The path `Ty::infer` typed this leaf under, for a leaf inferred from Init's values
+    pub fn inferred_path(&self) -> Option<&str> {
+        match self {
+            Ty::Enum(u) => u.tag.as_deref(),
+            Ty::Set(u) => u.tag.as_deref()?.strip_suffix("{}"),
+            Ty::Int {
+                hi_e: Edge::Inferred { leaf, .. },
+                ..
+            } => Some(leaf),
+            _ => None,
+        }
     }
 
     /// Marks every integer bound of a type an invariant conjunct gives, such as TypeOK's

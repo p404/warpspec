@@ -3046,6 +3046,75 @@
           "result": "safety failure: SeqInv"
         }
       ]
+    },
+    {
+      "path": "specs/regress/EmptyFunApply.tla",
+      "models": [
+        {
+          "path": "specs/regress/EmptyFunApply.cfg",
+          "result": "success",
+          "distinctStates": 6,
+          "totalStates": 14,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/TupleToSeq.tla",
+      "models": [
+        {
+          "path": "specs/regress/TupleToSeq.cfg",
+          "result": "success",
+          "distinctStates": 8,
+          "totalStates": 13,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/KeyTyped.tla",
+      "models": [
+        {
+          "path": "specs/regress/KeyTyped.cfg",
+          "result": "safety failure: TypeOK"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetMapCard.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetMapCard.cfg",
+          "result": "success",
+          "distinctStates": 208,
+          "totalStates": 3329,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecAgeBound.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecAgeBound.cfg",
+          "result": "success",
+          "distinctStates": 256,
+          "totalStates": 769,
+          "stateDepth": 12
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/KeySubset.tla",
+      "models": [
+        {
+          "path": "specs/regress/KeySubset.cfg",
+          "result": "success",
+          "distinctStates": 60,
+          "totalStates": 301,
+          "stateDepth": 5
+        }
+      ]
     }
   ]
 }

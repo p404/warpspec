@@ -436,6 +436,13 @@ pub struct Gen<'a> {
     pub rec_cache: RefCell<HashMap<(String, usize), bool>>,
     /// Bounds known at generation time for runtime integer temps, by temp name
     pub ibounds: RefCell<HashMap<String, (i64, i64)>>,
+    /// The most members a runtime bitset can hold, by the codes of its words, where that is
+    /// fewer than its universe allows: a set map has no more members than the bindings it maps
+    pub card_bounds: RefCell<HashMap<String, i64>>,
+    /// The runtime bitsets that always hold a run of consecutive integers, such as `a..b`
+    /// with a runtime bound, by the codes of their words, with the bounds of where a run that
+    /// is not empty starts
+    pub intervals: RefCell<HashMap<String, (i64, i64)>>,
     /// How many variable reads staging has made, so a named operator's value is memoized
     /// only when evaluating it read no state (current, primed or Init's)
     pub state_reads: Cell<u64>,
@@ -744,6 +751,37 @@ pub fn want(u: &Univ, x: &CV) {
     {
         WIDEN.with(|w| w.borrow_mut().push((t.clone(), x.clone())));
     }
+}
+
+/// Requests that a variable typed from Init's tuples of one length, laid out as `kv`, be
+/// typed as a sequence, for a sequence of a runtime length Next stores into it. Only a layout
+/// `Ty::infer` gave, on keys `1..n`, is widened; any other stays a refusal
+fn widen_to_seq(kv: &[(CV, Lay)]) {
+    let tuple = kv
+        .iter()
+        .enumerate()
+        .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
+    let Some((_, Lay::Leaf(_, t))) = kv.first() else {
+        return;
+    };
+    let Some(path) = t.inferred_path().and_then(|p| p.strip_suffix("[_]")) else {
+        return;
+    };
+    if tuple {
+        want(
+            &Univ::tagged(vec![], format!("{path}{}", crate::ty::SEQ_TAG)),
+            &CV::Bool(true),
+        );
+    }
+}
+
+/// The key `Gen::card_bounds` files a runtime bitset under: the codes of its words, which
+/// decide how many members it holds wherever they are evaluated
+fn set_key(ws: &[(String, u64)]) -> String {
+    ws.iter()
+        .map(|(c, m)| format!("{c}&{m:#x}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// One constant of the same shape as a runtime value, to infer its type from: the least
@@ -3266,6 +3304,13 @@ impl<'a> Gen<'a> {
                     .ok_or("IF whose arms are a runtime set and a value with no shared universe")?;
                 self.select_set(cx, &cs, &a, &b, u)?
             }
+            // a set literal with runtime elements against a set: a bitset over the values
+            // either may hold
+            (Elems(_), C(CV::Set(_)) | Elems(_)) | (C(CV::Set(_)), Elems(_))
+                if let Some(u) = self.elems_univ(&[&a, &b]) =>
+            {
+                self.select_set(cx, &cs, &a, &b, u)?
+            }
             (C(CV::Set(x)), C(CV::Set(y))) => {
                 let u = Rc::new(Univ::new(
                     if let CV::Set(l) = CV::set(x.iter().chain(y).cloned().collect()) {
@@ -3717,7 +3762,10 @@ impl<'a> Gen<'a> {
                     .filter(|(_, m)| *m != 0)
                     .map(|(c, _)| format!("({c}.count_ones() as i64)"))
                     .collect();
-                let most = ws.iter().map(|(_, m)| m.count_ones() as i64).sum();
+                let mut most: i64 = ws.iter().map(|(_, m)| m.count_ones() as i64).sum();
+                if let Some(&b) = self.card_bounds.borrow().get(&set_key(ws)) {
+                    most = most.min(b);
+                }
                 if most == 0 {
                     return Ok(V::C(CV::Int(0)));
                 }
@@ -5831,6 +5879,9 @@ impl<'a> Gen<'a> {
                     _ => unreachable!(),
                 };
                 let Some(g) = graph(v) else {
+                    if let (Lay::Fun(kv), V::Seq(..)) = (lay, v) {
+                        widen_to_seq(kv);
+                    }
                     return Err(format!("expected an aggregate, got {v:?}"));
                 };
                 if g.len() != kl.len() || g.iter().zip(&kl).any(|((a, _), (b, _))| a != b) {
@@ -6675,6 +6726,24 @@ impl<'a> Gen<'a> {
                             .map(move |b| c * 64 + b)
                     })
                     .collect();
+                // a run of consecutive integers is empty or one of the runs its universe holds
+                // that starts where it may
+                if let Some(&(lo, hi)) = self.intervals.borrow().get(&set_key(ws)) {
+                    let ints: Vec<i64> = may
+                        .iter()
+                        .map(|&e| u.list[e].as_int().ok())
+                        .collect::<Option<_>>()?;
+                    let mut out = vec![CV::Set(vec![])];
+                    for i in (0..ints.len()).filter(|&i| (lo..=hi).contains(&ints[i])) {
+                        for j in i..ints.len() {
+                            if ints[j] - ints[i] != (j - i) as i64 {
+                                break;
+                            }
+                            out.push(CV::set(ints[i..=j].iter().map(|&x| CV::Int(x)).collect()));
+                        }
+                    }
+                    return (out.len() <= MAX_SPLIT).then_some(out);
+                }
                 if may.len() > 8 {
                     return None;
                 }
@@ -7688,6 +7757,13 @@ impl<'a> Gen<'a> {
         // runtime argument: a chain over the domain. An argument outside the domain is TLC's
         // error, checked for each value it can take outside it, or for every value when
         // those are unknown
+        // every key lies outside an empty domain, so applying one is TLC's error wherever it is
+        // evaluated, raised by the branch or arm that reaches it
+        if g.is_empty() {
+            return Err(crate::cv::eval_error(
+                "application of an empty function".into(),
+            ));
+        }
         let dom: Vec<CV> = g.iter().map(|(d, _)| d.clone()).collect();
         self.check_in_domain(cx, k, &dom)?;
         let mut acc: Option<V> = None;
@@ -8953,6 +9029,11 @@ impl<'a> Gen<'a> {
                     };
                     picked.push((v, g));
                 }
+                // each binding maps to one member at most
+                let members = picked
+                    .iter()
+                    .filter(|(_, g)| !matches!(g, C(CV::Bool(false))))
+                    .count() as i64;
                 if picked.iter().any(|(v, _)| holds_map(v)) {
                     // images such as functions whose domain varies have no listing: each
                     // stays a runtime member under its member's condition
@@ -8996,7 +9077,9 @@ impl<'a> Gen<'a> {
                     for gs in from {
                         bits.push(self.any(cx, gs)?);
                     }
-                    self.bits_to_set(cx, u, bits)?
+                    let s = self.bits_to_set(cx, u, bits)?;
+                    self.bound_card(&s, members);
+                    s
                 } else if picked.iter().all(|(_, g)| matches!(g, C(CV::Bool(true)))) {
                     norm(V::Elems(picked.into_iter().map(|(v, _)| v).collect()))
                 } else {
@@ -9023,7 +9106,9 @@ impl<'a> Gen<'a> {
                     for gs in from {
                         bits.push(self.any(cx, gs)?);
                     }
-                    self.bits_to_set(cx, u, bits)?
+                    let s = self.bits_to_set(cx, u, bits)?;
+                    self.bound_card(&s, members);
+                    s
                 }
             }
             Ast::FuncCons(bounds, body) => {
@@ -9623,6 +9708,16 @@ impl<'a> Gen<'a> {
         self.bits_to_set(cx, u, bits)
     }
 
+    /// Records that the runtime bitset `s` holds at most `most` members, for `card`
+    fn bound_card(&self, s: &V, most: i64) {
+        let V::Set(u, ws) = s else { return };
+        if (most as usize) < u.len() {
+            let mut cb = self.card_bounds.borrow_mut();
+            let b = cb.entry(set_key(ws)).or_insert(most);
+            *b = (*b).min(most);
+        }
+    }
+
     fn bits_to_set(&self, cx: &mut Cx, u: Rc<Univ>, bits: Vec<V>) -> R<V> {
         let mut ws = Vec::new();
         for w in 0..u.words() {
@@ -9890,7 +9985,11 @@ impl<'a> Gen<'a> {
             let hi_ok = self.arith(cx, "<=", V::C(CV::Int(k)), b.clone())?;
             bits.push(self.and(cx, lo_ok, hi_ok)?);
         }
-        self.bits_to_set(cx, u, bits)
+        let s = self.bits_to_set(cx, u, bits)?;
+        if let (V::Set(_, ws), Some(starts)) = (&s, self.irange(a)) {
+            self.intervals.borrow_mut().insert(set_key(ws), starts);
+        }
+        Ok(s)
     }
 
     /// What an UNCHANGED names: its variables, and each state function in it that is no
