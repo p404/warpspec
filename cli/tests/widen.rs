@@ -114,9 +114,29 @@ fn an_overflow_beside_a_violation_does_not_hide_one_tlc_reports_first() {
     assert_eq!(v["violation"]["property"], "A", "{v}");
     assert_eq!(trace_of(&v, "x"), [0, 100], "{v}");
 
-    // --continue widens past the overflow too, and reports both, as TLC -continue does
+    // --continue, past a violation, does not widen, as a wider search of a spec with no bound
+    // may not end: it reports B and the overflow it skipped, and says how to search past it
     let (out, v) = check(spec, &["--continue"]);
     assert_eq!(out.status.code(), Some(12), "{v}");
+    let kinds: Vec<&str> = v["violations"]
+        .as_array()
+        .expect("violations")
+        .iter()
+        .map(|f| {
+            f["name"]
+                .as_str()
+                .unwrap_or_else(|| f["kind"].as_str().unwrap_or(""))
+        })
+        .collect();
+    assert!(kinds.contains(&"B"), "{v}");
+    assert!(
+        v["auto_widen"]["refused"]
+            .as_str()
+            .is_some_and(|r| r.contains("--continue")),
+        "{v}"
+    );
+    // with the room given, it finds both, as TLC -continue does
+    let (_, v) = check(spec, &["--continue", "--int-bits", "10"]);
     let names: Vec<&str> = v["violations"]
         .as_array()
         .expect("violations")

@@ -267,7 +267,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         } else {
             log.cause = widen::Cause::of(&verdict, &draft.overflow_sites, draft.level_overflow);
             if let Some(cause) = log.cause.clone() {
-                match next_room(&opts, &draft, &log, &cause) {
+                match next_room(&opts, &draft, &verdict, &log, &cause) {
                     Ok(choices) => {
                         let (&to, rest) = choices.split_first().expect("a wider room");
                         let step = widen::Step {
@@ -339,6 +339,7 @@ fn overflow_action(verdict: &Verdict) -> Option<String> {
 fn next_room(
     opts: &CheckOptions,
     draft: &Draft,
+    verdict: &Verdict,
     log: &widen::Log,
     cause: &widen::Cause,
 ) -> Result<Vec<widen::Room>, Option<String>> {
@@ -351,6 +352,19 @@ fn next_room(
     if opts.checkpoint.is_some() {
         return Err(Some(
             "a checkpoint holds states of one layout, so --checkpoint and --recover never widen it; pass a larger --int-bits or --seq-words from the start".into(),
+        ));
+    }
+    // a --continue search goes on past every violation, so on a spec with no bound a wider
+    // rerun would search until the table fills, where this one has violations to report; it
+    // lists the overflow it skipped, so the search is known to be incomplete
+    if let Verdict::Violations { found, .. } = verdict
+        && found
+            .all()
+            .iter()
+            .any(|f| f.failure != Failure::EncodingOverflow(None))
+    {
+        return Err(Some(
+            "--continue had found violations already, and a wider search past the overflow may not end; pass a larger --int-bits or --seq-words to search past it".into(),
         ));
     }
     if draft.effects {
