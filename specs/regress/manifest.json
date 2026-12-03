@@ -3115,6 +3115,18 @@
           "stateDepth": 5
         }
       ]
+    },
+    {
+      "path": "specs/regress/RecShapeWiden.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecShapeWiden.cfg",
+          "result": "success",
+          "distinctStates": 19,
+          "totalStates": 19,
+          "stateDepth": 5
+        }
+      ]
     }
   ]
 }
