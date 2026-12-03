@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
 
+pub mod dynv;
 mod map;
 use map::holds_map;
 
@@ -52,6 +53,8 @@ pub enum V {
         dom: Vec<(String, u64)>,
         vals: Vec<V>,
     },
+    /// a u32 handle into the model's interned arena, any value (`dynv`)
+    H(String),
 }
 
 /// A set described by runtime parts; it supports membership and ranging over its elements
@@ -455,6 +458,8 @@ pub struct Gen<'a> {
     /// Per universe, by address, the pairs of its members TLC stops on comparing (see
     /// `stop_rows`), the universe kept so the address stays its own
     pub stops: RefCell<HashMap<usize, (Rc<Univ>, StopRows)>>,
+    /// The constants the model interns, which its seed replays (`dynv`)
+    pub seeds: RefCell<dynv::Seeds>,
 }
 
 /// The most values of a runtime key `[x \in S |-> e][k]` evaluates e at, each under the test
@@ -737,6 +742,35 @@ fn reach(range: Option<(i64, i64)>, lo: i64, hi: i64, lo_e: &Edge, hi_e: &Edge) 
     }
 }
 
+thread_local! {
+    /// Variables a successor stored a value into that no listing of a universe holds, each
+    /// with why; the driver types them `Ty::Dyn` and generates again (see `dynv`)
+    pub static DYN_WANT: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Files a request to hold the variable `u` belongs to as interned handles, when `u` was
+/// inferred for a variable and a value stored into it has no listing (`v`, for the reason)
+fn want_dyn(u: &Univ, v: &V) {
+    let Some(tag) = &u.tag else { return };
+    let var: String = tag
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if var.is_empty() {
+        return;
+    }
+    let what = match v {
+        V::Rec(_) => "records whose fields have no small range",
+        V::Tup(_) => "tuples whose elements have no small range",
+        _ => "values with no small range",
+    };
+    DYN_WANT.with(|w| {
+        w.borrow_mut()
+            .entry(var)
+            .or_insert_with(|| format!("Next stores {what} into it"));
+    });
+}
+
 /// Files a request to widen `u` with `x`, when `u` was inferred and lacks it
 pub fn want(u: &Univ, x: &CV) {
     if let Some(t) = &u.tag
@@ -783,7 +817,8 @@ fn surely_set(v: &V) -> bool {
         | V::Tup(_)
         | V::Seq(..)
         | V::Var(..)
-        | V::Map { .. } => false,
+        | V::Map { .. }
+        | V::H(_) => false,
     }
 }
 
@@ -1031,6 +1066,7 @@ fn top(v: &V) -> Option<Top> {
         }
         V::Rec(_) | V::Fun(_) | V::Tup(_) | V::Seq(..) | V::Var(..) | V::Map { .. } => Top::Fcn,
         V::Set(..) | V::Elems(_) | V::X(_) => Top::Set,
+        V::H(_) => return None,
     })
 }
 
@@ -1721,6 +1757,7 @@ impl<'a> Gen<'a> {
     // ---- booleans and integers ---------------------------------------------
 
     pub fn and(&self, cx: &mut Cx, a: V, b: V) -> R<V> {
+        let (a, b) = (self.unh_bool(cx, a), self.unh_bool(cx, b));
         Ok(match (&a, &b) {
             (V::C(CV::Bool(false)), _) | (_, V::C(CV::Bool(false))) => V::C(CV::Bool(false)),
             (V::C(CV::Bool(true)), _) => b,
@@ -1730,6 +1767,7 @@ impl<'a> Gen<'a> {
     }
 
     pub fn or(&self, cx: &mut Cx, a: V, b: V) -> R<V> {
+        let (a, b) = (self.unh_bool(cx, a), self.unh_bool(cx, b));
         Ok(match (&a, &b) {
             (V::C(CV::Bool(true)), _) | (_, V::C(CV::Bool(true))) => V::C(CV::Bool(true)),
             (V::C(CV::Bool(false)), _) => b,
@@ -1739,6 +1777,7 @@ impl<'a> Gen<'a> {
     }
 
     pub fn not(&self, cx: &mut Cx, a: V) -> R<V> {
+        let a = self.unh_bool(cx, a);
         Ok(match a {
             V::C(CV::Bool(b)) => V::C(CV::Bool(!b)),
             V::B(c) => V::B(self.t(cx, "bool", format!("!{c}"))),
@@ -2099,6 +2138,9 @@ impl<'a> Gen<'a> {
     /// TLA+'s `a = b` as TLC evaluates it: values of different kinds are unequal where one is
     /// an untyped model value, and an evaluation error otherwise, also inside aggregates
     pub fn tlc_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+        if Self::any_h(a, b) {
+            return self.h_eq(cx, a, b);
+        }
         if let (Some(x), Some(y)) = (top(a), top(b))
             && clash(x, y) == Some(Clash::Error)
         {
@@ -2119,6 +2161,9 @@ impl<'a> Gen<'a> {
 
     fn eq_in(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         use V::*;
+        if Self::any_h(a, b) {
+            return self.h_eq(cx, a, b);
+        }
         // values of two kinds compare by kind alone, before any arm compares them by value
         if let (Some(x), Some(y)) = (top(a), top(b))
             && clash(x, y).is_some()
@@ -2343,6 +2388,10 @@ impl<'a> Gen<'a> {
     /// so an aggregate can tell a member that differs from one TLC stops on
     fn tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Tri> {
         use V::*;
+        // the arena raises TLC's errors comparing interned values
+        if Self::any_h(a, b) {
+            return Ok(Tri::val(self.h_eq(cx, a, b)?));
+        }
         let no = || C(CV::Bool(false));
         if let (Some(x), Some(y)) = (top(a), top(b))
             && let Some(c) = clash(x, y)
@@ -2606,6 +2655,8 @@ impl<'a> Gen<'a> {
             Ty::Seq { elem, .. } => self.may_stop(elem),
             // a map's keys and values are compared by `map_eq`, which raises its own errors
             Ty::Map { .. } => true,
+            // the arena raises TLC's errors comparing interned values
+            Ty::Dyn => true,
         }
     }
 
@@ -3120,6 +3171,16 @@ impl<'a> Gen<'a> {
             C(CV::Bool(false)) => return Ok(b),
             _ => bv(c)?,
         };
+        if Self::any_h(&a, &b) {
+            // each arm interned where it is taken, so its errors hold only there
+            let x = Self::under(cx, &cs, true, |cx| self.lift(cx, &a))?;
+            let y = Self::under(cx, &cs, false, |cx| self.lift(cx, &b))?;
+            return Ok(H(self.t(
+                cx,
+                "u32",
+                format!("if {cs} {{ {x} }} else {{ {y} }}"),
+            )));
+        }
         if let (C(x), C(y)) = (&a, &b)
             && x == y
         {
@@ -3456,6 +3517,9 @@ impl<'a> Gen<'a> {
     /// An integer view of `v`; an enum that is not an integer fails the run, as TLC's
     /// arithmetic on a non-integer does
     fn int_of(&self, cx: &mut Cx, v: V) -> R<V> {
+        if let V::H(h) = &v {
+            return Ok(self.h_int(cx, h));
+        }
         let V::E(u, c) = &v else { return Ok(v) };
         let ints: Vec<(usize, i64)> = u
             .list
@@ -3540,10 +3604,10 @@ impl<'a> Gen<'a> {
             }
             V::Elems(xs) => {
                 for x in xs {
-                    possible(self, x)
-                        .into_iter()
-                        .flatten()
-                        .for_each(|p| want(u, &p));
+                    match possible(self, x) {
+                        Some(ps) => ps.iter().for_each(|p| want(u, p)),
+                        None => want_dyn(u, x),
+                    }
                 }
                 let mut terms: Vec<Vec<String>> = vec![vec![]; nw];
                 let mut may = vec![0u64; nw];
@@ -3586,10 +3650,10 @@ impl<'a> Gen<'a> {
                     if matches!(g, V::C(CV::Bool(false))) {
                         continue;
                     }
-                    possible(self, x)
-                        .into_iter()
-                        .flatten()
-                        .for_each(|p| want(u, &p));
+                    match possible(self, x) {
+                        Some(ps) => ps.iter().for_each(|p| want(u, p)),
+                        None => want_dyn(u, x),
+                    }
                     let mut any = V::C(CV::Bool(false));
                     for (j, y) in u.list.iter().enumerate() {
                         let eq = self.eq(cx, x, &V::C(y.clone()))?;
@@ -3698,6 +3762,10 @@ impl<'a> Gen<'a> {
 
     /// Cardinality(s)
     pub fn card(&self, cx: &mut Cx, s: &V) -> R<V> {
+        if let V::H(h) = s {
+            let n = self.h_call(cx, "i64", "card", h);
+            return Ok(self.ti(cx, n, Some((0, i32::MAX as i64))));
+        }
         match s {
             // Permutations(S) past what is listed: |S|!, which TLC's 32-bit Cardinality holds
             // only up to 12 elements
@@ -3817,6 +3885,9 @@ impl<'a> Gen<'a> {
     }
 
     fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
+        if Self::any_h(&a, &b) {
+            return self.h_set_op(cx, op, &a, &b);
+        }
         let guarded = |v: &V| matches!(v, V::X(sx) if matches!(**sx, SetX::Guarded(_)));
         if op == "\\cup" && (guarded(&a) || guarded(&b)) {
             // members with no listing join a bitset in its universe, which files each value
@@ -4006,6 +4077,9 @@ impl<'a> Gen<'a> {
     /// x \in s
     pub fn mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
         use V::*;
+        if Self::any_h(x, s) {
+            return self.h_mem(cx, x, s);
+        }
         match s {
             C(sc) => {
                 if let C(xc) = x {
@@ -4255,6 +4329,9 @@ impl<'a> Gen<'a> {
 
     /// x \subseteq y: every element x may hold is in y
     pub fn subseteq(&self, cx: &mut Cx, x: &V, y: &V) -> R<V> {
+        if Self::any_h(x, y) {
+            return self.h_subseteq(cx, x, y);
+        }
         if let (V::C(p), V::C(q)) = (x, y) {
             // a described q, such as `Nat \ {0}`, is tested element by element
             let Ok(qs) = q.elems() else {
@@ -4296,6 +4373,7 @@ impl<'a> Gen<'a> {
     /// UNION of a set of sets with runtime parts
     fn union_of(&self, cx: &mut Cx, v: V) -> R<V> {
         match v {
+            V::H(h) => Ok(V::H(self.h_call(cx, "u32", "big_union", &h))),
             V::Elems(xs) => {
                 let mut acc = V::C(CV::Set(vec![]));
                 for x in xs {
@@ -5211,12 +5289,16 @@ impl<'a> Gen<'a> {
 
     /// A value read from `raw`, a u64 holding exactly `t.width()` bits
     pub fn decode(&self, cx: &mut Cx, t: &Ty, raw: &str) -> R<V> {
+        if let Ty::Dyn = t {
+            return Ok(V::H(self.t(cx, "u32", format!("({raw}) as u32"))));
+        }
         let w = t.width()?;
         // only a sequence is held in a u128; an aggregate holding one is never packed whole
         if w > 64 && !t.is_wide() {
             return Err(format!("a value of {w} bits does not fit a word: {t:?}"));
         }
         Ok(match t {
+            Ty::Dyn => unreachable!("read above"),
             Ty::Int { lo, .. } if w == 0 => V::C(CV::Int(lo.unwrap())),
             Ty::Int { lo, hi, .. } => self.ti(
                 cx,
@@ -5306,6 +5388,14 @@ impl<'a> Gen<'a> {
     }
 
     pub fn encode(&self, cx: &mut Cx, t: &Ty, v: &V) -> R<String> {
+        if let Ty::Dyn = t {
+            return Ok(format!("(({}) as u64)", self.lift(cx, v)?));
+        }
+        // a handle stored into a packed type is decoded into it first
+        if let V::H(h) = v {
+            let d = self.unlift(cx, t, h)?;
+            return self.encode(cx, t, &d);
+        }
         let w = t.width()?;
         // only a sequence is held in a u128; an aggregate holding one is never packed whole
         if w > 64 && !t.is_wide() {
@@ -5340,6 +5430,7 @@ impl<'a> Gen<'a> {
             return Ok(acc.unwrap_or_else(|| Word::of(t).zero().into()));
         }
         Ok(match t {
+            Ty::Dyn => unreachable!("encoded above"),
             Ty::Int { lo, hi, lo_e, hi_e } => {
                 let (lo, hi) = (lo.unwrap(), hi.unwrap());
                 let kind = |e: &Edge| {
@@ -5539,6 +5630,10 @@ impl<'a> Gen<'a> {
     pub fn encode_const(&self, t: &Ty, v: &CV) -> R<u128> {
         let bad = || format!("initial value {v} does not fit {t:?}");
         Ok(match t {
+            Ty::Dyn => {
+                let lit = self.h_const(v)?;
+                lit.trim_end_matches("u32").parse::<u128>().unwrap()
+            }
             Ty::Var { shapes, fields } => {
                 let CV::Rec(fs) = v else {
                     return Err(bad());
@@ -6325,6 +6420,12 @@ impl<'a> Gen<'a> {
                 }
                 acc
             }
+            Ast::Quant(all, bounds, body)
+                if self.interned()
+                    && let Some(n) = self.h_mult(cx, env, *all, bounds, body)? =>
+            {
+                n
+            }
             Ast::Quant(all, bounds, body) => {
                 let mut acc = if *all { one() } else { zero() };
                 // \E witnesses that fork once each, counted a bitset word at a time
@@ -7072,6 +7173,11 @@ impl<'a> Gen<'a> {
             }
             return Ok(V::E(w.clone(), self.t(cx, "u64", code)));
         }
+        if a.iter().any(Self::holds_h)
+            && let Some(v) = self.h_seq_op(cx, n, &a)?
+        {
+            return Ok(v);
+        }
         match (n, a.as_slice()) {
             ("Len", [s]) => match s {
                 V::Seq(t, c) => Ok(self.seq_len(cx, t, c)),
@@ -7134,6 +7240,11 @@ impl<'a> Gen<'a> {
             ("Reduce", [r]) => self.dyadic_reduce(cx, r),
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
             ("Not", [n]) if self.natives.contains("Not") => self.bit_not(cx, n),
+            // an interned value is finite, and Cardinality raises TLC's error on a non-set
+            ("IsFiniteSet", [V::H(h)]) => {
+                self.h_call(cx, "i64", "card", h);
+                Ok(V::C(CV::Bool(true)))
+            }
             ("IsFiniteSet", [x]) => Ok(V::C(CV::Bool(self.is_finite_v(x)?))),
             // TLC's Permutations(S): every bijection on a constant set, as functions
             ("Permutations", [V::C(s)]) => crate::const_eval::permutations(s).map(V::C),
@@ -7347,6 +7458,13 @@ impl<'a> Gen<'a> {
                 Ok(out)
             }
             V::X(sx) => self.domain_x(cx, sx),
+            // the arena lists it only at run time, where a quantifier loops over it; an
+            // action that assigns inside would fork per member, which no loop holds
+            V::H(_) => Err(
+                "an action quantifies over a set of interned values and assigns inside: \
+                 one runtime loop cannot fork into a successor per member"
+                    .into(),
+            ),
             V::Elems(xs) => {
                 // each value an element may take, present when some element takes it
                 let u = self.elems_univ(&[s]).ok_or_else(|| {
@@ -7637,6 +7755,10 @@ impl<'a> Gen<'a> {
     // ---- functions and records -------------------------------------------------
 
     pub fn apply(&self, cx: &mut Cx, f: &V, k: &V) -> R<V> {
+        if Self::any_h(f, k) {
+            let (a, b) = (self.lift(cx, f)?, self.lift(cx, k)?);
+            return Ok(V::H(self.h_call(cx, "u32", "apply", &format!("{a}, {b}"))));
+        }
         if let (V::C(fc), V::C(kc)) = (f, k) {
             return Ok(V::C(fc.apply(kc)?));
         }
@@ -7887,6 +8009,15 @@ impl<'a> Gen<'a> {
 
     fn field(&self, cx: &mut Cx, r: &V, f: &str) -> R<V> {
         match r {
+            V::H(h) => {
+                let id = self.h_str(f)?;
+                Ok(V::H(self.h_call(
+                    cx,
+                    "u32",
+                    "field",
+                    &format!("{h}, {id}u32"),
+                )))
+            }
             V::Rec(fs) => fs
                 .iter()
                 .find(|(n, _)| n == f)
@@ -8226,6 +8357,12 @@ impl<'a> Gen<'a> {
 
     /// SelectSeq(s, Test): the elements of s that pass Test, in order
     fn select_seq(&self, cx: &mut Cx, s: &V, op: &Bind<'a>) -> R<V> {
+        // an interned sequence is filtered by a runtime loop over its elements
+        if let V::H(h) = s {
+            return self.h_loop(cx, h, dynv::Fold::Select, |sub, x| {
+                self.call_vals(sub, op, vec![x])
+            });
+        }
         let V::Seq(t, c) = s else {
             let g = seq_graph(s).ok_or_else(|| format!("SelectSeq of a non-sequence {s:?}"))?;
             // staged on a copy, which is dropped if a test turns out to depend on the state
@@ -8410,6 +8547,9 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        if let V::H(f) = &v {
+            return self.h_except(cx, env, f, &key, rest, e);
+        }
         if let V::Seq(t, c) = &v {
             return self.seq_except(cx, env, t, c, &key, rest, e);
         }
@@ -8522,6 +8662,20 @@ impl<'a> Gen<'a> {
 
     fn ev_node(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         use V::C;
+        // binders over sets of interned values loop at run time
+        if self.interned()
+            && matches!(
+                e,
+                Ast::Quant(..)
+                    | Ast::Choose(..)
+                    | Ast::SetFilter(..)
+                    | Ast::SetMap(..)
+                    | Ast::FuncCons(..)
+            )
+            && let Some(v) = self.h_binder(cx, env, e)?
+        {
+            return Ok(v);
+        }
         Ok(match e {
             Ast::Num(i) => C(CV::Int(*i)),
             Ast::Str(s) => C(CV::Str(s.clone())),
@@ -8626,7 +8780,14 @@ impl<'a> Gen<'a> {
                 let v = self.ev(cx, env, x)?;
                 match (*op, v) {
                     ("SUBSET", C(c)) => C(CV::powerset(c)),
-                    ("SUBSET", v @ (V::Set(..) | V::Elems(_))) => V::X(Box::new(SetX::Subset(v))),
+                    ("SUBSET", v @ (V::Set(..) | V::Elems(_) | V::H(_))) => {
+                        V::X(Box::new(SetX::Subset(v)))
+                    }
+                    // a runtime set with no listing, whose subsets the arena lists
+                    ("SUBSET", v @ V::X(_)) if self.interned() => {
+                        let h = self.lift(cx, &v)?;
+                        V::X(Box::new(SetX::Subset(V::H(h))))
+                    }
                     // a member that is infinite keeps the union described
                     ("UNION", C(c)) => {
                         let mut acc = CV::Set(vec![]);
@@ -8636,6 +8797,7 @@ impl<'a> Gen<'a> {
                         C(acc)
                     }
                     ("UNION", v) => self.union_of(cx, v)?,
+                    ("DOMAIN", V::H(h)) => V::H(self.h_call(cx, "u32", "domain", &h)),
                     ("DOMAIN", v) => match &v {
                         V::Map { keys, dom, .. } => V::Set(keys.clone(), dom.clone()),
                         V::Seq(t, c) => {
@@ -8953,7 +9115,10 @@ impl<'a> Gen<'a> {
                     };
                     picked.push((v, g));
                 }
-                if picked.iter().any(|(v, _)| holds_map(v)) {
+                if picked.iter().any(|(v, _)| Self::holds_h(v)) {
+                    // images that hold interned values form an interned set
+                    self.h_guarded(cx, picked)?
+                } else if picked.iter().any(|(v, _)| holds_map(v)) {
                     // images such as functions whose domain varies have no listing: each
                     // stays a runtime member under its member's condition
                     V::X(Box::new(SetX::Guarded(
@@ -9709,16 +9874,19 @@ impl<'a> Gen<'a> {
                     } else {
                         (u64::MAX >> m.leading_zeros()) as i64
                     };
-                    (0, if op == "&" { h1.min(h2) } else { all })
+                    Some((0, if op == "&" { h1.min(h2) } else { all }))
                 }
-                _ => (i32::MIN as i64, i32::MAX as i64),
+                // an operand read from the arena has no known range, nor does the result,
+                // which a packed variable then widens to from what Next reaches
+                (None, _) | (_, None) if self.interned() => None,
+                _ => Some((i32::MIN as i64, i32::MAX as i64)),
             };
             let sym = match op {
                 "^^" => "^",
                 "&" => "&",
                 _ => "|",
             };
-            return Ok(self.ti(cx, format!("({xs}) {sym} ({ys})"), Some(hi)));
+            return Ok(self.ti(cx, format!("({xs}) {sym} ({ys})"), hi));
         }
         // a user-defined infix operator, such as `a \prec b == ...`
         if !BUILTIN_INFIX.contains(&op)
@@ -9815,6 +9983,10 @@ impl<'a> Gen<'a> {
     }
 
     fn concat(&self, cx: &mut Cx, x: V, y: V) -> R<V> {
+        if Self::any_h(&x, &y) {
+            let (a, b) = (self.lift(cx, &x)?, self.lift(cx, &y)?);
+            return Ok(V::H(self.h_call(cx, "u32", "concat", &format!("{a}, {b}"))));
+        }
         if let V::E(u, c) = &x {
             return self.per_member(cx, u, c, |g, cx, m| g.concat(cx, V::C(m), y.clone()));
         }
@@ -9875,10 +10047,19 @@ impl<'a> Gen<'a> {
     /// a..b with a runtime bound: a bitset over every integer the bounds' ranges allow
     fn runtime_range(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         let (Some((alo, _)), Some((_, bhi))) = (self.irange(a), self.irange(b)) else {
+            if self.interned() {
+                let h = self.h_call(cx, "u32", "interval", &format!("{}, {}", iv(a)?, iv(b)?));
+                return Ok(V::H(h));
+            }
             return Err("a..b with runtime bounds whose ranges are unknown".into());
         };
         if alo > bhi {
             return Ok(V::C(CV::Set(vec![])));
+        }
+        if bhi - alo >= MAX_POSSIBLE as i64 && self.interned() {
+            // too wide to unroll: the arena lists it, and a binder over it loops at run time
+            let h = self.h_call(cx, "u32", "interval", &format!("{}, {}", iv(a)?, iv(b)?));
+            return Ok(V::H(h));
         }
         if bhi - alo >= MAX_POSSIBLE as i64 {
             return Err(format!("a..b with runtime bounds spanning {alo}..{bhi}"));

@@ -58,6 +58,10 @@ pub enum Ty {
         keys: Rc<Univ>,
         val: Box<Ty>,
     },
+    /// any value, as a 32-bit handle into the model's interned arena (`warpspec_intern::gm`):
+    /// a variable whose values have no packed shape, such as a set over too many values to
+    /// list or records whose fields have no small range. The model then runs on the CPU only
+    Dyn,
 }
 
 /// Where an integer bound came from, which decides what a value past it means
@@ -238,6 +242,7 @@ impl Ty {
             } => clog2(*c as u128 + 1) + *c as u32 * elem.width()?,
             Ty::Seq { .. } => return Err("sequence without a length bound".into()),
             Ty::Map { keys, val } => keys.len() as u32 * (1 + val.width()?),
+            Ty::Dyn => 32,
         })
     }
 
@@ -715,7 +720,7 @@ impl Ty {
                 .for_each(|(k, t)| t.claimed(&format!("{path}[{k}]"))),
             Ty::Seq { elem, .. } => elem.claimed(&format!("{path}[_]")),
             Ty::Map { val, .. } => val.claimed(&format!("{path}[_]")),
-            Ty::Bool | Ty::Enum(_) | Ty::Set(_) => {}
+            Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Dyn => {}
         }
     }
 
@@ -736,7 +741,7 @@ impl Ty {
             Ty::Fun(kv) => kv.iter_mut().for_each(|(_, t)| t.unclaim()),
             Ty::Seq { elem, .. } => elem.unclaim(),
             Ty::Map { val, .. } => val.unclaim(),
-            Ty::Bool | Ty::Enum(_) | Ty::Set(_) => {}
+            Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Dyn => {}
         }
     }
 
@@ -822,7 +827,7 @@ impl Ty {
             // a map's values are decoded and encoded again wherever they move, so unlike a
             // sequence's elements they may widen past their bit width
             Ty::Map { val, .. } => val.widen(slack, reach, notes),
-            Ty::Bool | Ty::Enum(_) | Ty::Set(_) => {}
+            Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Dyn => {}
         }
     }
 
@@ -917,7 +922,7 @@ impl Ty {
                     .collect();
                 val.fit_init(slack, &format!("{path}[_]"), &sub, notes);
             }
-            Ty::Bool | Ty::Enum(_) | Ty::Set(_) => {}
+            Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Dyn => {}
         }
     }
 
@@ -965,6 +970,7 @@ impl Ty {
                 .iter_mut()
                 .try_for_each(|(k, t)| t.close_in(slack, &format!("{path}[{k}]"), notes, room)),
             Ty::Seq { elem, cap, .. } => {
+                let nested = matches!(&**elem, Ty::Seq { cap: None, .. });
                 elem.close_in(slack, &format!("{path}[_]"), notes, Room::OneWord)?;
                 if cap.is_none() {
                     // like an unbounded int: the longest sequence one word holds, or two
@@ -975,7 +981,9 @@ impl Ty {
                     if fit < MIN_UNBOUNDED_SEQ && ew <= 64 && room == Room::TwoWords {
                         fit = fit.max(seq_fit(ew, WIDE_BITS));
                     }
-                    if fit == 0 {
+                    // a sequence of unbounded sequences that holds one of them overflows
+                    // on its second Append, so it is refused like one that holds none
+                    if fit == 0 || (fit == 1 && nested) {
                         return Err(format!(
                             "{path}: a sequence needs a length bound, such as `Len(...) <= k` in an invariant or CONSTRAINT; its {ew}-bit elements leave no room for one in a word"
                         ));
@@ -988,7 +996,7 @@ impl Ty {
                 Ok(())
             }
             Ty::Map { val, .. } => val.close(slack, &format!("{path}[_]"), notes),
-            Ty::Bool | Ty::Enum(_) | Ty::Set(_) => Ok(()),
+            Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Dyn => Ok(()),
         }
     }
 }
@@ -1037,6 +1045,28 @@ pub struct Layout {
 }
 
 impl Lay {
+    /// Whether a leaf under this node holds an interned handle (`Ty::Dyn`)
+    pub fn holds_dyn(&self) -> bool {
+        match self {
+            Lay::Leaf(_, t) => matches!(t, Ty::Dyn),
+            Lay::Wide(..) | Lay::Set(..) | Lay::Map { .. } => false,
+            Lay::Rec(xs) => xs.iter().any(|(_, l)| l.holds_dyn()),
+            Lay::Fun(xs) => xs.iter().any(|(_, l)| l.holds_dyn()),
+        }
+    }
+
+    /// The bitset elements under this node: how many values its sets range over, which is
+    /// what a set operation over it unrolls per
+    pub fn set_bits(&self) -> usize {
+        match self {
+            Lay::Leaf(..) | Lay::Wide(..) => 0,
+            Lay::Set(u, _) => u.len(),
+            Lay::Map { keys, .. } => keys.len(),
+            Lay::Rec(xs) => xs.iter().map(|(_, l)| l.set_bits()).sum(),
+            Lay::Fun(xs) => xs.iter().map(|(_, l)| l.set_bits()).sum(),
+        }
+    }
+
     /// Every leaf position under this node
     pub fn positions(&self, out: &mut Vec<Pos>) {
         match self {

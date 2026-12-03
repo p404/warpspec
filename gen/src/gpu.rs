@@ -74,6 +74,31 @@ pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker
         .collect()
 }
 
+/// One blocker per state variable held as handles into the model's interned arena, which
+/// only the CPU keeps: where the spec declares it, why it has no packed type, and how to give
+/// it one
+pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
+    model
+        .interned
+        .iter()
+        .map(|(name, why)| {
+            // the generator's reasons lead with the variable's path, which the blocker names
+            let why = why.strip_prefix(&format!("{name}: ")).unwrap_or(why);
+            Blocker::new(
+                Kind::InternedHandle,
+                format!(
+                    "variable `{name}` holds handles into the interned-value arena, which only the CPU keeps: {why}"
+                ),
+                format!(
+                    "bound `{name}`'s shape in an invariant such as TypeOK (a small set of elements for a set, `Len({name}) <= k` for a sequence, narrow ranges for its integers) so it packs into the state"
+                ),
+            )
+            .about(SubjectKind::Variable, name)
+            .at(src.and_then(|s| s.variable(name)))
+        })
+        .collect()
+}
+
 /// The blockers for `backend` behind the lowering's blocker `b`: a wide integer becomes one
 /// blocker per state variable that packs wider than the backend's integers, named and with
 /// the length bound that would fit it

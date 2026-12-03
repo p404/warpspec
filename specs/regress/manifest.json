@@ -3046,6 +3046,46 @@
           "result": "safety failure: SeqInv"
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternSetOfSets.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternSetOfSets.cfg",
+          "result": "success",
+          "distinctStates": 482,
+          "totalStates": 1366,
+          "stateDepth": 4
+        },
+        {
+          "path": "specs/regress/InternSetOfSetsTrace.cfg",
+          "result": "safety failure: Small"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternShapes.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternShapes.cfg",
+          "result": "success",
+          "distinctStates": 107,
+          "totalStates": 152,
+          "stateDepth": 9
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternSym.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternSym.cfg",
+          "result": "success",
+          "distinctStates": 31,
+          "totalStates": 86,
+          "stateDepth": 3
+        }
+      ]
     }
   ]
 }

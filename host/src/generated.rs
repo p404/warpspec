@@ -93,11 +93,25 @@ pub struct SpecMeta {
     /// The TLC action of each slot
     pub slot_names: &'static [&'static str],
     pub live: LiveMeta,
+    /// The model's interned-value arena when its states hold handles into it, which a
+    /// checkpoint saves and `--recover` restores ([`intern_of`](crate::intern_of))
+    pub intern: Option<InternHooks>,
     /// Whether `successors` reports its first overflow where Next meets it among the kept
     /// successors and `traced_successors` reports each copy, which the labeled search behind
     /// `--dump-dot` and `--coverage` reads: every generated model, and a model library of ABI
     /// version 3 on
     pub labels_each_copy: bool,
+}
+
+/// The arena of a generated model whose states hold handles into it, as the generator's
+/// `INTERN_HOOKS` names it. A handle means a value only in the arena that issued it, so a
+/// checkpoint saves the arena with the states and restores it before the model first runs
+#[derive(Clone, Copy)]
+pub struct InternHooks {
+    /// The arena's snapshot, which preserves every handle
+    pub export: fn() -> Vec<u8>,
+    /// Restores a snapshot, which fails once the model has used its arena
+    pub install: fn(&[u8]) -> Result<(), String>,
 }
 
 /// The code a model runs, as a checkpoint identifies it
@@ -349,6 +363,25 @@ macro_rules! symmetry_of {
     }};
 }
 
+/// The [`InternHooks`] of generated module `$name`, None unless it defines `INTERN_HOOKS`:
+/// the inner block shadows the outer default only when the module has the constant
+#[doc(hidden)]
+#[macro_export]
+macro_rules! intern_of {
+    ($name:ident) => {{
+        #[allow(dead_code)]
+        const INTERN_HOOKS: Option<(fn() -> Vec<u8>, fn(&[u8]) -> Result<(), String>)> = None;
+        {
+            #[allow(unused_imports)]
+            use $name::*;
+            match INTERN_HOOKS {
+                Some((export, install)) => Some($crate::generated::InternHooks { export, install }),
+                None => None,
+            }
+        }
+    }};
+}
+
 /// Compiles each listed generated module (`name => "path/to/model.rs"`, the path relative
 /// to the invoking file) as `pub mod name`, implements [`Spec`] for its `Params`, and
 /// defines `pub struct Models`, the [`Registry`] of them all. Only this package's binary
@@ -435,6 +468,7 @@ macro_rules! models {
                             action: $name::live::ACTION,
                             checks: $name::live::CHECKS,
                         },
+                        intern: $crate::intern_of!($name),
                         labels_each_copy: true,
                     };
                     &META

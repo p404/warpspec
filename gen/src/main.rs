@@ -31,6 +31,7 @@ use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
 use cv::CV;
 use stage::{Cx, Env, Gen, V};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -110,6 +111,11 @@ struct Args {
     /// typed as an enum of every value; set for leaves whose enum fails (see `generate`)
     #[arg(skip)]
     int_leaves: BTreeSet<String>,
+    /// Variables held as handles into the model's interned arena (`Ty::Dyn`), each with why
+    /// no packed type holds it; set for variables whose packed type fails (see
+    /// `generate_interned`)
+    #[arg(skip)]
+    dyn_vars: BTreeMap<String, String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
     /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
     /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`
@@ -1053,6 +1059,12 @@ pub struct Model {
     pub canon: Option<String>,
     /// the liveness pass's atoms, fairness and tableaux (empty for a safety-only model)
     pub live: liveness::LiveCode,
+    /// For a model with a variable holding interned handles: the constants its arena is
+    /// seeded with and the tables it looks handles up in
+    pub intern: Option<stage::dynv::Prelude>,
+    /// The variables held as interned handles, each with why no packed type holds it, which
+    /// keep the model off the GPU
+    pub interned: Vec<(String, String)>,
 }
 
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, staged over `s`: the shared statements,
@@ -1279,6 +1291,7 @@ impl<'a> Gen<'a> {
 
 fn describe(t: &Ty) -> String {
     match t {
+        Ty::Dyn => "interned handle (any value)".into(),
         Ty::Int { lo, hi, lo_e, hi_e } => format!(
             "{}{}..{}{}",
             if lo_e.is_constraint() { "[c]" } else { "" },
@@ -1552,6 +1565,7 @@ fn new_gen<'a>(
         order,
         stops: Default::default(),
         builtins,
+        seeds: Default::default(),
     }
 }
 
@@ -1677,6 +1691,13 @@ fn compile_staged(
     // Init's constant values, for variables TypeOK does not describe
     let mut init_vals: Option<HashMap<String, Vec<CV>>> = None;
     for v in &g.vars {
+        if let Some(why) = args.dyn_vars.get(v) {
+            notes.push(format!(
+                "{v}: held as handles into the model's interned arena, so the model runs on the CPU only: {why}"
+            ));
+            types.push((v.clone(), Ty::Dyn));
+            continue;
+        }
         let mut found = None;
         for (a, env) in &inv_conj {
             // a bare `v = e` invariant is a claim to check, not a type: its violation must
@@ -1990,6 +2011,18 @@ fn compile_staged(
         let lay = g.layout.as_ref().unwrap();
         let mut missing = Vec::new();
         for (n, l) in &lay.vars {
+            // a packed variable given a value read from the arena takes values its inferred
+            // type never saw, so it is held in the arena too
+            if let Some(v) = b.assigns.get(n)
+                && !l.holds_dyn()
+                && stage::Gen::holds_h(v)
+            {
+                stage::DYN_WANT.with(|w| {
+                    w.borrow_mut().entry(n.clone()).or_insert_with(|| {
+                        "Next stores values read from the interned arena into it".into()
+                    });
+                });
+            }
             match b.assigns.get(n).cloned() {
                 Some(v) => g.write_lay(&mut b, l, &v, &mut writes).map_err(e)?,
                 None => missing.push(n.clone()),
@@ -2203,8 +2236,22 @@ fn compile_staged(
             a.eval(&g, &s, &s).map_err(e)?;
         }
     }
+    let layout = g.layout.take().unwrap();
+    let intern = if layout.vars.iter().any(|(_, l)| l.holds_dyn()) {
+        Some(g.seeds.take().prelude())
+    } else {
+        None
+    };
+    let interned = layout
+        .vars
+        .iter()
+        .filter(|(_, l)| l.holds_dyn())
+        .map(|(n, _)| (n.clone(), args.dyn_vars.get(n).cloned().unwrap_or_default()))
+        .collect();
     let model = Model {
-        layout: g.layout.take().unwrap(),
+        intern,
+        interned,
+        layout,
         init,
         init_generated,
         slots,
@@ -2281,6 +2328,97 @@ impl std::fmt::Display for Promoted {
 }
 
 impl std::error::Error for Promoted {}
+
+/// The size past which rustc takes many minutes or more; the usual cause is a set operation
+/// over a runtime set that the prototype unrolls instead of lowering to a loop
+const MAX_BYTES: usize = 16 << 20;
+
+/// Generates the model and its code, holding a variable as interned handles (`Ty::Dyn`)
+/// where no packed type holds its values: a set over a universe too wide for a bitset, a set
+/// Next stores values with no small listing into, or sets whose unrolled code passes
+/// `MAX_BYTES`. Each such variable is found by one failed or flagged generation and typed
+/// again, so a model with none generates exactly as before
+fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
+    /// The most variables typed as interned handles one after another
+    const MAX_DYN: usize = 64;
+    let mut args = args.clone();
+    loop {
+        stage::DYN_WANT.with(|w| w.borrow_mut().clear());
+        let res = generate(&args);
+        let wanted = stage::DYN_WANT.with(|w| w.take());
+        let mut grew = false;
+        for (v, why) in wanted {
+            if let Entry::Vacant(e) = args.dyn_vars.entry(v) {
+                e.insert(why);
+                grew = true;
+            }
+        }
+        let err = match res {
+            Ok(out) if !grew => {
+                let src = emit::file(&out.0, &out.1);
+                if src.len() <= MAX_BYTES {
+                    return Ok((out.0, out.1, src));
+                }
+                // the code unrolls a set operation per element of a wide set: held as a
+                // handle, the set is looped over at run time instead
+                let widest = out
+                    .0
+                    .layout
+                    .vars
+                    .iter()
+                    .filter(|(n, l)| !args.dyn_vars.contains_key(n) && l.set_bits() > 64)
+                    .max_by_key(|(_, l)| l.set_bits());
+                let Some((v, l)) = widest else {
+                    return Ok((out.0, out.1, src));
+                };
+                let why = format!(
+                    "its sets range over {} values, and the generated code unrolled per value is {} MB, over the {} MB limit",
+                    l.set_bits(),
+                    src.len() >> 20,
+                    MAX_BYTES >> 20
+                );
+                args.dyn_vars.insert(v.clone(), why);
+                continue;
+            }
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(e) = err {
+            if grew {
+                // a variable flagged during the failed run may be what failed it
+            } else if let Some((v, why)) = dyn_candidate(&format!("{e:#}"))
+                && !args.dyn_vars.contains_key(&v)
+            {
+                args.dyn_vars.insert(v, why);
+            } else {
+                return Err(e);
+            }
+        }
+        if args.dyn_vars.len() > MAX_DYN {
+            bail!("more than {MAX_DYN} variables need interned handles");
+        }
+    }
+}
+
+/// The variable a generation error says no packed type holds, with why, when it is one an
+/// interned handle holds instead
+fn dyn_candidate(msg: &str) -> Option<(String, String)> {
+    const WIDE: [&str; 3] = [
+        "is too wide to pack as a bitset",
+        "keys is too wide to pack",
+        "leave no room for one in a word",
+    ];
+    let line = msg.lines().find(|l| WIDE.iter().any(|w| l.contains(w)))?;
+    let line = line
+        .trim()
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':' || c == ' ');
+    let (path, why) = line.split_once(": ")?;
+    let var: String = path
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    (!var.is_empty()).then(|| (var, format!("{path}: {why}")))
+}
 
 /// Generates the model. A leaf Init gives integers that Next also gives a model value or a
 /// string is typed as an enum of every value it stores, which only settles when Next's
@@ -2625,7 +2763,7 @@ fn lowerings(args: &Args) -> Vec<(Dialect, &PathBuf)> {
 
 fn run(args: &Args) -> Result<()> {
     let lowerings = lowerings(args);
-    let (model, report) = generate(args).map_err(|e| {
+    let (model, report, src) = generate_interned(args).map_err(|e| {
         // TLC printed and wrote what the constants did before the ASSUME that failed
         if let Some(io) = const_eval::failed_io() {
             if !args.no_effects {
@@ -2647,10 +2785,6 @@ fn run(args: &Args) -> Result<()> {
     // TLC prints and writes these before its search, once, so only the final round of
     // `generate` does
     perform_effects(args, &report.io)?;
-    let src = emit::file(&model, &report);
-    // past this size rustc takes many minutes or more; the usual cause is a set operation
-    // over a runtime set that the prototype unrolls instead of lowering to a loop
-    const MAX_BYTES: usize = 16 << 20;
     if src.len() > MAX_BYTES {
         // the liveness atoms restage the actions, so a model may fit without them
         let hint = if model.live.on() {
@@ -2674,7 +2808,16 @@ fn run(args: &Args) -> Result<()> {
     // PROPERTIES whose liveness pass that backend cannot run
     let mut refused: Vec<(Dialect, Vec<Blocker>)> = Vec::new();
     let described = (!lowerings.is_empty()).then(|| layout::describe(&model));
+    let held = gpu::interned(&model, spec_src.as_ref());
     for (dialect, path) in &lowerings {
+        // a GPU kernel has no arena to read handles from, so nothing lowers
+        if !held.is_empty() && *dialect != Dialect::C {
+            for p in [path.to_path_buf(), path.with_extension("json")] {
+                remove_stale(&p)?;
+            }
+            refused.push((*dialect, held.clone()));
+            continue;
+        }
         let described = described.as_ref().expect("described for every lowering");
         let lowered = match dialect {
             // a model library decodes its own counterexample states, so it needs the layout
@@ -2748,11 +2891,12 @@ fn run(args: &Args) -> Result<()> {
             let mut blockers: Vec<Blocker> = refused.into_iter().flat_map(|(_, bs)| bs).collect();
             // with no lowering the backend is cuda-oxide, which has no liveness pass
             if lowerings.is_empty() {
-                blockers = gpu::liveness(
+                blockers = held.clone();
+                blockers.extend(gpu::liveness(
                     &model,
                     spec_src.as_ref(),
                     gpu::NoPass::Gpu(&LiveOff::Backend),
-                );
+                ));
             }
             std::fs::write(
                 path,

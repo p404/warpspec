@@ -87,6 +87,7 @@ pub(super) fn v_class(v: &V) -> Option<Class> {
             Some(Class::Fun)
         }
         V::Set(..) | V::Elems(_) | V::X(_) => Some(Class::Set),
+        V::H(_) => None,
     }
 }
 
