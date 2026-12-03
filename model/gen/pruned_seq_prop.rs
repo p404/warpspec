@@ -143,13 +143,9 @@ pub fn pruned(s: &State, k: u32, it: &[u64]) -> u32 {
 fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let _ = it;
     let v38: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v39: u128 = ((v38) as u128);
-    let v40: u64 = (((v39) & 0xf) as u64);
-    let v41: u128 = ((((v39 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v40) as u32))) | (((v40 + 1)) as u128)) & 0x1fffffffffffffffff);
-    let v42: i64 = ((((v41) & 0xf) as u64)) as i64;
-    let v43: bool = v42 <= 12i64;
-    if !(v43) {
-        return PRUNED_PROPERTY | 1;
+    let v39: u64 = v38 & 0xf;
+    if !((!(true) || (v39 < 12))) {
+        return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
     }
     0
 }
@@ -594,6 +590,11 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
+            let v81: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v82: u64 = v81 & 0xf;
+            if !((!(true) || (v82 < 12))) {
+                return 1;
+            }
             if true {
                 out[0] |= 1 << 0;
             }

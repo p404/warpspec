@@ -148,20 +148,13 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let v1: u64 = (s[1] >> 0) & 0xf;
     let v2: i64 = (v1 as i64) + 1;
     let v40: bool = (v2 >= 1) & (v2 <= 13);
-    let v41: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v42: u128 = ((v41) as u128);
-    let v43: u64 = (((v42) & 0xf) as u64);
-    let v44: u128 = ((((v42 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v43) as u32))) | (((v43 + 1)) as u128)) & 0x1fffffffffffffffff);
-    let v45: i64 = ((((v44) & 0xf) as u64)) as i64;
-    let v46: bool = 12i64 < v45;
-    let v47: i64 = if v46 { 1i64 } else { 0i64 };
-    let v48: bool = 0i64 < v47;
-    let v49: bool = !v48;
+    let v45: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+    let v46: u64 = v45 & 0xf;
     if !(v40) {
         return 1;
     }
-    if !(v49) {
-        return PRUNED_PROPERTY | 1;
+    if !((!(true) || (!(true) || (v46 < 12)))) {
+        return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
     }
     0
 }
@@ -270,10 +263,10 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v89: u64 = (s[1] >> 0) & 0xf;
-    let v90: i64 = (v89 as i64) + 1;
-    let v91: bool = (v90 >= 1) & (v90 <= 13);
-    if !(v91) {
+    let v87: u64 = (s[1] >> 0) & 0xf;
+    let v88: i64 = (v87 as i64) + 1;
+    let v89: bool = (v88 >= 1) & (v88 <= 13);
+    if !(v89) {
         return 1;
     }
     0
@@ -284,11 +277,11 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v89: u64 = (s[1] >> 0) & 0xf;
-    let v90: i64 = (v89 as i64) + 1;
-    let v91: bool = (v90 >= 1) & (v90 <= 13);
+    let v87: u64 = (s[1] >> 0) & 0xf;
+    let v88: i64 = (v87 as i64) + 1;
+    let v89: bool = (v88 >= 1) & (v88 <= 13);
     if k == 1 {
-        if !(v91) {
+        if !(v89) {
             return 1;
         }
     }
@@ -625,6 +618,11 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
+            let v97: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v98: u64 = v97 & 0xf;
+            if !((!(true) || (!(true) || (v98 < 12)))) {
+                return 1;
+            }
             if true {
                 out[0] |= 1 << 0;
             }

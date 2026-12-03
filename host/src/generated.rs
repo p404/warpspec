@@ -337,7 +337,9 @@ impl Cause {
 #[derive(Debug)]
 pub struct Stopped {
     pub cause: Cause,
-    /// The level's error bits that are not the spec's, such as a full table
+    /// The level's error bits that are not the spec's, such as a full table, and an encoding
+    /// overflow beside a failed invariant, whose successor might fail an invariant TLC checks
+    /// first, so `warpspec check` settles it with a wider layout
     pub other: u64,
     pub trace: Option<trace::Rendered>,
     /// What the run measured before it stopped, printed with the trace: a simulation's seed
@@ -366,7 +368,10 @@ pub(crate) const SPEC_ERRORS: u64 = ERR_DEADLOCK | ERR_INVARIANT | ERR_ENCODING;
 /// and drops the spec's other errors, and a spec error stops the run as `Stopped`
 pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
-        Some(cause) => Err(Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace: None, summary: None })),
+        Some(cause) => {
+            let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, summary: None }))
+        }
         None => check_err(err),
     }
 }

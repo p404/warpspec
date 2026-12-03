@@ -149,24 +149,23 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let v2: i64 = (v1 as i64) + 1;
     let v40: bool = (v2 >= 1) & (v2 <= 13);
     let v41: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v42: u128 = ((v41) as u128);
-    let v43: u64 = (((v42) & 0xf) as u64);
-    let v44: u128 = ((((v42 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v43) as u32))) | (((v43 + 1)) as u128)) & 0x1fffffffffffffffff);
-    let v45: u64 = (s[1] >> 0) & 0xf;
-    let v46: i64 = (v45 as i64) + 1;
-    let v47: i64 = ((((v44) & 0xf) as u64)) as i64;
-    let v48: bool = v46 <= v47;
-    let v49: u64 = ((v44.wrapping_shr(((4 + 5 * (v46 - 1)) as u32)) & 0x1f) as u64);
-    let v50: i64 = (v49 as i64) + -16;
-    let v51: bool = v50 == 1i64;
-    let v52: bool = !v51;
+    let v42: u64 = v41 & 0xf;
+    let v43: u64 = ((((v41 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v42) as u32))) | (v42 + 1)) & 0xffffffffffffffff);
+    let v44: u64 = (s[1] >> 0) & 0xf;
+    let v45: i64 = (v44 as i64) + 1;
+    let v46: i64 = (v43 & 0xf) as i64;
+    let v47: bool = v45 <= v46;
+    let v48: u64 = v43.wrapping_shr(((4 + 5 * (v45 - 1)) as u32)) & 0x1f;
+    let v49: i64 = (v48 as i64) + -16;
+    let v50: bool = v49 == 1i64;
+    let v51: bool = !v50;
     if !(v40) {
         return 1;
     }
-    if !((!(true) || (!(true) || (v48)))) {
+    if !((!(true) || (!(true) || (v47))) && (!(v51) || (!(true) || (v42 < 12)))) {
         return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
     }
-    if !(v52) {
+    if !(v51) {
         return PRUNED_PROPERTY | 1;
     }
     0
@@ -276,10 +275,10 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v92: u64 = (s[1] >> 0) & 0xf;
-    let v93: i64 = (v92 as i64) + 1;
-    let v94: bool = (v93 >= 1) & (v93 <= 13);
-    if !(v94) {
+    let v91: u64 = (s[1] >> 0) & 0xf;
+    let v92: i64 = (v91 as i64) + 1;
+    let v93: bool = (v92 >= 1) & (v92 <= 13);
+    if !(v93) {
         return 1;
     }
     0
@@ -290,11 +289,11 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v92: u64 = (s[1] >> 0) & 0xf;
-    let v93: i64 = (v92 as i64) + 1;
-    let v94: bool = (v93 >= 1) & (v93 <= 13);
+    let v91: u64 = (s[1] >> 0) & 0xf;
+    let v92: i64 = (v91 as i64) + 1;
+    let v93: bool = (v92 >= 1) & (v92 <= 13);
     if k == 1 {
-        if !(v94) {
+        if !(v93) {
             return 1;
         }
     }
@@ -631,15 +630,18 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v98: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v99: u128 = ((v98) as u128);
-            let v100: u64 = (((v99) & 0xf) as u64);
-            let v101: u128 = ((((v99 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v100) as u32))) | (((v100 + 1)) as u128)) & 0x1fffffffffffffffff);
-            let v102: u64 = (s[1] >> 0) & 0xf;
-            let v103: i64 = (v102 as i64) + 1;
-            let v104: i64 = ((((v101) & 0xf) as u64)) as i64;
-            let v105: bool = v103 <= v104;
-            if !((!(true) || (!(true) || (v105)))) {
+            let v97: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v98: u64 = v97 & 0xf;
+            let v99: u64 = ((((v97 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v98) as u32))) | (v98 + 1)) & 0xffffffffffffffff);
+            let v100: u64 = (s[1] >> 0) & 0xf;
+            let v101: i64 = (v100 as i64) + 1;
+            let v102: i64 = (v99 & 0xf) as i64;
+            let v103: bool = v101 <= v102;
+            let v104: u64 = v99.wrapping_shr(((4 + 5 * (v101 - 1)) as u32)) & 0x1f;
+            let v105: i64 = (v104 as i64) + -16;
+            let v106: bool = v105 == 1i64;
+            let v107: bool = !v106;
+            if !((!(true) || (!(true) || (v103))) && (!(v107) || (!(true) || (v98 < 12)))) {
                 return 1;
             }
             if true {

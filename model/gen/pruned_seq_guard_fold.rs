@@ -149,17 +149,12 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let v2: i64 = (v1 as i64) + 1;
     let v40: bool = (v2 >= 1) & (v2 <= 13);
     let v41: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-    let v42: u128 = ((v41) as u128);
-    let v43: u64 = (((v42) & 0xf) as u64);
-    let v44: u128 = ((((v42 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v43) as u32))) | (((v43 + 1)) as u128)) & 0x1fffffffffffffffff);
-    let v45: i64 = ((((v44) & 0xf) as u64)) as i64;
-    let v46: bool = 12i64 < v45;
-    let v47: bool = !v46;
+    let v42: u64 = v41 & 0xf;
     if !(v40) {
         return 1;
     }
-    if !(v47) {
-        return PRUNED_PROPERTY | 1;
+    if !((!(true) || (!(true) || (v42 < 12)))) {
+        return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
     }
     0
 }
@@ -268,10 +263,10 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v87: u64 = (s[1] >> 0) & 0xf;
-    let v88: i64 = (v87 as i64) + 1;
-    let v89: bool = (v88 >= 1) & (v88 <= 13);
-    if !(v89) {
+    let v83: u64 = (s[1] >> 0) & 0xf;
+    let v84: i64 = (v83 as i64) + 1;
+    let v85: bool = (v84 >= 1) & (v84 <= 13);
+    if !(v85) {
         return 1;
     }
     0
@@ -282,11 +277,11 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v87: u64 = (s[1] >> 0) & 0xf;
-    let v88: i64 = (v87 as i64) + 1;
-    let v89: bool = (v88 >= 1) & (v88 <= 13);
+    let v83: u64 = (s[1] >> 0) & 0xf;
+    let v84: i64 = (v83 as i64) + 1;
+    let v85: bool = (v84 >= 1) & (v84 <= 13);
     if k == 1 {
-        if !(v89) {
+        if !(v85) {
             return 1;
         }
     }
@@ -623,6 +618,11 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
+            let v89: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v90: u64 = v89 & 0xf;
+            if !((!(true) || (!(true) || (v90 < 12)))) {
+                return 1;
+            }
             if true {
                 out[0] |= 1 << 0;
             }

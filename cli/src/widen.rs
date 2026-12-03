@@ -41,6 +41,8 @@ pub enum SiteKind {
     SeqLen,
     /// A value no wider layout holds, such as one outside a finite universe
     Value,
+    /// A sequence past the widest one the generator packs, whatever the flags
+    Limit,
 }
 
 /// One overflow site of a generated model, as the generator's `site:` line lists it
@@ -71,13 +73,22 @@ pub enum Cause {
     Site(Site),
     /// The run named no site, or one the table does not hold, so either flag may be the one
     Unknown,
+    /// A successor overflowed in the level where an invariant failed: in a wider layout that
+    /// successor may fail an invariant TLC checks first, so either flag may be the one
+    SameLevel,
 }
 
 impl Cause {
     /// The cause the verdict names against the model's site table, or None for a verdict that
-    /// is no overflow in Next
-    pub fn of(verdict: &Verdict, sites: &[Site]) -> Option<Self> {
+    /// is no overflow in Next; `level_overflow` says a successor overflowed in the level of
+    /// a failed invariant
+    pub fn of(verdict: &Verdict, sites: &[Site], level_overflow: bool) -> Option<Self> {
         match verdict {
+            Verdict::Violated { .. } | Verdict::Error(EvalError::Invariant(_))
+                if level_overflow =>
+            {
+                Some(Cause::SameLevel)
+            }
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { site, .. })) => {
                 Some(match site {
                     Some(0) => Cause::EvalError,
@@ -109,6 +120,7 @@ impl Cause {
                 json!({ "kind": s.kind, "at": s.at, "detail": s.detail })
             }
             Cause::Unknown => json!({ "kind": "unknown" }),
+            Cause::SameLevel => json!({ "kind": "same_level" }),
         }
     }
 
@@ -133,8 +145,13 @@ impl Cause {
                         s.at, s.detail
                     )
                 }
+                SiteKind::Limit => format!(
+                    "a sequence in {} went past the widest one warpspec packs ({})",
+                    s.at, s.detail
+                ),
             },
             Cause::Unknown => "the run did not name the value that left the encoding".into(),
+            Cause::SameLevel => "a successor left the encoding in the level where an invariant failed, and may fail an invariant TLC checks first".into(),
         }
     }
 }
@@ -178,6 +195,23 @@ impl Room {
         })
     }
 
+    /// The rooms the next run may get for an overflow at `cause`, the first tried first and
+    /// the rest in turn while a wider layout fails to generate, or why no wider layout holds
+    /// it. A cause either flag may be widens both, then each alone, since a flag widened for
+    /// no need may make another value too wide to pack
+    pub fn choices(self, cause: &Cause) -> Result<Vec<Self>, String> {
+        let first = self.widen(cause)?;
+        let mut all = vec![first];
+        if matches!(cause, Cause::Unknown | Cause::SameLevel) {
+            for one in [self.wider_seqs(), self.wider_ints()].into_iter().flatten() {
+                if !all.contains(&one) {
+                    all.push(one);
+                }
+            }
+        }
+        Ok(all)
+    }
+
     /// The room the next run gets for an overflow at `cause`, or why no wider layout holds it
     pub fn widen(self, cause: &Cause) -> Result<Self, String> {
         match cause {
@@ -196,8 +230,11 @@ impl Room {
                 SiteKind::Value => {
                     Err("the value is of a kind the encoding does not hold, which no wider layout changes".into())
                 }
+                SiteKind::Limit => Err(format!(
+                    "no flag packs a sequence wider than {MAX_SEQ_WORDS} words; bound its length with `Len(s) <= k` in an invariant or CONSTRAINT"
+                )),
             },
-            Cause::Unknown => {
+            Cause::Unknown | Cause::SameLevel => {
                 // either flag may be the one, so both move while they can
                 let ints = self.wider_ints().unwrap_or(self);
                 let both = ints.wider_seqs().unwrap_or(ints);
@@ -353,6 +390,26 @@ mod tests {
             (MAX_INT_BITS, Some(MAX_SEQ_WORDS))
         );
         assert!(n <= MAX_WIDENINGS);
+        // an unnamed overflow falls back to each flag alone when both fail to generate
+        assert_eq!(
+            start.choices(&Cause::Unknown).unwrap(),
+            [
+                Room {
+                    int_bits: 10,
+                    seq_words: Some(4)
+                },
+                Room {
+                    int_bits: DEFAULT_INT_BITS,
+                    seq_words: Some(4)
+                },
+                Room {
+                    int_bits: 10,
+                    seq_words: None
+                },
+            ]
+        );
+        assert_eq!(start.choices(&site(SiteKind::Int)).unwrap().len(), 1);
+        assert!(start.widen(&site(SiteKind::Limit)).is_err());
     }
 
     #[test]
@@ -366,15 +423,27 @@ mod tests {
             }))
         };
         assert_eq!(
-            Cause::of(&next(Some(2)), &table),
+            Cause::of(&next(Some(2)), &table, false),
             Some(Cause::Site(table[0].clone()))
         );
-        assert_eq!(Cause::of(&next(Some(0)), &table), Some(Cause::EvalError));
-        assert_eq!(Cause::of(&next(Some(9)), &table), Some(Cause::Unknown));
-        assert_eq!(Cause::of(&next(None), &table), Some(Cause::Unknown));
+        assert_eq!(
+            Cause::of(&next(Some(0)), &table, false),
+            Some(Cause::EvalError)
+        );
+        assert_eq!(
+            Cause::of(&next(Some(9)), &table, false),
+            Some(Cause::Unknown)
+        );
+        assert_eq!(Cause::of(&next(None), &table, false), Some(Cause::Unknown));
         let inv = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(
             "I".into(),
         )));
-        assert_eq!(Cause::of(&inv, &table), None);
+        assert_eq!(Cause::of(&inv, &table, false), None);
+        // a violation is the verdict alone, or settled wider when its level also overflowed
+        let violated = Verdict::Violated {
+            property: "Inv".into(),
+        };
+        assert_eq!(Cause::of(&violated, &table, false), None);
+        assert_eq!(Cause::of(&violated, &table, true), Some(Cause::SameLevel));
     }
 }

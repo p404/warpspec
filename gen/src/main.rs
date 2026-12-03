@@ -6892,6 +6892,11 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                 .unwrap_or_else(|e| panic!("{k} elements: {e:?}"));
             assert_eq!(m.layout.words, words, "{k} elements");
         }
+        // an Append a guard keeps within the cap is stored as is, so it keeps its one-word
+        // carrier rather than a u128 temporary, which MSL lacks
+        let (m, r) = compile_model("guarded8", &[("Main", &main(6))], cfg).expect("generates");
+        assert_eq!(m.layout.words, 1);
+        assert!(!crate::emit::file(&m, &r).contains("u128"));
         let err = compile_main("wide102", &[("Main", &main(102))], cfg)
             .expect_err("a 1027-bit sequence is refused");
         assert!(

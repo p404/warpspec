@@ -802,6 +802,8 @@ pub enum Why {
     /// A value no wider layout holds: one outside a finite universe, record shape or
     /// function domain, or an error TLC raises too
     Value,
+    /// A sequence past the widest one the generator packs (`MAX_SEQ_BITS`), whatever the flags
+    Limit,
 }
 
 impl Why {
@@ -810,6 +812,7 @@ impl Why {
             Why::Int => "int",
             Why::SeqLen => "seq_len",
             Why::Value => "value",
+            Why::Limit => "limit",
         }
     }
 }
@@ -840,6 +843,19 @@ thread_local! {
     /// The variable whose value is being stored into the state, which names the overflow
     /// sites its encoding raises; kept off `Cx` so the recursive staging frames stay small
     pub static STORE: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    /// How many `Tail`, `SubSeq` or `Head` arguments are being staged. There an `Append` or
+    /// `\o` one past its operands' room may be trimmed back before it is stored, so it grows
+    /// into a wider carrier; elsewhere its result keeps its carrier and is checked as TLC
+    /// would check it stored, which needs no wider temporary (and no u128, which MSL lacks)
+    static TRIM: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether the expression being staged is an argument of an operator that trims a sequence
+fn trimming() -> bool {
+    TRIM.with(|t| t.get() > 0)
 }
 
 /// The id of `site` in this compile's table, adding it the first time
@@ -5250,32 +5266,46 @@ impl<'a> Gen<'a> {
             unreachable!()
         };
         let raw = format!("({})", self.encode(cx, elem, x)?);
-        // the result gets one more slot, in a wider carrier when its own is full, so an
-        // Append that a Tail trims back (`Tail(Append(s, x))` at s's cap) stays in range;
-        // storing it into a variable checks the length against that variable's cap and
-        // kind. The wider type is no CONSTRAINT bound, so a further Append past the widest
-        // carrier is an overflow
+        // the result gets one more slot while its own carrier holds it, and under a Tail,
+        // SubSeq or Head in a wider carrier when its own is full, so an Append trimmed back
+        // (`Tail(Append(s, x))` at s's cap, or `IF Len(s) > L THEN Tail(s) ELSE s`) stays in
+        // range; storing it into a variable checks the length against that variable's cap and
+        // kind. The wider type is no CONSTRAINT bound. Outside a trim the carrier never grows,
+        // so a guarded Append needs no wider temporary (and no u128, which MSL lacks)
+        let trim = trimming();
         let wide = Ty::Seq {
             elem: elem.clone(),
             cap: Some(cap + 1),
             cap_c: false,
         };
         let (wl, _, _) = Self::seq_parts(&wide);
-        if wl + ew * (cap as u32 + 1) <= crate::ty::MAX_SEQ_BITS {
+        let room = if trim {
+            crate::ty::MAX_SEQ_BITS
+        } else {
+            Word::of(t).room()
+        };
+        if wl + ew * (cap as u32 + 1) <= room {
             let w = Word::of(&wide);
             let c = self.seq_cast(cx, t, c, &wide);
             let len = self.t(cx, "u64", w.low(&c, wl));
             let code = Self::seq_put(w, &c, (wl, ew), &raw, &len, wl + ew * (cap as u32 + 1));
             return Ok(V::Seq(Rc::new(wide), self.t(cx, &w.ty(), code)));
         }
-        // no room for another slot: past a CONSTRAINT cap the successor is pruned, which is
-        // exact when the result is stored as is; a Tail that trims it back in the same action
-        // would lose a state, and only a wider carrier would keep it. The value staged here
-        // then drops the appended element, so it is truncated rather than merely constrained
+        // stored as is, a result past a CONSTRAINT cap prunes the successor, as TLC prunes
+        // it, and one past another cap overflows; trimmed back past the widest carrier it
+        // must stop the run, as pruning would lose the state the trim keeps. Pruned, the value
+        // staged here drops the appended element, so it is truncated rather than merely
+        // constrained
         let w = Word::of(t);
         let len = self.t(cx, "u64", w.low(c, lw));
         let ok = format!("{len} < {cap}");
-        let kind = if *cap_c {
+        let kind = if trim {
+            overflow(
+                Why::Limit,
+                "Append",
+                format!("at most {} bits", crate::ty::MAX_SEQ_BITS),
+            )
+        } else if *cap_c {
             Kind::Truncated
         } else {
             overflow(Why::SeqLen, "Append", format!("at most {cap} elements"))
@@ -7815,10 +7845,18 @@ impl<'a> Gen<'a> {
         }
         let mut a = Vec::new();
         let ev_args = |cx: &mut Cx, a: &mut Vec<V>| -> R<()> {
-            for x in args {
-                a.push(self.ev(cx, env, x)?);
+            let trim = matches!(n, "Tail" | "SubSeq" | "Head");
+            if trim {
+                TRIM.with(|t| t.set(t.get() + 1));
             }
-            Ok(())
+            let r = args.iter().try_for_each(|x| {
+                a.push(self.ev(cx, env, x)?);
+                Ok(())
+            });
+            if trim {
+                TRIM.with(|t| t.set(t.get() - 1));
+            }
+            r
         };
         // TLC's operators that read or change the checker's state as it explores
         if let Some(r) = self.runtime_op(cx, env, n, args) {
@@ -9000,7 +9038,14 @@ impl<'a> Gen<'a> {
         let (_, ew, capa) = Self::seq_parts(&ta);
         let (_, _, capb) = Self::seq_parts(&tb);
         let (wa, wb) = (Word::of(&ta), Word::of(&tb));
-        let room = wa.room().max(wb.room());
+        // under a Tail, SubSeq or Head the result may grow past both operands' carriers, as
+        // a trim may bring it back in range; stored as is it keeps the wider one's
+        let trim = trimming();
+        let room = if trim {
+            crate::ty::MAX_SEQ_BITS
+        } else {
+            wa.room().max(wb.room())
+        };
         let mut cap = capa + capb;
         while cap > 0
             && (Ty::Seq {
@@ -9024,7 +9069,15 @@ impl<'a> Gen<'a> {
         let w = Word::of(&t);
         let na = self.t(cx, "u64", wa.low(&ca, la));
         let nb = self.t(cx, "u64", wb.low(&cb, lb));
-        let k = overflow(Why::SeqLen, "\\o", format!("at most {cap} elements"));
+        let k = if trim && cap < capa + capb {
+            overflow(
+                Why::Limit,
+                "\\o",
+                format!("at most {} bits", crate::ty::MAX_SEQ_BITS),
+            )
+        } else {
+            overflow(Why::SeqLen, "\\o", format!("at most {cap} elements"))
+        };
         self.check(cx, format!("{na} + {nb} <= {cap}"), k);
         // each operand's elements, in the result's carrier; the check above keeps both in it
         let body_a = self.t(cx, &w.ty(), Word::conv(wa, w, &wa.shr(&ca, la)));

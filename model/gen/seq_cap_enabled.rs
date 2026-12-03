@@ -6,6 +6,7 @@
 //!
 //! Notes:
 //! - s[_]: unbounded; encoded as 5-bit signed (overflow is detected)
+//! - 1 checks raised in the INVARIANTs stop the run if they fail
 //!
 //! Layout, 2 words ([c] marks a bound from CONSTRAINT):
 //! - word 0 bit  0: s: 64 bits
@@ -245,16 +246,12 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
     let v42: u64 = (s[1] >> 0) & 0x1;
     let v43: i64 = (v42 as i64) + 0;
     let v44: bool = (v43 >= 0) & (v43 <= 1);
-    let v45: u128 = ((v4) as u128);
-    let v46: u64 = (((v45) & 0xf) as u64);
-    let v47: u128 = ((((v45 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v46) as u32))) | (((v46 + 1)) as u128)) & 0x1fffffffffffffffff);
-    let v48: i64 = ((((v47) & 0xf) as u64)) as i64;
-    let v49: bool = v48 <= 12i64;
+    let v45: u64 = v4 & 0xf;
     if !(v44) {
         return 1;
     }
-    if !(v49) {
-        return 2;
+    if !((!(true) || (v45 < 12))) {
+        return INV_OVERFLOW | 2;
     }
     0
 }
@@ -268,19 +265,15 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     let v42: u64 = (s[1] >> 0) & 0x1;
     let v43: i64 = (v42 as i64) + 0;
     let v44: bool = (v43 >= 0) & (v43 <= 1);
-    let v45: u128 = ((v4) as u128);
-    let v46: u64 = (((v45) & 0xf) as u64);
-    let v47: u128 = ((((v45 & !0xf) | (((17u64)) as u128).wrapping_shl(((4 + 5 * v46) as u32))) | (((v46 + 1)) as u128)) & 0x1fffffffffffffffff);
-    let v48: i64 = ((((v47) & 0xf) as u64)) as i64;
-    let v49: bool = v48 <= 12i64;
+    let v45: u64 = v4 & 0xf;
     if k == 1 {
         if !(v44) {
             return 1;
         }
     }
     if k == 2 {
-        if !(v49) {
-            return 2;
+        if !((!(true) || (v45 < 12))) {
+            return INV_OVERFLOW | 2;
         }
     }
     0

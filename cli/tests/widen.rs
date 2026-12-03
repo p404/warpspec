@@ -84,17 +84,60 @@ fn a_wider_run_finds_the_violation_past_an_overflow() {
 #[test]
 fn a_violation_in_the_overflows_level_outranks_it() {
     // x = 100 overflows and x = 1 breaks Inv in the same level: TLC reports the violation,
-    // which no wider run is needed to find, on one thread or many
+    // on one thread or many, and without widening so does the narrow run
     for threads in ["1", "8"] {
-        let (out, v) = check(
-            "cli/tests/specs/WidenSameLevel.tla",
-            &["--threads", threads],
-        );
+        let spec = "cli/tests/specs/WidenSameLevel.tla";
+        let (out, v) = check(spec, &["--threads", threads]);
         assert_eq!(out.status.code(), Some(12), "{threads} threads: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         assert_eq!(trace_of(&v, "x"), [0, 1], "{v}");
+        // the overflowing successor might have failed an invariant TLC checks first, which
+        // one wider run settles
+        let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+        assert_eq!(steps.len(), 1, "{v}");
+        assert_eq!(steps[0]["cause"]["kind"], "same_level", "{v}");
+
+        let (out, v) = check(spec, &["--threads", threads, "--no-auto-widen"]);
+        assert_eq!(out.status.code(), Some(12), "{threads} threads: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
         assert_eq!(v["auto_widen"], Value::Null, "{v}");
     }
+}
+
+#[test]
+fn an_overflow_beside_a_violation_does_not_hide_one_tlc_reports_first() {
+    // x = 100 overflows beside x = 1, which breaks B; wider, x = 100 breaks A, which TLC
+    // reports as it comes first in the cfg
+    let spec = "cli/tests/specs/WidenFirstInCfg.tla";
+    let (out, v) = check(spec, &[]);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "A", "{v}");
+    assert_eq!(trace_of(&v, "x"), [0, 100], "{v}");
+
+    // --continue widens past the overflow too, and reports both, as TLC -continue does
+    let (out, v) = check(spec, &["--continue"]);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    let names: Vec<&str> = v["violations"]
+        .as_array()
+        .expect("violations")
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert_eq!(names, ["A", "B"], "{v}");
+    assert_eq!(v["stats"]["distinct"], 5, "{v}");
+}
+
+#[test]
+fn a_layout_too_wide_to_generate_falls_back_to_one_flag() {
+    // --no-trace names no site, so the first widening moves both flags, which makes s too
+    // wide to pack; the sequences alone then widen, and the check passes with TLC's 14 states
+    let (out, v) = check("cli/tests/specs/WidenTooWide.tla", &["--no-trace"]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["stats"]["distinct"], 14, "{v}");
+    let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+    assert_eq!(steps.len(), 1, "{v}");
+    assert_eq!(steps[0]["to"]["int_bits"], 5, "{v}");
+    assert_eq!(steps[0]["to"]["seq_words"], 4, "{v}");
 }
 
 #[test]
@@ -112,6 +155,42 @@ fn append_at_a_full_carrier_keeps_the_tail_successor() {
         assert_eq!(trace.len(), 13, "{backend}: {v}");
         assert_eq!(trace[12], Value::from(vec![1023; 12]), "{backend}: {v}");
     }
+}
+
+#[test]
+fn a_trimmed_concatenation_grows_past_its_operands_carriers() {
+    // TLC breaks Safe in the second state, after Tail(s \o <<1023>>) passes through 19
+    // elements
+    for backend in ["jit", "c", "rustc"] {
+        let (out, v) = check(
+            "cli/tests/specs/SeqConcatTail.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "s").len(), 2, "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_trim_past_the_widest_carrier_stops_rather_than_prunes() {
+    // pruning the 102-element Append under the CONSTRAINT would lose the state TLC breaks
+    // Safe in, a false pass; the run stops, naming the limit, without a futile widening
+    let (out, v) = check("cli/tests/specs/SeqLimit.tla", &[]);
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(v["error"]["cause"]["kind"], "limit", "{v}");
+    assert!(
+        v["auto_widen"]["refused"]
+            .as_str()
+            .is_some_and(|r| r.contains("16 words")),
+        "{v}"
+    );
+    assert!(
+        v["auto_widen"]["steps"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "{v}"
+    );
 }
 
 #[test]

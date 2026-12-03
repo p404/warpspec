@@ -120,6 +120,8 @@ pub struct Draft {
     pub alias: Option<AliasReport>,
     /// The overflow sites of the model the check ran, from its generation
     pub overflow_sites: Vec<crate::widen::Site>,
+    /// A successor overflowed in the level where the reported invariant failed
+    pub level_overflow: bool,
     /// Evaluating the constants read or wrote outside the spec and cfg
     pub effects: bool,
     /// What adaptive re-layout did, and the layout flags the last run had; set once the
@@ -162,6 +164,7 @@ impl Draft {
             diagnostics: Diagnostics::default(),
             alias: None,
             overflow_sites: Vec::new(),
+            level_overflow: false,
             effects: false,
             auto_widen: None,
         }

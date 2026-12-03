@@ -16,7 +16,8 @@ use crate::eligibility::{self, Gpu};
 use crate::generator::{self, GenFlags, Generated};
 use crate::nvrtc_install;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
+    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, level_failures,
+    parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -228,6 +229,7 @@ impl Inputs {
 pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
     let mut log = widen::Log::default();
+    let mut narrow: Option<Narrow> = None;
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
         draft.mode = match (opts.simulate, opts.dfid) {
@@ -237,23 +239,60 @@ pub fn run(mut opts: CheckOptions) -> Report {
         };
         let mut alias = None;
         let mut verdict = run_into(&opts, &mut draft, &mut alias).unwrap_or_else(Verdict::Stopped);
-        log.cause = widen::Cause::of(&verdict, &draft.overflow_sites);
-        if let Some(cause) = &log.cause {
-            match next_room(&opts, &draft, &verdict, &log, cause) {
-                Ok(to) => {
-                    let step = widen::Step {
-                        cause: cause.clone(),
-                        action: overflow_action(&verdict),
-                        from: widen::Room::of(&opts.generator),
-                        to,
-                    };
-                    // stderr either way, as the rerun changes what the report describes
-                    eprintln!("warpspec: {}", step.describe());
-                    opts.generator = to.apply(&opts.generator);
-                    log.steps.push(step);
-                    continue;
+        let unbuilt = match &verdict {
+            Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(s.message.clone()),
+            _ => None,
+        };
+        if let (Some(n), Some(why)) = (narrow.take(), unbuilt) {
+            // a wider layout can be too wide to pack (a flag widened for no need makes
+            // another value too wide), so the next one is tried, and with none left the
+            // narrow run's report stands
+            let tried = log.steps.pop().expect("a widening led to this run");
+            if let Some((&to, rest)) = n.rest.split_first() {
+                let step = widen::Step { to, ..tried };
+                eprintln!("warpspec: {}", step.describe());
+                opts.generator = to.apply(&n.flags);
+                log.steps.push(step);
+                narrow = Some(Narrow {
+                    rest: rest.to_vec(),
+                    ..n
+                });
+                continue;
+            }
+            let first = why.lines().next().unwrap_or_default().to_string();
+            opts.generator = n.flags;
+            (draft, verdict, alias) = (n.draft, n.verdict, n.alias);
+            log.cause = n.cause;
+            log.refused = Some(format!("the wider layout does not generate: {first}"));
+        } else {
+            log.cause = widen::Cause::of(&verdict, &draft.overflow_sites, draft.level_overflow);
+            if let Some(cause) = log.cause.clone() {
+                match next_room(&opts, &draft, &log, &cause) {
+                    Ok(choices) => {
+                        let (&to, rest) = choices.split_first().expect("a wider room");
+                        let step = widen::Step {
+                            cause,
+                            action: overflow_action(&verdict),
+                            from: widen::Room::of(&opts.generator),
+                            to,
+                        };
+                        // stderr either way, as the rerun changes what the report describes
+                        eprintln!("warpspec: {}", step.describe());
+                        let flags = opts.generator.clone();
+                        opts.generator = to.apply(&flags);
+                        log.steps.push(step);
+                        narrow = Some(Narrow {
+                            draft,
+                            verdict,
+                            alias,
+                            flags,
+                            cause: log.cause.clone(),
+                            rest: rest.to_vec(),
+                        });
+                        continue;
+                    }
+                    Err(why) => log.refused = why,
                 }
-                Err(why) => log.refused = why,
             }
         }
         // every backend's trace is in the draft by now, so one pass aliases them all
@@ -273,6 +312,17 @@ pub fn run(mut opts: CheckOptions) -> Report {
     }
 }
 
+/// The last run that stopped on an overflow, kept while the wider layouts tried after it
+/// fail to generate: its report, the flags it ran under, and the rooms left to try
+struct Narrow {
+    draft: Draft,
+    verdict: Verdict,
+    alias: Option<AliasRun>,
+    flags: GenFlags,
+    cause: Option<widen::Cause>,
+    rest: Vec<widen::Room>,
+}
+
 /// The action an overflow in Next names, when its trace names one
 fn overflow_action(verdict: &Verdict) -> Option<String> {
     match verdict {
@@ -283,15 +333,15 @@ fn overflow_action(verdict: &Verdict) -> Option<String> {
     }
 }
 
-/// The room the next run of the check gets for an overflow at `cause`; `Err(None)` when
-/// auto-widening is off, else `Err` says why no wider layout is tried
+/// The rooms the next run of the check may get for an overflow at `cause`, in the order
+/// they are tried; `Err(None)` when auto-widening is off, else `Err` says why no wider layout
+/// is tried
 fn next_room(
     opts: &CheckOptions,
     draft: &Draft,
-    verdict: &Verdict,
     log: &widen::Log,
     cause: &widen::Cause,
-) -> Result<widen::Room, Option<String>> {
+) -> Result<Vec<widen::Room>, Option<String>> {
     // an error TLC raises, or a value of a kind the encoding lacks, is no layout's to hold
     let fixed = matches!(cause, widen::Cause::EvalError)
         || matches!(cause, widen::Cause::Site(s) if s.kind == widen::SiteKind::Value);
@@ -301,18 +351,6 @@ fn next_room(
     if opts.checkpoint.is_some() {
         return Err(Some(
             "a checkpoint holds states of one layout, so --checkpoint and --recover never widen it; pass a larger --int-bits or --seq-words from the start".into(),
-        ));
-    }
-    // a rerun would search again for what this one reported, and a spec that outgrows each
-    // layout would rerun ever larger searches before it reported anything
-    if let Verdict::Violations { found, .. } = verdict
-        && found
-            .all()
-            .iter()
-            .any(|f| f.failure != Failure::EncodingOverflow(None))
-    {
-        return Err(Some(
-            "--continue had found violations already; pass a larger --int-bits or --seq-words to search past the overflow".into(),
         ));
     }
     if draft.effects {
@@ -335,7 +373,9 @@ fn next_room(
             cause.describe()
         )));
     }
-    widen::Room::of(&opts.generator).widen(cause).map_err(Some)
+    widen::Room::of(&opts.generator)
+        .choices(cause)
+        .map_err(Some)
 }
 
 /// Runs the check into `report`, setting `alias` when the cfg names an ALIAS its traces are
@@ -728,6 +768,14 @@ fn run_into(
         }
     };
     let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
+    // the runner names an overflow beside the invariant a level failed, whose successor may
+    // fail an invariant TLC checks first
+    report.level_overflow = level_failures(&output.stderr).iter().any(|v| {
+        matches!(
+            v,
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
+        )
+    });
     if opts.continue_search {
         continued(report, opts, &mut parsed.verdict);
     }
