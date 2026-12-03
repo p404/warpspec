@@ -1558,6 +1558,8 @@ fn new_gen<'a>(
         depth: Default::default(),
         rec_cache: Default::default(),
         ibounds: Default::default(),
+        card_bounds: Default::default(),
+        intervals: Default::default(),
         state_reads: Default::default(),
         cont: Default::default(),
         cdot,
@@ -1718,6 +1720,14 @@ fn compile_staged(
                         ));
                         found = Some(t);
                     }
+                    Err(_)
+                        if let Some(t) = bounded_rec_subset(&g, &inv_conj, v, &s).map_err(e)? =>
+                    {
+                        notes.push(format!(
+                            "{v}: SUBSET of a record set bounded by its members' integer fields in an invariant"
+                        ));
+                        found = Some(t);
+                    }
                     Err(m)
                         if matches!(&s, CV::Sym(x) if matches!(**x, cv::Sym::Cup(_) | cv::Sym::Diff(..)))
                             || m.contains("has no encoding of its own") =>
@@ -1734,6 +1744,11 @@ fn compile_staged(
             // the invariant claims the type, so a value outside it violates that invariant
             Some(mut t) => {
                 t.claimed(v);
+                if typed_by_key(&g, &inv_conj, v, &mut t) {
+                    notes.push(format!(
+                        "{v}: the value at a key narrowed by an invariant's `{v}[k] \\in S` or `{v}[k] \\subseteq S`"
+                    ));
+                }
                 t
             }
             None => {
@@ -1759,8 +1774,13 @@ fn compile_staged(
                     stay: args.int_leaves.clone(),
                     made: BTreeSet::new(),
                 };
-                let t = Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                let mut t = Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
                 promoted.extend(promote.made);
+                if typed_by_key(&g, &inv_conj, v, &mut t) {
+                    notes.push(format!(
+                        "{v}: the value at a key typed by an invariant's `{v}[k] \\in S` or `{v}[k] \\subseteq S`"
+                    ));
+                }
                 notes.push(format!(
                     "{v}: type inferred from Init and widened from Next ({})",
                     describe(&t)
@@ -3071,34 +3091,9 @@ fn bounded_seq_subset<'a>(
         if set != v || stage::lookup(env, v).is_some() {
             continue;
         }
-        let Ast::Bin(op, l, r) = &**body else {
-            continue;
-        };
         let is_len = |a: &Ast| matches!(a, Ast::Apply(n, xs) if n == "Len" && matches!(xs.as_slice(), [Ast::Ident(y)] if y == x));
-        let (op, k) = match (is_len(l), is_len(r)) {
-            (true, false) => (*op, &**r),
-            (false, true) => (
-                match *op {
-                    "<" => ">",
-                    ">" => "<",
-                    "<=" | "=<" | "\\leq" => ">=",
-                    ">=" | "\\geq" => "<=",
-                    o => o,
-                },
-                &**l,
-            ),
-            _ => continue,
-        };
-        let Ok(V::C(CV::Int(k))) = g.ev(&mut Cx::default(), env, k) else {
+        let Some((l2, h2)) = int_bound(g, env, body, is_len) else {
             continue;
-        };
-        let (l2, h2) = match op {
-            "<" => (None, Some(k - 1)),
-            "<=" | "=<" | "\\leq" => (None, Some(k)),
-            ">" => (Some(k + 1), None),
-            ">=" | "\\geq" => (Some(k), None),
-            "=" => (Some(k), Some(k)),
-            _ => continue,
         };
         lo = lo.max(l2.unwrap_or(0));
         hi = match (hi, h2) {
@@ -3142,6 +3137,169 @@ fn bounded_seq_subset<'a>(
             .collect();
     }
     Ty::of_set(&CV::Sym(Box::new(cv::Sym::Subset(CV::set(all))))).map(Some)
+}
+
+/// Types the value at each key of `v`, whose type `t` Init's functions on one domain gave, by
+/// invariant conjuncts `v[k] \in S`, such as the ones `\A x \in D : v[x] \in S` unrolls to:
+/// that value is in S in every explored state, as `v \in [D -> S]` would claim, while the
+/// domain stays the one Init gave, so a step that changes it still stops the run as an
+/// overflow. Whether any key was typed
+fn typed_by_key<'a>(g: &Gen<'a>, inv_conj: &[(&'a Ast, Env<'a>)], v: &str, t: &mut Ty) -> bool {
+    let Ty::Fun(kv) = t else { return false };
+    let mut typed = false;
+    for (a, env) in inv_conj {
+        let Ast::Bin(op @ ("\\in" | "\\subseteq"), l, r) = a else {
+            continue;
+        };
+        let Ast::App(f, args) = &**l else { continue };
+        let ([k], Ast::Ident(n)) = (args.as_slice(), &**f) else {
+            continue;
+        };
+        if n != v || stage::lookup(env, v).is_some() {
+            continue;
+        }
+        let mut cx = Cx::default();
+        let (Ok(V::C(k)), Ok(V::C(s))) = (g.ev(&mut cx, env, k), g.ev(&mut cx, env, r)) else {
+            continue;
+        };
+        let s = match *op {
+            "\\subseteq" => CV::Sym(Box::new(cv::Sym::Subset(s))),
+            _ => s,
+        };
+        // a set with no encoding of its own leaves the value to Init and Next, as for `v \in S`
+        let (Some((_, kt)), Ok(mut st)) = (kv.iter_mut().find(|(d, _)| *d == k), Ty::of_set(&s))
+        else {
+            continue;
+        };
+        st.claimed(&format!("{v}[{k}]"));
+        *kt = st;
+        typed = true;
+    }
+    typed
+}
+
+/// The bounds comparison `a` gives the term `is_t` picks out, `t op k` or `k op t` with `k` a
+/// constant integer: a lower bound, an upper bound, or both
+fn int_bound<'a>(
+    g: &Gen<'a>,
+    env: &Env<'a>,
+    a: &'a Ast,
+    is_t: impl Fn(&Ast) -> bool,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let Ast::Bin(op, l, r) = a else { return None };
+    let (op, k) = match (is_t(l), is_t(r)) {
+        (true, false) => (*op, &**r),
+        (false, true) => (
+            match *op {
+                "<" => ">",
+                ">" => "<",
+                "<=" | "=<" | "\\leq" => ">=",
+                ">=" | "\\geq" => "<=",
+                o => o,
+            },
+            &**l,
+        ),
+        _ => return None,
+    };
+    let Ok(V::C(CV::Int(k))) = g.ev(&mut Cx::default(), env, k) else {
+        return None;
+    };
+    Some(match op {
+        "<" => (None, Some(k - 1)),
+        "<=" | "=<" | "\\leq" => (None, Some(k)),
+        ">" => (Some(k + 1), None),
+        ">=" | "\\geq" => (Some(k), None),
+        "=" => (Some(k), Some(k)),
+        _ => return None,
+    })
+}
+
+/// The type of `v \in SUBSET [f1 : S1, ...]` with some `Si` Int or Nat, when invariant
+/// conjuncts `\A x \in v : lo <= x.fi /\ x.fi <= hi` bound each such field: a bitset over the
+/// records whose fields lie in those bounds. A member outside them cannot be encoded and stops
+/// the run, as for any bound an invariant gives
+fn bounded_rec_subset<'a>(
+    g: &Gen<'a>,
+    inv_conj: &[(&'a Ast, Env<'a>)],
+    v: &str,
+    s: &CV,
+) -> std::result::Result<Option<Ty>, String> {
+    let CV::Sym(sub) = s else { return Ok(None) };
+    let cv::Sym::Subset(CV::Sym(rs)) = &**sub else {
+        return Ok(None);
+    };
+    let cv::Sym::RecSet(fields) = &**rs else {
+        return Ok(None);
+    };
+    // each unbounded integer field with the bounds found for it so far
+    let mut bounds: BTreeMap<&str, (Option<i64>, Option<i64>)> = BTreeMap::new();
+    for (f, set) in fields {
+        match set {
+            CV::Sym(x) if matches!(**x, cv::Sym::Int) => {
+                bounds.insert(f, (None, None));
+            }
+            CV::Sym(x) if matches!(**x, cv::Sym::Nat) => {
+                bounds.insert(f, (Some(0), None));
+            }
+            _ => {}
+        }
+    }
+    if bounds.is_empty() {
+        return Ok(None);
+    }
+    for (a, env) in inv_conj {
+        let Ast::Quant(true, qb, body) = a else {
+            continue;
+        };
+        let [b] = qb.as_slice() else { continue };
+        let ([x], false, Ast::Ident(set)) = (b.names.as_slice(), b.tuple, &b.set) else {
+            continue;
+        };
+        if set != v || stage::lookup(env, v).is_some() {
+            continue;
+        }
+        let atoms: Vec<&Ast> = match &**body {
+            Ast::And(xs) => xs.iter().collect(),
+            e => vec![e],
+        };
+        for atom in atoms {
+            for (f, (lo, hi)) in bounds.iter_mut() {
+                let is_field = |a: &Ast| matches!(a, Ast::Field(r, n) if n == f && matches!(&**r, Ast::Ident(y) if y == x));
+                let Some((l2, h2)) = int_bound(g, env, atom, is_field) else {
+                    continue;
+                };
+                *lo = match (*lo, l2) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                *hi = match (*hi, h2) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+        }
+    }
+    let mut listed = Vec::new();
+    for (f, set) in fields {
+        listed.push((
+            f.clone(),
+            match bounds.get(f.as_str()) {
+                None => set.clone(),
+                Some((Some(lo), Some(hi))) => {
+                    if hi - lo >= ty::MAX_SET_BITS as i64 {
+                        return Err(format!(
+                            "{v}: its members' field {f} spans {lo}..{hi}, past the {} values a bitset can hold",
+                            ty::MAX_SET_BITS
+                        ));
+                    }
+                    CV::set((*lo..=*hi).map(CV::Int).collect())
+                }
+                Some(_) => return Ok(None),
+            },
+        ));
+    }
+    let base = CV::Sym(Box::new(cv::Sym::RecSet(listed)));
+    Ty::of_set(&CV::Sym(Box::new(cv::Sym::Subset(base)))).map(Some)
 }
 
 /// The name `Ty::claimed` gives the leaf at `path`
