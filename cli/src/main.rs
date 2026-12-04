@@ -149,6 +149,11 @@ struct GeneratorFlags {
     /// for --gpu on NVIDIA; Metal checks them on the GPU)
     #[arg(long)]
     skip_liveness: bool,
+    /// Refuse host environment and file I/O operators (`IOEnv`, `JsonSerialize`,
+    /// `ndJsonSerialize`, `JsonDeserialize`, `ndJsonDeserialize`, `CSVWrite`; also
+    /// `WARPSPEC_NO_IO=1`)
+    #[arg(long)]
+    no_io: bool,
 }
 
 #[derive(Args)]
@@ -421,6 +426,7 @@ fn main() -> ExitCode {
                 libs: args.generator.libs,
                 int_bits: args.generator.int_bits,
                 skip_liveness: args.generator.skip_liveness,
+                no_io: args.generator.no_io || generator::no_io_env(),
                 all_init: false,
                 no_effects: false,
                 io_replay: None,
@@ -582,6 +588,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             libs: args.generator.libs,
             int_bits: args.generator.int_bits,
             skip_liveness: args.generator.skip_liveness,
+            no_io: args.generator.no_io || generator::no_io_env(),
             all_init: false,
             no_effects: false,
             io_replay: None,
@@ -620,6 +627,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 libs: args.generator.libs,
                 int_bits: args.generator.int_bits,
                 skip_liveness: args.generator.skip_liveness,
+                no_io: args.generator.no_io || generator::no_io_env(),
                 all_init: true,
                 no_effects: false,
                 io_replay: None,

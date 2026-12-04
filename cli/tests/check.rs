@@ -8436,3 +8436,112 @@ fn soundness_regressions_match_tlc() {
         "{v}"
     );
 }
+
+/// `--no-io` / `WARPSPEC_NO_IO=1` blocks host I/O operators with exit 1, and speculative CPU
+/// generation in auto-backend mode never commits duplicate writes when an ASSUME fails
+#[test]
+fn no_io_blocks_host_io_and_speculative_gen_writes_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let write = |name: &str, text: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, text).expect("write spec");
+        p
+    };
+
+    let io_tla = write(
+        "IoProbe.tla",
+        "---- MODULE IoProbe ----\nEXTENDS Json\nVARIABLE x\n\
+         ASSUME JsonSerialize(\"should_not_exist.json\", <<1, 2>>)\n\
+         Init == x = 0\nNext == x' = x\n====\n",
+    );
+    write(
+        "IoProbe.cfg",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+
+    let out = warpspec(&[
+        "check",
+        io_tla.to_str().expect("utf-8"),
+        "--cpu",
+        "--no-io",
+        "--json",
+    ])
+    .current_dir(dir.path())
+    .output()
+    .expect("run warpspec --no-io");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Json!JsonSerialize is disabled by --no-io")),
+        "{v}"
+    );
+    assert!(!dir.path().join("should_not_exist.json").exists());
+
+    // WARPSPEC_NO_IO=1 also blocks `warpspec check` and `warpspec tlc`
+    let out = warpspec(&["check", io_tla.to_str().expect("utf-8"), "--cpu", "--json"])
+        .current_dir(dir.path())
+        .env("WARPSPEC_NO_IO", "1")
+        .output()
+        .expect("run warpspec with WARPSPEC_NO_IO=1");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("disabled by --no-io")),
+        "{v}"
+    );
+    assert!(!dir.path().join("should_not_exist.json").exists());
+
+    let tlc_out = warpspec(&["tlc", io_tla.to_str().expect("utf-8")])
+        .current_dir(dir.path())
+        .env("WARPSPEC_NO_IO", "1")
+        .output()
+        .expect("run warpspec tlc with WARPSPEC_NO_IO=1");
+    assert_eq!(tlc_out.status.code(), Some(1));
+    assert!(!dir.path().join("should_not_exist.json").exists());
+
+    // Speculative CPU generation in auto-backend mode (no --cpu / --gpu) must write exactly
+    // once when an ASSUME fails after CSVWrite, whether the probe picks a GPU or CPU
+    let spec_tla = write(
+        "SpeculativeFail.tla",
+        "---- MODULE SpeculativeFail ----\nEXTENDS CSV, TLC\nVARIABLE x\n\
+         ASSUME PrintT(\"before_fail\")\n\
+         ASSUME CSVWrite(\"%1$s\", <<\"row\">>, \"speculative.csv\")\n\
+         ASSUME FALSE\n\
+         Init == x = 0\nNext == x' = x\n====\n",
+    );
+    write(
+        "SpeculativeFail.cfg",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let csv = dir.path().join("speculative.csv");
+    for no_gpu in [false, true] {
+        let _ = std::fs::remove_file(&csv);
+        let mut cmd = warpspec(&["check", spec_tla.to_str().expect("utf-8"), "--json"]);
+        cmd.current_dir(dir.path());
+        if no_gpu {
+            cmd.env("WARPSPEC_NO_GPU", "1");
+        }
+        let out = cmd.output().expect("run auto-backend check");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(10), "no_gpu={no_gpu}: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["\"before_fail\""]),
+            "no_gpu={no_gpu}: {v}"
+        );
+        let lines: Vec<String> = std::fs::read_to_string(&csv)
+            .expect("speculative.csv written")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["\"row\""],
+            "no_gpu={no_gpu}: CSVWrite must append exactly once"
+        );
+    }
+}

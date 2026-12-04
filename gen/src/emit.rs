@@ -1181,15 +1181,147 @@ pub fn slot_of(fp: u64, cap: u64) -> u64 {
     o
 }
 
+/// Copies generated Rust source `src` with comments (`//...`, `/*...*/`) and string literals
+/// (`"..."`, `r#"..."#`) blanked out so a token scan never matches spec strings or labels
+fn strip_comments_and_strings(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            while i < n && b[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            out.extend_from_slice(b"  ");
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    out.extend_from_slice(b"  ");
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    out.extend_from_slice(b"  ");
+                    i += 2;
+                } else {
+                    out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        let raw_start = if b[i] == b'r'
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            Some(i + 1)
+        } else if b[i] == b'b'
+            && i + 1 < n
+            && b[i + 1] == b'r'
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < n && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && b[j] == b'"' {
+                j += 1;
+                while i < j {
+                    out.push(b' ');
+                    i += 1;
+                }
+                while i < n {
+                    if b[i] == b'"'
+                        && i + 1 + hashes <= n
+                        && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                    {
+                        out.resize(out.len() + hashes + 1, b' ');
+                        i += hashes + 1;
+                        break;
+                    }
+                    out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Rust character/byte literals (e.g. `'"'`, `'\''`, `b'"'`, `'\u{22}'`), without
+        // confusing lifetime/block labels like `'b:`
+        if b[i] == b'\'' {
+            let end = if i + 1 < n && b[i + 1] == b'\\' {
+                let mut j = i + 2;
+                if j < n {
+                    j += 1;
+                }
+                while j < n && b[j] != b'\'' && b[j] != b'\n' {
+                    j += 1;
+                }
+                (j < n && b[j] == b'\'').then_some(j + 1)
+            } else if i + 1 < n && b[i + 1] != b'\'' && b[i + 1] != b'\n' {
+                // Advance past one UTF-8 scalar value and check for closing `'`
+                let ch_len = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                let close = i + 1 + ch_len;
+                (ch_len > 0 && close < n && b[close] == b'\'').then_some(close + 1)
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                out.resize(out.len() + (end - i), b' ');
+                i = end;
+                continue;
+            }
+        }
+        if b[i] == b'"' {
+            out.push(b' ');
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    out.extend_from_slice(b"  ");
+                    i += 2;
+                } else if b[i] == b'"' {
+                    out.push(b' ');
+                    i += 1;
+                    break;
+                } else {
+                    out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII replacements preserve UTF-8")
+}
+
 /// The sparse-set helpers the model's code `o` calls, one copy per size: `sp_build_K_L` for
 /// each `K` slots built from `L` candidates, `sp_keep_K` for each `K`. They are spelled out
 /// per size rather than over const generics, which the MSL lowering (warpspec-lir) lacks
 fn sparse_helpers(o: &str) -> String {
+    let code = strip_comments_and_strings(o);
+    let bytes = code.as_bytes();
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     // the digits and underscores of each call's suffix, such as "16_20" in sp_build_16_20(
     let sizes = |prefix: &str| -> BTreeSet<String> {
-        o.match_indices(prefix)
+        code.match_indices(prefix)
             .filter_map(|(i, _)| {
-                let rest = &o[i + prefix.len()..];
+                if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+                    return None;
+                }
+                let rest = &code[i + prefix.len()..];
                 let end = rest.find(|c: char| !c.is_ascii_digit() && c != '_')?;
                 (end > 0 && rest[end..].starts_with('(')).then(|| rest[..end].to_string())
             })
@@ -1200,6 +1332,9 @@ fn sparse_helpers(o: &str) -> String {
         let Some((k, l)) = kl.split_once('_') else {
             continue;
         };
+        if !is_digits(k) || !is_digits(l) {
+            continue;
+        }
         out.push_str(
             &SP_BUILD
                 .replace("SP_KL", &kl)
@@ -1208,6 +1343,9 @@ fn sparse_helpers(o: &str) -> String {
         );
     }
     for k in sizes("sp_keep_") {
+        if !is_digits(&k) {
+            continue;
+        }
         out.push_str(&SP_KEEP.replace("SP_K", &k));
     }
     out
@@ -2477,3 +2615,29 @@ pub mod trace {
     }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::sparse_helpers;
+
+    #[test]
+    fn sparse_helpers_handles_char_literals_and_lifetimes() {
+        let src = r##"
+            fn f() {
+                let q = '"';
+                let e = '\'';
+                'b: {
+                    let _ = sp_build_1_2(a, b);
+                    let fake = "sp_build_9_9(x, y)";
+                    let raw = r#"sp_keep_8(z)"#;
+                    // sp_keep_7(z)
+                }
+            }
+        "##;
+        let helpers = sparse_helpers(src);
+        assert!(helpers.contains("fn sp_build_1_2("), "{helpers}");
+        assert!(!helpers.contains("sp_build_9_9"), "{helpers}");
+        assert!(!helpers.contains("sp_keep_8"), "{helpers}");
+        assert!(!helpers.contains("sp_keep_7"), "{helpers}");
+    }
+}

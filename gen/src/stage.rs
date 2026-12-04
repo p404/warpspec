@@ -7858,6 +7858,9 @@ impl<'a> Gen<'a> {
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
                     _ => ("an operator", &[][..]),
                 };
+                if let Some(msg) = self.builtins.no_io_refusal(op) {
+                    return Err(msg);
+                }
                 // a file TLC writes for each state stops the run where it is reached, so a
                 // model that never reaches it, such as an export in the disjunct after an
                 // invariant that holds, still checks

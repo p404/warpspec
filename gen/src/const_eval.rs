@@ -36,6 +36,9 @@ pub struct Config {
     /// Variables `IOEnv` reports differently from this process's environment, which the
     /// caller set for the generator alone (`None` removes one)
     pub env: Vec<(String, Option<String>)>,
+    /// Refuse host environment and file I/O operators (`IOEnv`, `JsonSerialize`,
+    /// `ndJsonSerialize`, `JsonDeserialize`, `ndJsonDeserialize`, `CSVWrite`)
+    pub no_io: bool,
 }
 
 impl Default for Config {
@@ -46,6 +49,7 @@ impl Default for Config {
             io_dir: PathBuf::from("."),
             replay: None,
             env: Vec::new(),
+            no_io: false,
         }
     }
 }
@@ -785,7 +789,30 @@ impl Builtins {
         self.java_op(op, args).map(|r| r.map_err(|m| self.fail(m)))
     }
 
+    /// Returns the policy refusal message when `--no-io` blocks `op`, before evaluating
+    /// arguments or trapping state-dependent calls
+    pub fn no_io_refusal(&self, op: &str) -> Option<String> {
+        if self.config.no_io
+            && matches!(
+                op,
+                "IOUtils!IOEnv"
+                    | "Json!JsonSerialize"
+                    | "Json!ndJsonSerialize"
+                    | "Json!JsonDeserialize"
+                    | "Json!ndJsonDeserialize"
+                    | "CSV!CSVWrite"
+            )
+        {
+            Some(format!("{op} is disabled by --no-io"))
+        } else {
+            None
+        }
+    }
+
     fn java_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
+        if let Some(msg) = self.no_io_refusal(op) {
+            return Some(Err(msg));
+        }
         Some(match (op, args) {
             ("SequencesExt!SetToSeq", [s]) => s.elems().map(CV::Tup),
             ("IOUtils!IOEnv", []) => Ok(self.env()),
