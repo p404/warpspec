@@ -134,6 +134,9 @@ pub struct GenFlags {
     pub init: InitStates,
     /// The Java system properties `warpspec java` was given, which `TLCGet("-D...")` reads
     pub jvm_properties: JvmProperties,
+    /// Refuse host I/O operators (`--no-io`): environment reads, external processes, and
+    /// filesystem reads/writes from CommunityModules (`IOUtils`, `Json`, `CSV`, `CBOR`)
+    pub no_io: bool,
 }
 
 /// Which of the states Init emits a generated model keeps
@@ -724,8 +727,12 @@ fn run(
     if flags.no_assigned_shortcut {
         cmd.arg("--no-assigned-shortcut");
     }
+    if flags.no_io {
+        cmd.arg("--no-io");
+    }
     let record = match effects {
         EffectMode::Perform => None,
+        EffectMode::Record(_) if flags.no_io => None,
         EffectMode::Record(r) => {
             let _ = std::fs::remove_file(r);
             cmd.arg("--io-record").arg(r);
@@ -733,13 +740,17 @@ fn run(
         }
         EffectMode::Skip { replay } => {
             cmd.arg("--no-effects");
-            if let Some(r) = replay {
+            if !flags.no_io
+                && let Some(r) = replay
+            {
                 cmd.arg("--io-replay").arg(r);
             }
             None
         }
     };
-    java_io_args(&mut cmd);
+    if !flags.no_io {
+        java_io_args(&mut cmd);
+    }
     if let Some(g) = gpu {
         cmd.arg("--gpu-eligibility").arg(g);
     }
@@ -983,7 +994,11 @@ impl AfterCheck {
             cmd.arg("--tlc-ints");
         }
         self.flags.jvm_properties.pass(&mut cmd);
-        java_io_args(&mut cmd);
+        if self.flags.no_io {
+            cmd.arg("--no-io");
+        } else {
+            java_io_args(&mut cmd);
+        }
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
         }
@@ -1139,14 +1154,15 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {:?} {:?} {}",
+            "{:?} {:?} {} {} {:?} {:?} {} {}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
             flags.skip_liveness,
             flags.init,
             flags.jvm_properties,
-            flags.no_assigned_shortcut
+            flags.no_assigned_shortcut,
+            flags.no_io
         )
         .as_bytes(),
     );

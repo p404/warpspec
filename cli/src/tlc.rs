@@ -102,6 +102,9 @@ Options:
                       what -postcondition would
 
 warpspec's own options, which TLC does not have:
+  --no-io             refuse host I/O operators (IOUtils environment/process/file ops,
+                      Json/CSV/CBOR file ops), matching plain tla2tools.jar without
+                      CommunityModules host side effects
   --sound-symmetry-liveness
                       under the cfg's SYMMETRY, check temporal PROPERTIES over every state, as
                       `warpspec check` does, instead of over the symmetry-reduced graph as TLC
@@ -246,6 +249,8 @@ pub struct Invocation {
     /// Directories searched after the spec's own, which `warpspec java` takes from the
     /// command line TLC would read them from (`-DTLA-Library`, the classpath)
     pub libs: Vec<PathBuf>,
+    /// `--no-io`, warpspec's own: refuse host I/O operators from CommunityModules
+    pub no_io: bool,
     /// `--sound-symmetry-liveness`, warpspec's own: check temporal PROPERTIES under a SYMMETRY
     /// over every state rather than over the orbits as TLC does
     pub sound_symmetry_liveness: bool,
@@ -328,6 +333,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
+        no_io: false,
         sound_symmetry_liveness: false,
         jvm_properties: JvmProperties::default(),
     };
@@ -387,6 +393,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-tool" => inv.tool = true,
             "-nowarning" => inv.no_warning = true,
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
+            "--no-io" => inv.no_io = true,
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
             "-difftrace" => inv.trace_output.diff = true,
             "-coverage" => {
@@ -709,6 +716,7 @@ impl Invocation {
                 jvm_properties: self.jvm_properties.clone(),
                 // TLC takes its shortcut through assigned conjuncts only where it warns
                 no_assigned_shortcut: self.no_warning,
+                no_io: self.no_io,
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -2616,6 +2624,28 @@ mod tests {
             format!(
                 "Finished computing initial states: 1 state generated, with 0 of them distinct at {ts}."
             )
+        );
+    }
+
+    #[test]
+    fn parses_no_io_flag() {
+        let args: Vec<OsString> = ["--no-io", "Spec.tla"].iter().map(OsString::from).collect();
+        let inv = parse(&args).expect("parse --no-io");
+        assert!(inv.no_io);
+        assert!(
+            inv.check_options(CpuBackendChoice::Auto, SystemTime::UNIX_EPOCH)
+                .generator
+                .no_io
+        );
+
+        let default_args: Vec<OsString> = ["Spec.tla"].iter().map(OsString::from).collect();
+        let default_inv = parse(&default_args).expect("parse without --no-io");
+        assert!(!default_inv.no_io);
+        assert!(
+            !default_inv
+                .check_options(CpuBackendChoice::Auto, SystemTime::UNIX_EPOCH)
+                .generator
+                .no_io
         );
     }
 }

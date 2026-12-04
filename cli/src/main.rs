@@ -320,6 +320,12 @@ struct GeneratorFlags {
     /// them on the GPU)
     #[arg(long)]
     skip_liveness: bool,
+    /// Disable host I/O operators (`IOUtils` environment/process/file ops, `Json` file ops,
+    /// `CSV` file ops, and `CBOR` file ops) so untrusted specs cannot read environment
+    /// variables, access the filesystem, or spawn processes; pure CommunityModules operators
+    /// and `TLC!Print`/`PrintT` stay enabled
+    #[arg(long)]
+    no_io: bool,
 }
 
 impl GeneratorFlags {
@@ -704,6 +710,7 @@ fn main() -> ExitCode {
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
                 no_assigned_shortcut: false,
+                no_io: args.generator.no_io,
             };
             match check::gen_only(
                 &args.spec,
@@ -1015,6 +1022,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             // `-D` properties come only from a `java` command line (`warpspec java`)
             jvm_properties: generator::JvmProperties::default(),
             no_assigned_shortcut: false,
+            no_io: args.generator.no_io,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -1063,6 +1071,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
                 no_assigned_shortcut: false,
+                no_io: args.generator.no_io,
             },
             cache_dir: args.cache_dir,
             cache_max: args.cache_max,
