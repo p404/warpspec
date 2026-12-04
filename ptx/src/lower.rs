@@ -1303,6 +1303,8 @@ impl<'m> Tr<'_, 'm> {
                 self.sink_call(s)?;
                 Ok(Val::Unit)
             }
+            // TLC's registers and prints live on the host, which a kernel cannot reach
+            ExprKind::Host(..) => Err("a call to TLC's runtime, which runs on the CPU only".into()),
             ExprKind::Select(c, a, b) => {
                 let cv = self.eval_scalar(c)?;
                 if safe(a) && safe(b) {
@@ -1717,7 +1719,8 @@ impl<'m> Tr<'_, 'm> {
             Intrinsic::Abs
             | Intrinsic::CountOnes
             | Intrinsic::TrailingZeros
-            | Intrinsic::LeadingZeros => 1,
+            | Intrinsic::LeadingZeros
+            | Intrinsic::ReverseBits => 1,
             _ => 2,
         };
         if args.len() != arity {
@@ -1758,6 +1761,17 @@ impl<'m> Tr<'_, 'm> {
                 let r = self.b.selp(t, nx, x, neg);
                 // the absolute value of MIN wraps back to MIN
                 self.normalize(i, r)
+            }
+            Intrinsic::ReverseBits => {
+                let bits = i.bits();
+                let r = self.b.op1(Op1::Brev, It::of(bits == 64, false), x);
+                if bits < 32 {
+                    // a narrow value's own bits end up at the top of its 32-bit register
+                    let low = self.b.op2(Op2::Shr, It::U32, r, u64::from(32 - bits));
+                    self.normalize(i, low)
+                } else {
+                    r
+                }
             }
             Intrinsic::CountOnes | Intrinsic::TrailingZeros | Intrinsic::LeadingZeros => {
                 let bits = i.bits();
@@ -1820,6 +1834,7 @@ impl<'m> Tr<'_, 'm> {
             Intrinsic::CountOnes => Val::S(wide::popc(b, x)),
             Intrinsic::LeadingZeros => Val::S(wide::clz(b, x)),
             Intrinsic::TrailingZeros => Val::S(wide::ctz(b, x)),
+            Intrinsic::ReverseBits => Val::W(wide::brev(b, x)),
         })
     }
 
@@ -1892,6 +1907,12 @@ impl<'m> Tr<'_, 'm> {
     fn sink_call(&mut self, s: &'m SinkCall) -> R<()> {
         let sink = self.sink.ok_or("a sink call from a function without one")?;
         match s {
+            // emit refuses a model that checks pruned states first
+            SinkCall::Pruned(_) => {
+                return Err(
+                    "a check on a pruned state, which the PTX lowering does not make".into(),
+                );
+            }
             SinkCall::Generated => {
                 self.b.push(Inst::Op2 {
                     op: Op2::Add,

@@ -321,6 +321,128 @@ pub enum Intrinsic {
     CountOnes,
     TrailingZeros,
     LeadingZeros,
+    /// The bits in reverse order, of the argument's type (64 or 32 bits)
+    ReverseBits,
+}
+
+/// A call of the checker's runtime, which a model running TLC's `TLCGet`, `TLCSet`, `Print`
+/// or `PrintT` makes as the search runs (`rt::name(..)` in the generated model,
+/// host/src/rt.rs); only the CPU backends provide it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostFn {
+    /// `level() -> i64`: the TLC level of the state being expanded
+    Level,
+    /// `reg_has(fx: u64, i: i64) -> bool`: whether register `i` is set, read once per expansion for a nonzero `fx`
+    RegHas,
+    /// `reg_get(fx: u64, i: i64) -> i64`
+    RegGet,
+    /// `reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64`
+    RegSet,
+    /// `pr_begin(on: bool, fx: u64) -> u64`: starts a print, returning its token
+    PrBegin,
+    /// `pr_text(tok: u64, on: bool, word: u64, n: u32) -> u64`: the first `n` bytes of `word`,
+    /// little-endian
+    PrText,
+    /// `pr_int(tok: u64, on: bool, v: i64) -> u64`
+    PrInt,
+    /// `pr_next(tok: u64, on: bool) -> u64`: between `Print`'s two values
+    PrNext,
+    /// `pr_end(tok: u64, on: bool) -> u64`: prints the line
+    PrEnd,
+    /// `expand_begin() -> u64`: `successors` starts expanding a state
+    ExpandBegin,
+    /// `visit_int(v: i64)`: a trace decoder's integer ([`PrunedTrace`]); not the runtime's, so
+    /// not in [`HostFn::ALL`], and only the interpreter answers it
+    VisitInt,
+    /// `visit_bool(v: bool)`
+    VisitBool,
+    /// `visit_string(s: u32)`: the string at index `s` of [`PrunedTrace::strings`]
+    VisitString,
+    /// `visit_model_value(s: u32)`: the model value named at index `s` of the strings
+    VisitModelValue,
+    /// `visit_open(k: u32)`: starts a compound value, of kind set, sequence, record or
+    /// function (0 to 3)
+    VisitOpen,
+    /// `visit_field(s: u32)`: names the record field, at index `s` of the strings, whose
+    /// value follows
+    VisitField,
+    /// `visit_close()`: ends the innermost compound value
+    VisitClose,
+}
+
+impl HostFn {
+    pub const ALL: [HostFn; 10] = [
+        HostFn::Level,
+        HostFn::RegHas,
+        HostFn::RegGet,
+        HostFn::RegSet,
+        HostFn::PrBegin,
+        HostFn::PrText,
+        HostFn::PrInt,
+        HostFn::PrNext,
+        HostFn::PrEnd,
+        HostFn::ExpandBegin,
+    ];
+
+    /// Its name in the generated model, after `rt::`
+    pub fn name(self) -> &'static str {
+        match self {
+            HostFn::Level => "level",
+            HostFn::RegHas => "reg_has",
+            HostFn::RegGet => "reg_get",
+            HostFn::RegSet => "reg_set",
+            HostFn::PrBegin => "pr_begin",
+            HostFn::PrText => "pr_text",
+            HostFn::PrInt => "pr_int",
+            HostFn::PrNext => "pr_next",
+            HostFn::PrEnd => "pr_end",
+            HostFn::ExpandBegin => "expand_begin",
+            HostFn::VisitInt => "visit_int",
+            HostFn::VisitBool => "visit_bool",
+            HostFn::VisitString => "visit_string",
+            HostFn::VisitModelValue => "visit_model_value",
+            HostFn::VisitOpen => "visit_open",
+            HostFn::VisitField => "visit_field",
+            HostFn::VisitClose => "visit_close",
+        }
+    }
+
+    /// Whether it is a trace decoder's visitor call rather than the checker's runtime
+    pub fn is_visit(self) -> bool {
+        !HostFn::ALL.contains(&self)
+    }
+
+    pub fn from_name(n: &str) -> Option<HostFn> {
+        HostFn::ALL.into_iter().find(|f| f.name() == n)
+    }
+
+    /// Its parameter types and result type
+    pub fn sig(self) -> (Vec<Ty>, Ty) {
+        let (b, i, u32_, u) = (
+            Ty::Bool,
+            Ty::Int(Int::I64),
+            Ty::Int(Int::U32),
+            Ty::Int(Int::U64),
+        );
+        match self {
+            HostFn::Level => (vec![], i),
+            HostFn::ExpandBegin => (vec![], u),
+            HostFn::RegHas => (vec![u.clone(), i], b),
+            HostFn::RegGet => (vec![u.clone(), i.clone()], i),
+            HostFn::RegSet => (vec![b, u.clone(), i.clone(), i], u),
+            HostFn::PrBegin => (vec![b, u.clone()], u),
+            HostFn::PrText => (vec![u.clone(), b, u.clone(), u32_], u),
+            HostFn::PrInt => (vec![u.clone(), b, i], u),
+            HostFn::PrNext | HostFn::PrEnd => (vec![u.clone(), b], u),
+            HostFn::VisitInt => (vec![i], Ty::Unit),
+            HostFn::VisitBool => (vec![b], Ty::Unit),
+            HostFn::VisitString
+            | HostFn::VisitModelValue
+            | HostFn::VisitOpen
+            | HostFn::VisitField => (vec![u32_], Ty::Unit),
+            HostFn::VisitClose => (vec![], Ty::Unit),
+        }
+    }
 }
 
 /// A call of the sink
@@ -332,6 +454,9 @@ pub enum SinkCall {
     Overflow,
     /// A successor that satisfies the CONSTRAINT
     Emit(Box<Expr>),
+    /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes
+    /// on it, with this `u32` code; once per generated copy
+    Pruned(Box<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -369,6 +494,8 @@ pub enum ExprKind {
         sink: bool,
     },
     Sink(SinkCall),
+    /// A call of the checker's runtime, its arguments by value
+    Host(HostFn, Vec<Expr>),
     /// `cond ? a : b`
     Select(Box<Expr>, Box<Expr>, Box<Expr>),
     Array(Vec<Expr>),
@@ -390,7 +517,10 @@ impl Expr {
         self.any(&|e| {
             matches!(
                 e.kind,
-                ExprKind::Call { .. } | ExprKind::Sink(_) | ExprKind::Block { .. }
+                ExprKind::Call { .. }
+                    | ExprKind::Sink(_)
+                    | ExprKind::Host(..)
+                    | ExprKind::Block { .. }
             )
         })
     }
@@ -411,12 +541,13 @@ impl Expr {
             | ExprKind::Cast(x)
             | ExprKind::Field(x, _)
             | ExprKind::Fill(x)
-            | ExprKind::Sink(SinkCall::Emit(x)) => x.any(f),
+            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => x.any(f),
             ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => a.any(f) || b.any(f),
             ExprKind::Select(c, a, b) => c.any(f) || a.any(f) || b.any(f),
-            ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-                xs.iter().any(|x| x.any(f))
-            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs) => xs.iter().any(|x| x.any(f)),
             ExprKind::Call { args, .. } => args.iter().any(|a| match a {
                 Arg::Value(x) => x.any(f),
                 Arg::Place(p) => p.any(f),
@@ -476,6 +607,31 @@ pub struct Meta {
     pub inv_overflow: u32,
     /// Whether the cfg has a SYMMETRY
     pub symmetry: bool,
+    /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
+    /// (a `pruned_<k>` function or a nonempty `INIT_PRUNED`). [`crate::lower`] leaves those
+    /// checks out, so [`crate::lower_model`] refuses such a model
+    pub pruned_checks: bool,
+    /// Whether the lowering kept those checks ([`crate::rust::lower_checking_pruned`]): the
+    /// slots' `pruned_<k>`, their [`SinkCall::Pruned`] calls and `init_pruned`
+    #[serde(default)]
+    pub pruned_lowered: bool,
+    /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code
+    /// each as `Sink::pruned` takes it, when the lowering kept the checks
+    #[serde(default)]
+    pub init_pruned: Vec<u32>,
+    /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
+    /// property rather than an invariant, when the lowering kept the checks
+    #[serde(default)]
+    pub pruned_property: u32,
+    /// The code of a pruned successor whose sequence its slot cut short, when the lowering
+    /// kept the checks
+    #[serde(default)]
+    pub pruned_truncated: u32,
+    /// Whether the model calls the checker's runtime ([`HostFn`]), with `rt_start` replaying
+    /// what Init printed and set
+    pub runtime: bool,
+    /// Whether the search must run on one worker, as the model writes TLC's registers
+    pub one_worker: bool,
 }
 
 /// The liveness pass a model's PROPERTIES need, as the generator's `live` module gives it
@@ -556,6 +712,37 @@ pub struct Module {
     /// The liveness pass's atoms, apart from `funcs` so a backend that cannot write them
     /// still writes the safety search
     pub live: Liveness,
+    /// How a counterexample trace prints a state CONSTRAINT or ACTION_CONSTRAINT prunes, for a
+    /// module lowered with those checks ([`Meta::pruned_lowered`]): the decoders, or why they
+    /// are outside the subset, which leaves the search's checks intact
+    pub pruned_trace: Option<Result<PrunedTrace, String>>,
+}
+
+/// One call a trace decoder makes on its value visitor
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisitOp {
+    Int(i64),
+    Bool(bool),
+    String(String),
+    ModelValue(String),
+    /// Starts a compound value of kind set, sequence, record or function (0 to 3)
+    Open(u32),
+    Field(String),
+    Close,
+}
+
+/// The generated `trace` module's decoders of the states CONSTRAINT or ACTION_CONSTRAINT
+/// prunes, which only the interpreter runs: a counterexample prints one such state at most
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrunedTrace {
+    /// `pruned_var(s: &State, k: u32, it: &[u64; FAM], i: usize)` and the universe decoders it
+    /// calls, whose visitor calls are the `Visit*` [`HostFn`]s
+    pub funcs: Vec<Func>,
+    /// The strings the visitor calls name, by index
+    pub strings: Vec<String>,
+    /// `init_pruned_var`: the visitor calls that decode variable `i` of the initial state at
+    /// index `j` of [`Meta::init_pruned`], by `(j, i)`
+    pub init: Vec<((usize, usize), Vec<VisitOp>)>,
 }
 
 impl Module {
@@ -658,14 +845,15 @@ impl Widest {
                 self.expr(l);
                 self.expr(r);
             }
-            ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-                xs.iter().for_each(|x| self.expr(x))
-            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs) => xs.iter().for_each(|x| self.expr(x)),
             ExprKind::Call { args, .. } => args.iter().for_each(|a| match a {
                 Arg::Value(x) => self.expr(x),
                 Arg::Place(p) => self.place(p),
             }),
-            ExprKind::Sink(SinkCall::Emit(x)) => self.expr(x),
+            ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => self.expr(x),
             ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => {}
             ExprKind::Select(c, a, b) => {
                 self.expr(c);

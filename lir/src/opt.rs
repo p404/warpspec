@@ -279,9 +279,10 @@ impl Forward<'_> {
                 self.expr(a);
                 self.expr(b);
             }
-            ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-                xs.iter_mut().for_each(|x| self.expr(x))
-            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs) => xs.iter_mut().for_each(|x| self.expr(x)),
             ExprKind::Call { args, .. } => {
                 for a in args {
                     match a {
@@ -291,7 +292,7 @@ impl Forward<'_> {
                 }
             }
             ExprKind::Sink(s) => {
-                if let SinkCall::Emit(x) = s {
+                if let SinkCall::Emit(x) | SinkCall::Pruned(x) = s {
                     self.expr(x);
                 }
             }
@@ -438,7 +439,10 @@ fn binary(op: BinOp, a: &Expr, b: &Expr, ty: &Ty) -> Option<Expr> {
 /// Whether evaluating `e` can be skipped: it calls nothing, runs no block and cannot panic
 fn droppable(e: &Expr) -> bool {
     !e.any(&|x| match &x.kind {
-        ExprKind::Call { .. } | ExprKind::Sink(_) | ExprKind::Block { .. } => true,
+        // a runtime call prints or reads and sets the registers
+        ExprKind::Call { .. } | ExprKind::Host(..) | ExprKind::Sink(_) | ExprKind::Block { .. } => {
+            true
+        }
         ExprKind::Binary(BinOp::Div | BinOp::Rem, a, d) => !safe_divisor(a, d),
         ExprKind::Intrinsic(Intrinsic::DivEuclid | Intrinsic::RemEuclid, xs) => {
             !matches!(xs.as_slice(), [a, d] if safe_divisor(a, d))
@@ -578,9 +582,10 @@ fn sweep_expr(e: &mut Expr, info: &Info, reads: &[u32]) {
             sweep_expr(a, info, reads);
             sweep_expr(b, info, reads);
         }
-        ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-            xs.iter_mut().for_each(|x| sweep_expr(x, info, reads))
-        }
+        ExprKind::Intrinsic(_, xs)
+        | ExprKind::Array(xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Host(_, xs) => xs.iter_mut().for_each(|x| sweep_expr(x, info, reads)),
         ExprKind::Call { args, .. } => {
             for a in args {
                 if let Arg::Value(x) = a {
@@ -588,7 +593,7 @@ fn sweep_expr(e: &mut Expr, info: &Info, reads: &[u32]) {
                 }
             }
         }
-        ExprKind::Sink(SinkCall::Emit(x)) => sweep_expr(x, info, reads),
+        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => sweep_expr(x, info, reads),
         _ => {}
     }
 }
@@ -689,7 +694,7 @@ fn visit_expr(e: &Expr, v: &mut impl Visit) {
         | ExprKind::Cast(x)
         | ExprKind::Field(x, _)
         | ExprKind::Fill(x)
-        | ExprKind::Sink(SinkCall::Emit(x)) => visit_expr(x, v),
+        | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => visit_expr(x, v),
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
             visit_expr(a, v);
             visit_expr(b, v);
@@ -699,9 +704,10 @@ fn visit_expr(e: &Expr, v: &mut impl Visit) {
             visit_expr(a, v);
             visit_expr(b, v);
         }
-        ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-            xs.iter().for_each(|x| visit_expr(x, v))
-        }
+        ExprKind::Intrinsic(_, xs)
+        | ExprKind::Array(xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Host(_, xs) => xs.iter().for_each(|x| visit_expr(x, v)),
         ExprKind::Call { args, .. } => {
             for a in args {
                 match a {

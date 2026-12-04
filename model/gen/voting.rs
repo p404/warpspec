@@ -66,6 +66,12 @@ pub trait Sink {
     fn emit(&mut self, s: &State);
     /// A value left the range its encoding holds
     fn overflow(&mut self);
+    /// Whether `successors` runs the checks TLC still makes on a successor CONSTRAINT or
+    /// ACTION_CONSTRAINT prunes, and reports their failures to `pruned`
+    const PRUNED: bool;
+    /// A successor CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes on
+    /// it, with the code `pruned` gives; called once for each time the successor is generated
+    fn pruned(&mut self, code: u32);
 }
 
 const BUILT: u32 = 0;
@@ -99,6 +105,19 @@ pub const INIT: [State; 1] = [
 ];
 /// Init's states as TLC counts them generated, before the CONSTRAINT
 pub const INIT_GENERATED: u64 = 1;
+/// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of
+/// `INIT`, once `INIT` is checked
+pub const INIT_ERROR: bool = false;
+/// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
+pub const VIEW: bool = false;
+
+/// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
+/// code each: an `invariants_hold` code, or `PRUNED_PROPERTY` | 1 + an index into `live::INIT`
+pub const INIT_PRUNED: &[u32] = &[];
+
+/// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a
+/// `pruned` check or an `INIT_PRUNED` state
+pub const HAS_PRUNED_CHECKS: bool = false;
 
 /// Bit k of word k / 64 set when slot k's guards over the current state hold
 #[inline(always)]
@@ -1507,6 +1526,17 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
     }
 }
 
+/// The code of the first check TLC still makes that fails on the successor slot `k`
+/// builds from `s`, with its cursor at `it`, when CONSTRAINT or ACTION_CONSTRAINT prunes it:
+/// an `invariants_hold` code, `PRUNED_PROPERTY` | 1 + an index into `live::ACTION`, or
+/// `PRUNED_TRUNCATED`; 0 when every check holds
+#[cfg_attr(warpspec_gpu_pruned_checks, inline(always))]
+pub fn pruned(s: &State, k: u32, it: &[u64]) -> u32 {
+    match k {
+        _ => 0,
+    }
+}
+
 /// Every successor of `s`, one per enabled slot, all emitted from one call site;
 /// returns how many were generated (0 is a deadlock)
 #[inline(always)]
@@ -1533,6 +1563,15 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                         sink.emit(&t);
                     } else if c == OVERFLOW {
                         sink.overflow();
+                    }
+                }
+                if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+                    let code = pruned(s, k, &[]);
+                    // once per generated copy, as TLC checks and reports each
+                    let mut j = r >> 2;
+                    while code != 0 && j > 0 {
+                        j -= 1;
+                        sink.pruned(code);
                     }
                 }
             }
@@ -2567,6 +2606,12 @@ pub const INV_EVAL_ERROR: u32 = 1 << 30;
 /// Set in an `invariants_hold` code when evaluating the invariant gave a value outside the
 /// state encoding
 pub const INV_OVERFLOW: u32 = 1 << 29;
+/// Set in the code of a failed check on a pruned state (`Sink::pruned`, `INIT_PRUNED`) when it
+/// names a PROPERTY conjunct rather than an invariant
+pub const PRUNED_PROPERTY: u32 = 1 << 28;
+/// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
+/// its capacity, so no check can run on it: an encoding overflow
+pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 
 /// The cfg's INVARIANTs in order: 0 when every one holds, else the 1-based index into
 /// `INVARIANT_NAMES` of the first that fails, with `INV_OVERFLOW` or `INV_EVAL_ERROR` set
@@ -2758,6 +2803,202 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
     let v1068: bool = v888 & v1031;
     if !(v1068) {
         return 1;
+    }
+    0
+}
+
+/// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
+/// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
+/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
+/// only as `invariants_hold` runs them, and the runner checks it that way
+pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
+    let v804: u64 = (s[0] >> 0) & 0xf;
+    let v805: u64 = (s[0] >> 4) & 0xf;
+    let v806: u64 = (s[0] >> 8) & 0xf;
+    let v807: u64 = (s[0] >> 12) & 0x3;
+    let v808: i64 = (v807 as i64) + -1;
+    let v809: u64 = (s[0] >> 14) & 0x3;
+    let v810: i64 = (v809 as i64) + -1;
+    let v811: u64 = (s[0] >> 16) & 0x3;
+    let v812: i64 = (v811 as i64) + -1;
+    let v813: bool = (v808 >= -1) & (v808 <= 1);
+    let v814: bool = (v810 >= -1) & (v810 <= 1);
+    let v815: bool = v813 & v814;
+    let v816: bool = (v812 >= -1) & (v812 <= 1);
+    let v817: bool = v815 & v816;
+    let v818: bool = (v804 >> 0) & 1 != 0;
+    let v819: bool = !v818;
+    let v820: bool = (v805 >> 0) & 1 != 0;
+    let v821: bool = !v820;
+    let v822: bool = (v806 >> 0) & 1 != 0;
+    let v823: bool = !v822;
+    let v824: bool = (v804 >> 2) & 1 != 0;
+    let v825: bool = !v824;
+    let v826: bool = 0i64 < v808;
+    let v827: bool = (v804 >> 1) & 1 != 0;
+    let v828: bool = !v827;
+    let v829: bool = v819 & v828;
+    let v830: bool = v826 & v829;
+    let v831: bool = v818 | v830;
+    let v832: bool = 0i64 < v810;
+    let v833: bool = (v805 >> 1) & 1 != 0;
+    let v834: bool = !v833;
+    let v835: bool = v821 & v834;
+    let v836: bool = v832 & v835;
+    let v837: bool = v820 | v836;
+    let v838: bool = v831 & v837;
+    let v840: bool = 0i64 < v812;
+    let v841: bool = (v806 >> 1) & 1 != 0;
+    let v842: bool = !v841;
+    let v843: bool = v823 & v842;
+    let v844: bool = v840 & v843;
+    let v845: bool = v822 | v844;
+    let v846: bool = v831 & v845;
+    let v849: bool = v837 & v845;
+    let v852: bool = v838 | v846;
+    let v853: bool = v852 | v849;
+    let v854: bool = v825 | v853;
+    let v855: bool = (v805 >> 2) & 1 != 0;
+    let v856: bool = !v855;
+    let v857: bool = v856 | v853;
+    let v858: bool = v854 & v857;
+    let v859: bool = (v806 >> 2) & 1 != 0;
+    let v860: bool = !v859;
+    let v861: bool = v860 | v853;
+    let v862: bool = v858 & v861;
+    let v863: bool = (v804 >> 3) & 1 != 0;
+    let v864: bool = !v863;
+    let v865: bool = v827 | v830;
+    let v866: bool = v833 | v836;
+    let v867: bool = v865 & v866;
+    let v869: bool = v841 | v844;
+    let v870: bool = v865 & v869;
+    let v873: bool = v866 & v869;
+    let v876: bool = v867 | v870;
+    let v877: bool = v876 | v873;
+    let v878: bool = v864 | v877;
+    let v879: bool = v862 & v878;
+    let v880: bool = (v805 >> 3) & 1 != 0;
+    let v881: bool = !v880;
+    let v882: bool = v881 | v877;
+    let v883: bool = v879 & v882;
+    let v884: bool = (v806 >> 3) & 1 != 0;
+    let v885: bool = !v884;
+    let v886: bool = v885 | v877;
+    let v887: bool = v883 & v886;
+    let v888: bool = v817 & v887;
+    let v925: bool = v827 & v818;
+    let v926: bool = !v925;
+    let v927: bool = v833 & v818;
+    let v928: bool = !v927;
+    let v929: bool = v926 & v928;
+    let v930: bool = v841 & v818;
+    let v931: bool = !v930;
+    let v932: bool = v929 & v931;
+    let v933: bool = v827 & v820;
+    let v934: bool = !v933;
+    let v935: bool = v932 & v934;
+    let v936: bool = v833 & v820;
+    let v937: bool = !v936;
+    let v938: bool = v935 & v937;
+    let v939: bool = v841 & v820;
+    let v940: bool = !v939;
+    let v941: bool = v938 & v940;
+    let v942: bool = v827 & v822;
+    let v943: bool = !v942;
+    let v944: bool = v941 & v943;
+    let v945: bool = v833 & v822;
+    let v946: bool = !v945;
+    let v947: bool = v944 & v946;
+    let v948: bool = v841 & v822;
+    let v949: bool = !v948;
+    let v950: bool = v947 & v949;
+    let v951: bool = v863 & v824;
+    let v952: bool = !v951;
+    let v953: bool = v950 & v952;
+    let v954: bool = v880 & v824;
+    let v955: bool = !v954;
+    let v956: bool = v953 & v955;
+    let v957: bool = v884 & v824;
+    let v958: bool = !v957;
+    let v959: bool = v956 & v958;
+    let v960: bool = v863 & v855;
+    let v961: bool = !v960;
+    let v962: bool = v959 & v961;
+    let v963: bool = v880 & v855;
+    let v964: bool = !v963;
+    let v965: bool = v962 & v964;
+    let v966: bool = v884 & v855;
+    let v967: bool = !v966;
+    let v968: bool = v965 & v967;
+    let v969: bool = v863 & v859;
+    let v970: bool = !v969;
+    let v971: bool = v968 & v970;
+    let v972: bool = v880 & v859;
+    let v973: bool = !v972;
+    let v974: bool = v971 & v973;
+    let v975: bool = v884 & v859;
+    let v976: bool = !v975;
+    let v977: bool = v974 & v976;
+    let v978: bool = v818 & v827;
+    let v979: bool = !v978;
+    let v980: bool = v977 & v979;
+    let v981: bool = v820 & v827;
+    let v982: bool = !v981;
+    let v983: bool = v980 & v982;
+    let v984: bool = v822 & v827;
+    let v985: bool = !v984;
+    let v986: bool = v983 & v985;
+    let v987: bool = v818 & v833;
+    let v988: bool = !v987;
+    let v989: bool = v986 & v988;
+    let v990: bool = v820 & v833;
+    let v991: bool = !v990;
+    let v992: bool = v989 & v991;
+    let v993: bool = v822 & v833;
+    let v994: bool = !v993;
+    let v995: bool = v992 & v994;
+    let v996: bool = v818 & v841;
+    let v997: bool = !v996;
+    let v998: bool = v995 & v997;
+    let v999: bool = v820 & v841;
+    let v1000: bool = !v999;
+    let v1001: bool = v998 & v1000;
+    let v1002: bool = v822 & v841;
+    let v1003: bool = !v1002;
+    let v1004: bool = v1001 & v1003;
+    let v1005: bool = v824 & v863;
+    let v1006: bool = !v1005;
+    let v1007: bool = v1004 & v1006;
+    let v1008: bool = v855 & v863;
+    let v1009: bool = !v1008;
+    let v1010: bool = v1007 & v1009;
+    let v1011: bool = v859 & v863;
+    let v1012: bool = !v1011;
+    let v1013: bool = v1010 & v1012;
+    let v1014: bool = v824 & v880;
+    let v1015: bool = !v1014;
+    let v1016: bool = v1013 & v1015;
+    let v1017: bool = v855 & v880;
+    let v1018: bool = !v1017;
+    let v1019: bool = v1016 & v1018;
+    let v1020: bool = v859 & v880;
+    let v1021: bool = !v1020;
+    let v1022: bool = v1019 & v1021;
+    let v1023: bool = v824 & v884;
+    let v1024: bool = !v1023;
+    let v1025: bool = v1022 & v1024;
+    let v1026: bool = v855 & v884;
+    let v1027: bool = !v1026;
+    let v1028: bool = v1025 & v1027;
+    let v1029: bool = v859 & v884;
+    let v1030: bool = !v1029;
+    let v1031: bool = v1028 & v1030;
+    let v1068: bool = v888 & v1031;
+    if k == 1 {
+        if !(v1068) {
+            return 1;
+        }
     }
     0
 }
@@ -3032,25 +3273,9 @@ pub mod trace {
         t.finish()
     }
 
-    /// Writes `s` as TLC prints a state, one `/\ name = value` line per variable, or just
-    /// `name = value` for a lone variable
-    pub fn fmt_state<W: Write>(s: &State, w: &mut W) -> fmt::Result {
-        let n = super::VAR_NAMES.len();
-        for i in 0..n {
-            if i > 0 {
-                w.write_str("\n")?;
-            }
-            if n > 1 {
-                w.write_str("/\\ ")?;
-            }
-            write!(w, "{} = ", super::VAR_NAMES[i])?;
-            fmt_var(s, i, w)?;
-        }
-        Ok(())
-    }
-
     /// Every successor of `s` that Next builds and the CONSTRAINT keeps, each with the slot
-    /// that built it (an index into `SLOT_NAMES`), in the order `successors` emits them
+    /// that built it (an index into `SLOT_NAMES`), in the order `successors` emits them and
+    /// as many times
     pub fn successors<F: FnMut(u32, &State)>(s: &State, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
@@ -3067,6 +3292,60 @@ pub mod trace {
             }
             w += 1;
         }
+    }
+
+    /// Every successor of `s` that CONSTRAINT or ACTION_CONSTRAINT prunes and that fails a
+    /// check TLC still makes on it: its slot, the failure's code as `Sink::pruned` takes it and
+    /// the cursor its slot started from, in the order `successors` reaches them
+    pub fn pruned<F: FnMut(u32, u32, &[u64])>(s: &State, mut f: F) {
+        let m = super::enabled(s);
+        let mut w = 0;
+        while w < MASK_WORDS {
+            let mut b = m[w];
+            while b != 0 {
+                let k = (w as u32) * 64 + b.trailing_zeros();
+                b &= b - 1;
+                let mut t = *s;
+                let r = super::build(s, &mut t, k);
+                let code = if r & 3 == super::CONSTRAINED && r >> 2 > 0 { super::pruned(s, k, &[]) } else { 0 };
+                if code != 0 {
+                    f(k, code, &[]);
+                }
+            }
+            w += 1;
+        }
+    }
+
+    /// Decodes variable `i` (an index into `VAR_NAMES`) of the successor slot `k` builds from
+    /// `s` with its cursor at `it`, from the values the slot computes before encoding them, so a
+    /// successor past a CONSTRAINT bound decodes too
+    pub fn pruned_var<V: Visit>(s: &State, k: u32, it: &[u64], i: usize, v: &mut V) {
+        match k {
+
+            _ => {}
+        }
+    }
+
+    /// Decodes variable `i` of the initial state at index `j` of `INIT_PRUNED`
+    pub fn init_pruned_var<V: Visit>(j: usize, i: usize, v: &mut V) {
+        match (j, i) {
+
+            _ => {}
+        }
+    }
+
+    /// Writes `pruned_var` as TLA+ text
+    pub fn fmt_pruned_var<W: Write>(s: &State, k: u32, it: &[u64], i: usize, w: &mut W) -> fmt::Result {
+        let mut t = Text::new(w);
+        pruned_var(s, k, it, i, &mut t);
+        t.finish()
+    }
+
+    /// Writes `init_pruned_var` as TLA+ text
+    pub fn fmt_init_pruned_var<W: Write>(j: usize, i: usize, w: &mut W) -> fmt::Result {
+        let mut t = Text::new(w);
+        init_pruned_var(j, i, &mut t);
+        t.finish()
     }
 
     /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
@@ -3098,7 +3377,6 @@ pub fn slot_of(fp: u64, cap: u64) -> u64 {
 
 /// The liveness pass: atoms over states and steps, the SPECIFICATION's fairness and a tableau
 /// per check; see gen/src/liveness.rs
-#[cfg(not(target_arch = "nvptx64"))]
 pub mod live {
     use super::*;
 
@@ -3114,6 +3392,7 @@ pub mod live {
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
     /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
     /// read are evaluated where `init` is set
+    #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         0
     }
@@ -3122,6 +3401,7 @@ pub mod live {
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
     /// generated
+    #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         0
     }
@@ -3132,6 +3412,8 @@ pub mod live {
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[];
+    /// The step atoms of `ACTION`, in order
+    pub const ACTION_ATOMS: [u32; 0] = [];
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with
     /// a literal `atom << 2 | step << 1 | positive`, and its acceptance sets
     pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[

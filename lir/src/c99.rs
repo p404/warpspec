@@ -5,8 +5,8 @@
 //! host fills in and the helpers), the model's types, constants and functions, all `static`,
 //! then the entry points the host calls over a state's packed words: `ws_successors`,
 //! `ws_invariants_hold`, `ws_fingerprint`, for a generated model `ws_traced_successors` and
-//! `ws_overflow_slot`, and for a model whose liveness atoms lowered `ws_live_state` and
-//! `ws_live_step`
+//! `ws_overflow_slot`, for one without the checker's runtime `ws_invariant_failed`, and for a
+//! model whose liveness atoms lowered `ws_live_state` and `ws_live_step`
 //!
 //! C has none of C++'s references, templates or lambdas, so:
 //! - an array is a struct around a C array (`ws_aK`), which copies, assigns, passes and
@@ -90,6 +90,10 @@ fn emit_text(m: &Module, traced: bool) -> Result<String, Blocker> {
     }
     // the types go first, though writing the code and the trace is what defines them
     out.push('\n');
+    if m.meta.runtime {
+        // the checker's runtime (`ws_runtime`, model_abi.h), which the runner installs
+        out.push_str("static ws_runtime ws_rt;\n");
+    }
     out.push_str(&types.defs);
     out.push_str(&model);
     out.push_str(&trace);
@@ -405,6 +409,12 @@ fn head(types: &mut Types, f: &Func) -> R<String> {
     ))
 }
 
+/// Whether the C code has `ws_invariant_failed`, which checks one invariant alone: a model
+/// without the checker's runtime whose generator wrote `invariant_failed`
+pub(crate) fn invariant_failed(m: &Module) -> bool {
+    !m.meta.runtime && m.func("invariant_failed").is_some()
+}
+
 /// The entry points the host calls, over a state's packed words
 fn entry_points(types: &mut Types, m: &Module) -> R<String> {
     let state = types.name(&state_ty(m))?;
@@ -424,6 +434,15 @@ fn entry_points(types: &mut Types, m: &Module) -> R<String> {
          static WS_UNUSED uint64_t ws_fingerprint(const uint64_t *s) {{\n    return m_fingerprint((const {state} *)s);\n}}\n",
         words = m.meta.words,
     );
+    // under the checker's runtime each invariant's effects run only in `invariants_hold`
+    if invariant_failed(m) {
+        write!(
+            out,
+            "#define WS_INVARIANT_FAILED 1\n\
+             static WS_UNUSED uint32_t ws_invariant_failed(const uint64_t *s, uint32_t k) {{\n    return m_invariant_failed((const {state} *)s, k);\n}}\n"
+        )
+        .unwrap();
+    }
     // the atoms set bits in `out`, which the caller zeroes and sizes to WS_LIVE_SW or
     // WS_LIVE_EW words (one at least), as the Rust model's `live` module does
     if let Liveness::Lowered(l) = &m.live {
@@ -509,15 +528,38 @@ fn traced_successors(types: &mut Types, m: &Module) -> R<String> {
         ),
         None => ("            {\n".to_string(), "", "            }\n".to_string()),
     };
+    // a model that runs TLC's runtime operators builds every slot in order, as its
+    // `successors` does, so a slot's guard reads the registers the slots before it wrote
+    let (take, bits) = if m.meta.runtime {
+        let n = m
+            .consts
+            .iter()
+            .find_map(|c| match (c.name.as_str(), &c.value) {
+                ("SLOTS", ConstVal::Int(v)) => Some(*v),
+                _ => None,
+            })
+            .ok_or("the model has no SLOTS")?;
+        (
+            String::new(),
+            format!(
+                "w * 64u + 64u <= {n}u ? ~0ull : (w * 64u >= {n}u ? 0ull : (1ull << ({n}u - w * 64u)) - 1ull)"
+            ),
+        )
+    } else {
+        (
+            format!("\x20   {mask} m = m_enabled(st);\n"),
+            "m.v[w]".to_string(),
+        )
+    };
     // the walk over each enabled slot's builds, running `on` with `r`, the status, and `t`
     let walk = |head: &str, on: &str, tail: &str| {
         format!(
             "{head} {{\n\
              \x20   const {state} *st = (const {state} *)s;\n\
-             \x20   {mask} m = m_enabled(st);\n\
+             {take}\
              \x20   uint32_t w;\n\
              \x20   for (w = 0; w < {mask_words}u; w++) {{\n\
-             \x20       uint64_t b = m.v[w];\n\
+             \x20       uint64_t b = {bits};\n\
              \x20       while (b != 0) {{\n\
              \x20           uint32_t k = w * 64u + ws_trailing_zeros_u64(b);\n\
              \x20           b &= b - 1;\n\
@@ -647,9 +689,10 @@ impl Facts {
                 self.expr(a);
                 self.expr(b);
             }
-            ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-                xs.iter().for_each(|x| self.expr(x))
-            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs) => xs.iter().for_each(|x| self.expr(x)),
             ExprKind::Call { args, .. } => {
                 for a in args {
                     match a {
@@ -912,7 +955,9 @@ impl<'a> FnEmitter<'a> {
             Stmt::Expr(e) => {
                 let c = self.expr(e)?;
                 match &e.kind {
-                    ExprKind::Call { .. } | ExprKind::Sink(_) => self.line(&format!("{c};")),
+                    ExprKind::Call { .. } | ExprKind::Sink(_) | ExprKind::Host(..) => {
+                        self.line(&format!("{c};"))
+                    }
                     _ if e.ty == Ty::Unit => {}
                     _ => self.line(&format!("(void){};", paren(&c))),
                 }
@@ -1113,11 +1158,31 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ExprKind::Call { func, args, sink } => self.call(func, args, *sink)?,
+            ExprKind::Host(f, args) => {
+                if f.is_visit() {
+                    return Err(format!(
+                        "{}: a trace decoder's call, which the C lowering does not write",
+                        f.name()
+                    ));
+                }
+                // the generator passes the runtime temps and literals, which call nothing
+                if args.iter().any(Expr::has_call) {
+                    return Err(format!("rt::{}: an argument that calls", f.name()));
+                }
+                let cs = args.iter().map(|a| self.expr(a)).collect::<R<Vec<_>>>()?;
+                format!("ws_rt.{}({})", f.name(), cs.join(", "))
+            }
             ExprKind::Sink(s) => {
                 if !self.f.sink {
                     return Err("a sink call from a function without one".into());
                 }
                 match s {
+                    // lower_model refuses a model that checks pruned states first
+                    SinkCall::Pruned(_) => {
+                        return Err(
+                            "a check on a pruned state, which this backend does not make".into(),
+                        );
+                    }
                     SinkCall::Generated => format!("ws_sink_generated({SINK})"),
                     SinkCall::Overflow => format!("ws_sink_overflow({SINK})"),
                     SinkCall::Emit(x) => {
@@ -1375,7 +1440,8 @@ impl<'a> FnEmitter<'a> {
             Intrinsic::Abs
             | Intrinsic::CountOnes
             | Intrinsic::TrailingZeros
-            | Intrinsic::LeadingZeros => 1,
+            | Intrinsic::LeadingZeros
+            | Intrinsic::ReverseBits => 1,
             _ => 2,
         };
         if args.len() != arity {
@@ -1399,6 +1465,7 @@ impl<'a> FnEmitter<'a> {
             Intrinsic::CountOnes => "count_ones",
             Intrinsic::TrailingZeros => "trailing_zeros",
             Intrinsic::LeadingZeros => "leading_zeros",
+            Intrinsic::ReverseBits => "reverse_bits",
             Intrinsic::WrappingShl | Intrinsic::WrappingShr => unreachable!("handled above"),
         };
         Ok(format!("ws_{h}_{}({})", sfx(i), cs.join(", ")))

@@ -25,7 +25,7 @@ The generator was written without looking at PaxosCommit. On RM = 3, GPU search 
 
 ### Apple silicon (Metal)
 
-On an Apple M4 Pro Mac mini, the Metal backend searches the same generated models, lowered to MSL and compiled in-process (0.05 to 0.3 s, against 1.4 to 2.9 s of `rustc` for the CPU runner). Times are medians of 7 runs of search time, except PaxosCommit RM = 3 (median search of repeated runs with `--slots 2^31 --frontier 160000000`). The CPU column is the generated CPU checker on the same Mac with 14 threads. Every row matches TLC's distinct, generated and depth exactly.
+On an Apple M4 Pro Mac mini, the Metal backend searches the same generated models, lowered to MSL and compiled in-process (0.05 to 0.3 s, against 1.4 to 2.9 s of `rustc` for the rustc CPU runner, which `--cpu-backend rustc` selects; the default CPU backend, the Cranelift JIT, compiles in-process too). Times are medians of 7 runs of search time, except PaxosCommit RM = 3 (median search of repeated runs with `--slots 2^31 --frontier 160000000`). The CPU column is the rustc-built CPU checker on the same Mac with 14 threads. Every row matches TLC's distinct, generated and depth exactly.
 
 | Model | Distinct states | Generated | Depth | CPU (M4 Pro) | Metal (M4 Pro) |
 |---|---:|---:|---:|---:|---:|
@@ -79,9 +79,9 @@ Of 86 tlaplus/Examples configurations with liveness properties, 66 match TLC on 
 | **Generated** | **160** |
 | Refused at generation | 31 |
 
-`cargo xtask verify sweep-check` generates each model with its liveness properties enabled and checks them on the CPU, falling back to `--skip-liveness` only for models whose temporal properties the generator refuses. A row whose verdict differs from TLC's but matches the manifest's `soundResult`, a verdict TLC gets wrong, is marked `SOUND (TLC: ...)` and does not count as agreeing: under SYMMETRY TLC checks temporal properties over its orbits, which can miss a violation (`specs/regress/SymEdges.tla`) or report one no behavior has (`SymFairExit.tla`, `SymMutexSFStarve.cfg`), and warpspec checks them over every state. Of the 160 generated configurations, 151 run with liveness enabled and 9 fall back to safety only: MCWriteThroughCache, MCLiveWriteThroughCache and AllocatorImplementation (over 16 MB of generated Rust), MCAlternatingBit and EWD998Chan (an initial-state conjunct under CONSTRAINT), DijkstraMutex's `LSpec-model` (ENABLED over a model value), glowingRaccoon's `product` (ENABLED over more than 256 candidates), Barrier (its action property stages past 4,000,000 temporaries), and EWD998 (a state graph over the liveness memory budget).
+`cargo xtask verify sweep-check` generates each model with its liveness properties enabled and checks them on the CPU, falling back to `--skip-liveness` only for models whose temporal properties the generator refuses or whose liveness graph passes the checker's memory budget. A row whose verdict differs from TLC's but matches the manifest's `soundResult`, a verdict TLC gets wrong, is marked `SOUND (TLC: ...)` and does not count as agreeing: under SYMMETRY TLC checks temporal properties over its orbits, which can miss a violation (`specs/regress/SymEdges.tla`) or report one no behavior has (`SymFairExit.tla`, `SymMutexSFStarve.cfg`), and warpspec checks them over every state. Of the 160 generated configurations, 152 run with liveness enabled and 8 fall back to safety only: MCWriteThroughCache, MCLiveWriteThroughCache, AllocatorImplementation and EWD998Chan (over 16 MB of generated Rust), DijkstraMutex's `LSpec-model` (ENABLED over a model value), glowingRaccoon's `product` (ENABLED over more than 256 candidates), Barrier (its action property stages past 4,000,000 temporaries), and EWD998 (a state graph over the liveness memory budget).
 
-The 14 violations, with the invariant or property both report: DieHard, MCDieHarder and MCDieHardest (`NotSolved`), MissionariesAndCannibals (`Solution`), FourQueens and QueensPluscal (`NoSolutions`), MCCheckpointCoordinationFailure (`SafetyInvariant`), StaleShrinkV3Cascade and StaleShrinkV6TooShort (`Safety`), ACP_NB_WRONG_TLC (`AC1`), MC_spanning (`TypeOK`), both Tower of Hanoi configs (`NotSolved`), and SpecificationRefinement's `bad` (action property). EWD998 runs at `--int-bits 8`. All 31 single-worker TLC counterexample traces (`cargo xtask verify traces`, 13 corpus + 18 trace fixtures) match TLC (30 with identical canonical states, plus MissionariesAndCannibals's alternate shortest path re-verified by TLC).
+The 14 violations, with the invariant or property both report: DieHard, MCDieHarder and MCDieHardest (`NotSolved`), MissionariesAndCannibals (`Solution`), FourQueens and QueensPluscal (`NoSolutions`), MCCheckpointCoordinationFailure (`SafetyInvariant`), StaleShrinkV3Cascade and StaleShrinkV6TooShort (`Safety`), ACP_NB_WRONG_TLC (`AC1`), MC_spanning (`TypeOK`), both Tower of Hanoi configs (`NotSolved`), and SpecificationRefinement's `bad` (action property). EWD998 runs at `--int-bits 8`. All 42 single-worker TLC counterexample traces (`cargo xtask verify traces`, 13 corpus + 29 trace fixtures) match TLC (41 with identical canonical states, plus MissionariesAndCannibals's alternate shortest path re-verified by TLC).
 
 The 5 not compared:
 
@@ -89,21 +89,22 @@ The 5 not compared:
 - `c1cs`, `CarTalkPuzzle/Model_3` and diskpaxos's `MC_HDiskSynod` have no TLC result to compare with.
 - `SpanTreeRandom` draws its graph with `RandomElement`, and warpspec's seeded draw is not TLC's. With the graph warpspec draws substituted into `SpanTree.tla`, TLC gives the same 66,078 distinct and 1,065,839 generated states at depth 6.
 
-No generated model gives a count or verdict that differs from TLC's; `EWD998Chan`, whose channels mix two record shapes, packs them as variant records and matches TLC's counts. Of the 338 regression fixtures in `specs/regress/`, 334 agree with TLC, 3 are `SOUND` rows where TLC's verdict under SYMMETRY is wrong, and `SymSingleton` is refused, as it is meant to be. They cover safety, liveness (`Live*.cfg`), bundled-module/front-end, and counterexample-trace fixtures.
+No generated model gives a count or verdict that differs from TLC's; `EWD998Chan`, whose channels mix two record shapes, packs them as variant records and matches TLC's counts. Of the 353 regression fixtures in `specs/regress/`, 349 agree with TLC, 3 are `SOUND` rows where TLC's verdict under SYMMETRY is wrong, and `SymSingleton` is refused, as it is meant to be. They cover safety, liveness (`Live*.cfg`), CONSTRAINT-pruned checks (`Pruned*.cfg`), bundled-module/front-end, and counterexample-trace fixtures.
 
 ### What the refused models need
 
 | Cause | Models |
 |---|---:|
 | Missing/unbounded type shape (a sequence's elements with no known range, types still widening after 64 rounds) | 3 |
-| Java overrides for each state or POSTCONDITION (`IOEnvExec`, `TLCGet("level")` in an invariant, `POSTCONDITION`) | 3 |
-| VIEW | 2 |
+| Java overrides for each state or POSTCONDITION (`IOEnvExec`, `POSTCONDITION`) | 2 |
 | Runtime recursion or generation over 120 s (`CoffeeCan3000Beans`, `MCQuicksort`, `MCbtree`, `TLCSailfish1/2`, and `EWD998PCal`, whose staging limit refuses it after about 4.5 minutes) | 6 |
 | Infinite sets or huge ranges (`Seq(S)`, `Int`, a runtime set of over 65,536 candidates) | 3 |
-| Bitsets over more than 4,096 elements | 3 |
+| Sets of sets over more than 4,096 values (`SlidingPuzzles`), or `SUBSET` of one (`BPConProof`) | 3 |
 | Temporal inside action or non-SPECIFICATION fairness | 2 |
 | Definition overrides scoped to a module (`NoHash = [Nano]NoHashVal`, all three NanoBlockchain models) | 3 |
 | Other single constructs (`TestMCReachability`'s `@@` over a runtime domain, among others) | 6 |
+
+The 31 refused models also include 3 that the sweep refused for VIEW (2) and for `TLCGet("level")` in an invariant (1). warpspec supports both now, and those models have not been swept again.
 
 ### TLC references
 
@@ -123,6 +124,8 @@ The CPU results above were also checked on a GPU of a different generation: an N
 Call-by-need staging, word-parallel bitset lowering and runtime family loops cut generated Rust size 5×–10× on the larger models and eliminated compile-time blowups: `pc_r2` 1.23 MB → 229 KB (host compile 8.2 s → 1.1 s), `pc_r3` 1.87 MB → 363 KB (20.0 s → 1.5 s), `pc_a4` 3.20 MB → 344 KB (76.7 s → 1.4 s), `FastPaxos` 13.6 MB → 5.03 MB (3,158 s → 16 s), and `bcastByzNoBcast` ~139 MB refused → 140 KB. Full `sm_120` PTX build time dropped from 518 s to 285 s, and `pc_a4_expand` register spills dropped from 152 B to 16 B.
 
 ### `warpspec check --cpu` compile time
+
+These times are for the rustc CPU runner, which `--cpu-backend rustc` selects. The default CPU backend compiles the model in-process with the Cranelift JIT and builds no runner.
 
 Building the drivers once as the `tla_gpu_host` library, with incremental release builds and without the `--inline` ablation, cut the compile time of a new or edited spec's CPU runner. The table gives end-to-end `warpspec check --cpu` times, medians of four runs on a 24-core machine under other load, with a warm shared Cargo target directory, comparing the previous release build against this one. An edit is a check with `--no-cache`, so it regenerates the model and rebuilds the runner binary. A cached check starts an existing runner, and now also skips the generator. State counts matched, and search times stayed within the run-to-run variation.
 
@@ -155,7 +158,7 @@ cargo xtask verify sweep-check              # results/gen/sweep-check.tsv
 
 Each model runs once on the auto-sized table (no `--slots`). `--auto-ram 1M` (`SWEEP_AUTO_RAM`) gives every run a 1 MiB budget, so any model past a few tens of thousands of states moves to the compact set and spills to files partway through, into `results/gen/sweep-check-autospill.tsv`; `--spill BUCKETS` forces the `--compact --spill` tier instead.
 
-GPU timing and regression runs: after `cargo xtask build gpu` (or with `TLAGPU_BIN` set), run `cargo xtask verify gpu-suite <tag> <phases>`, where `gencheck`, `genbench`, `genpc`, `kvs` and `sym` are the phases for generated models and `spill` checks the `--spill` tier (forced flushes, file runs and span reruns against TLC, then PaxosCommit R=3 and EWD998 N=4 at pending ≤ 5 with hot tiers a quarter to a third of their states). Results land in `results/gpu/<tag>/`.
+GPU timing and regression runs: after `cargo xtask build gpu` (or with `TLAGPU_BIN` set), run `cargo xtask verify gpu-suite <tag> <phases>`, where `gencheck`, `genbench`, `genpc`, `kvs` and `sym` are the phases for generated models and `spill` checks the `--spill` tier (forced flushes, file runs and span reruns against TLC, then PaxosCommit R=3 and EWD998 N=4 at pending ≤ 5 with hot tiers a quarter to a third of their states), and `genlive` checks the GPU liveness pass. Results land in `results/gpu/<tag>/`.
 
 GPU verification of the corpus. Build the bundle on a CPU machine with cuda-oxide installed, then run it on the GPU machine:
 

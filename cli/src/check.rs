@@ -8,7 +8,7 @@ use warpspec_lir::Dialect;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::alias::AliasRun;
-use crate::backend::{Backend, BackendChoice, GpuSetup};
+use crate::backend::{Backend, BackendChoice, GpuSetup, NoGpu};
 use crate::cache::{self, Cache};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
@@ -159,32 +159,58 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    /// `cfg`, or the .cfg named like the spec beside it
+    /// `cfg`, or the .cfg named like the spec beside it. As in TLC, which reads the cfg
+    /// first, a missing cfg is a cfg error (exit 151) even when the spec is missing too, and
+    /// a missing spec a spec error (exit 150)
     pub fn resolve(spec: &Path, cfg: Option<&Path>) -> Result<Self, Stop> {
         let usage = |m: String| Stop::new(StopKind::Usage, m);
-        if !spec.is_file() {
-            return Err(usage(format!("spec {} not found", spec.display())));
-        }
         if spec.extension().is_none_or(|e| e != "tla") {
             return Err(usage(format!("spec {} is not a .tla file", spec.display())));
         }
-        let spec =
-            std::path::absolute(spec).map_err(|e| usage(format!("{}: {e}", spec.display())))?;
+        let missing_spec = !spec.is_file();
+        let also = || match missing_spec {
+            true => format!(", nor is the spec {} found", spec.display()),
+            false => String::new(),
+        };
         let cfg = match cfg {
             Some(c) if c.is_file() => c.to_path_buf(),
-            Some(c) => return Err(usage(format!("config {} not found", c.display()))),
+            Some(c) => {
+                return Err(Stop::new(
+                    StopKind::Config,
+                    format!("config {} not found{}", c.display(), also()),
+                ));
+            }
             None => {
                 let c = spec.with_extension("cfg");
                 if !c.is_file() {
-                    return Err(usage(format!(
-                        "no config given and {} does not exist",
-                        c.display()
-                    ))
+                    return Err(Stop::new(
+                        StopKind::Config,
+                        format!(
+                            "no config given and {} does not exist{}",
+                            c.display(),
+                            also()
+                        ),
+                    )
                     .with_hint("pass the .cfg as the second argument"));
                 }
                 c
             }
         };
+        if missing_spec {
+            // TLC reads the cfg first, so a malformed one is the error it reports
+            if let Err(d) = warpspec_syntax::cfg::parse_file(&cfg) {
+                return Err(Stop::new(
+                    StopKind::Config,
+                    format!("{d}, nor is the spec {} found", spec.display()),
+                ));
+            }
+            return Err(Stop::new(
+                StopKind::Spec,
+                format!("spec {} not found", spec.display()),
+            ));
+        }
+        let spec =
+            std::path::absolute(spec).map_err(|e| usage(format!("{}: {e}", spec.display())))?;
         let cfg =
             std::path::absolute(&cfg).map_err(|e| usage(format!("{}: {e}", cfg.display())))?;
         Ok(Self { spec, cfg })
@@ -281,8 +307,12 @@ fn run_into(
     };
     let backend = match Backend::resolve(choice, setup) {
         Ok(b) => b,
-        Err((gpu, missing)) => {
-            eligibility::off_gpu(opts, report, gpu, vec![missing])?;
+        Err((gpu, NoGpu::Absent(b))) => {
+            eligibility::no_gpu(opts, report, gpu, b)?;
+            Backend::Cpu
+        }
+        Err((gpu, NoGpu::Unusable(b))) => {
+            eligibility::off_gpu(opts, report, gpu, vec![b])?;
             Backend::Cpu
         }
     };
@@ -375,6 +405,19 @@ fn run_into(
             s.clone()
         }
     });
+    // a tla-gpu-gen older than this warpspec skips an ASSUME it cannot evaluate with a note,
+    // which this one stops on, so a pass never rests on an unchecked ASSUME
+    if let Some(n) = generated
+        .notes
+        .iter()
+        .find(|n| n.starts_with("ASSUME ") && n.contains(" not checked"))
+    {
+        return Err(Stop::new(
+            StopKind::Generation,
+            format!("unsupported: the generator left an ASSUME unchecked ({n})"),
+        )
+        .with_hint("install the tla-gpu-gen released with this warpspec, which stops on it, or point WARPSPEC_GEN at it"));
+    }
     for n in &generated.notes {
         if opts.progress {
             eprintln!("warpspec: note: {n}");
@@ -382,12 +425,6 @@ fn run_into(
         report.notes.push(n.clone());
     }
     report.prints = earlier_prints.unwrap_or_else(|| generated.prints.clone());
-    for a in &generated.unchecked_assumptions {
-        if opts.progress {
-            eprintln!("warpspec: note: {a}");
-        }
-    }
-    report.unchecked_assumptions = generated.unchecked_assumptions.clone();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
     // it to the CPU before anything is built for the GPU
@@ -436,7 +473,7 @@ fn run_into(
     };
     let (built, key, model_dir) = loop {
         let arch = runner_arch(&backend).expect("the Metal stage hands over to the CPU");
-        let key = model_key(&arch, &generated.digest);
+        let key = runner::cache_key(&arch, &generated.digest, &runtime::shared_host_dir(&cache));
         let model_dir = if opts.no_cache {
             files.scratch.path().to_path_buf()
         } else {
@@ -448,12 +485,9 @@ fn run_into(
             return without_trace(opts, report, cuda_found.as_ref(), stop, "");
         }
 
-        // a GPU simulation's replay runs one behavior with the drivers any CPU runner holds,
-        // so it needs no cargo either
-        if matches!(backend, Backend::Cpu)
-            && opts.cpu_backend.wants_lowering()
-            && cuda_found.as_ref().is_none_or(|f| f.replay.is_some())
-        {
+        // a CUDA violation's trace, from the search's rerun or a simulation's replay, comes
+        // from the zero-rustc runner like any CPU check's, so it needs no cargo either
+        if matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering() {
             let stage = if zero {
                 zero_rustc_stage(opts, report, &cache, &generated, &files.c_lib, &model_dir)
             } else {
@@ -541,6 +575,28 @@ fn run_into(
     }
 
     let mut plan = run_plan(opts, gpu);
+    // TLC's registers are shared by every state's expansion, so a model that writes them is
+    // searched on one worker, as TLC's -workers 1 does
+    let source = std::fs::read_to_string(&model_src)
+        .map_err(|e| usage(format!("read the generated model: {e}")))?;
+    // a tla-gpu-gen older than this warpspec writes no `invariant_failed`, so the zero-rustc
+    // backends would report only the first invariant an initial state fails
+    if opts.continue_search && !source.contains("pub fn invariant_failed(") {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "unsupported: the generator wrote no invariant_failed, so --continue would report only the first invariant an initial state fails".to_string(),
+        )
+        .with_hint("install the tla-gpu-gen released with this warpspec, or point WARPSPEC_GEN at it"));
+    }
+    if runner::RuntimeUse::of(&source).is_some_and(|r| r.one_worker) && plan.threads > 1 {
+        plan.threads = 1;
+        report.threads = Some(1);
+        note_to(
+            report,
+            opts,
+            "the model writes TLC's registers with TLCSet, so the search runs on one worker, as TLC's does".to_string(),
+        );
+    }
     // the cache is on a disk the user chose for builds, where /tmp may be memory
     if let Search::Bfs(b) = &mut plan.search {
         b.auto_spill_dir = Some(cache.root.join("spill"));
@@ -590,8 +646,10 @@ fn run_into(
         report.timings.search_s = run.seconds;
         sim.run = Some(run);
     }
+    report.prints.extend(parsed.prints);
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
+    report.stopped_dfid = parsed.stopped_dfid;
     report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     Ok(parsed.verdict)
 }
@@ -705,7 +763,11 @@ fn generate_for(
         .zip(known_digest.as_deref())
         .and_then(|(k, d)| cache.recorded(&k.key(d)))
         .and_then(|g| {
-            let dir = cache.model_dir(&model_key(&recorded_arch(backend, &g)?, &g.digest));
+            let dir = cache.model_dir(&runner::cache_key(
+                &recorded_arch(backend, &g)?,
+                &g.digest,
+                &runtime::shared_host_dir(cache),
+            ));
             let model = dir.join("model.rs");
             // a lowering the record says succeeded must be in the model's directory
             let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);
@@ -1152,17 +1214,6 @@ fn recorded_arch(backend: &Backend, g: &Generated) -> Option<String> {
     }
 }
 
-/// The cache entry for a model's runner on `arch`, keyed on the model's digest
-fn model_key(arch: &str, digest: &str) -> String {
-    cache::hash_parts([
-        runtime::hash().as_bytes(),
-        arch.as_bytes(),
-        runner::MODEL_NAME.as_bytes(),
-        digest.as_bytes(),
-    ])[..20]
-        .to_string()
-}
-
 /// Keeps the generated model `model_src` in its cache directory `model_dir`, with the spec
 /// and cfg it came from
 fn store_model(model_dir: &Path, model_src: &Path, inputs: &Inputs) -> Result<(), Stop> {
@@ -1361,7 +1412,6 @@ mod tests {
         Generated {
             digest: "d".into(),
             notes: Vec::new(),
-            unchecked_assumptions: Vec::new(),
             summary: None,
             gpu_blockers,
             lowered: None,
@@ -1408,6 +1458,10 @@ mod tests {
         let arm = runner_arch_for(&Backend::Cpu, "macos", "aarch64").unwrap();
         let x64 = runner_arch_for(&Backend::Cpu, "macos", "x86_64").unwrap();
         assert_ne!(arm, x64);
-        assert_ne!(model_key(&arm, "digest"), model_key(&x64, "digest"));
+        let host_dir = Path::new("host");
+        assert_ne!(
+            runner::cache_key(&arm, "digest", host_dir),
+            runner::cache_key(&x64, "digest", host_dir)
+        );
     }
 }

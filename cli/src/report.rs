@@ -94,12 +94,11 @@ pub struct Draft {
     /// Set for a `--simulate` check once its options parsed, from before it runs
     pub simulation: Option<Simulation>,
     pub notes: Vec<String>,
-    /// What the ASSUMEs and constant definitions printed through Print and PrintT
+    /// What Print and PrintT printed, in the order TLC prints it, one line each: the ASSUMEs'
+    /// and constant definitions' lines, then the search's
     pub prints: Vec<String>,
     /// Why the check did not run on its GPU backend, when it could not
     pub gpu_ineligible: Option<Ineligible>,
-    /// ASSUMEs the generator left unchecked, which TLC would evaluate
-    pub unchecked_assumptions: Vec<String>,
     pub model_summary: Option<String>,
     pub cache: Option<CacheInfo>,
     pub timings: Timings,
@@ -113,6 +112,8 @@ pub struct Draft {
     pub trace_text: Option<String>,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
+    /// What a `--dfid` search counted before a failure stopped it, which TLC reports
+    pub stopped_dfid: Option<Stats>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
@@ -141,7 +142,6 @@ impl Draft {
             notes: Vec::new(),
             prints: Vec::new(),
             gpu_ineligible: None,
-            unchecked_assumptions: Vec::new(),
             model_summary: None,
             cache: None,
             timings: Timings::default(),
@@ -151,6 +151,7 @@ impl Draft {
             lasso_trace: None,
             trace_text: None,
             continue_search: false,
+            stopped_dfid: None,
             diagnostics: Diagnostics::default(),
             alias: None,
         }
@@ -191,6 +192,7 @@ impl Report {
                     EvalError::EncodingOverflow(OverflowSite::Next { .. }) => {
                         ("encoding_overflow", None)
                     }
+                    EvalError::InitView => ("view_evaluation", None),
                 };
                 let mut error = json!({ "kind": kind, "invariant": invariant, "message": describe(verdict), "hint": eval_hint(e) });
                 if let EvalError::EncodingOverflow(OverflowSite::Next { action }) = e {
@@ -231,7 +233,6 @@ impl Report {
             "notes": self.draft.notes,
             "prints": self.draft.prints,
             "gpu_ineligible": self.draft.gpu_ineligible,
-            "unchecked_assumptions": self.draft.unchecked_assumptions,
             "model": self.draft.model_summary,
             "cache": self.draft.cache.as_ref().map(|c| json!({ "key": c.key, "inputs_hit": c.inputs_hit, "hit": c.hit, "dir": c.dir.as_ref().map(|d| d.display().to_string()) })),
             "timings": {
@@ -303,7 +304,8 @@ impl Report {
                 env!("CARGO_PKG_VERSION")
             );
         }
-        // TLC prints these as it evaluates the ASSUMEs and constants, before its search
+        // TLC prints these as it evaluates the ASSUMEs and constants and explores states,
+        // before its result
         for line in &self.draft.prints {
             println!("{line}");
         }
@@ -322,11 +324,6 @@ impl Report {
         match &self.verdict {
             Verdict::Passed(s) => {
                 print_stats(s);
-                for a in &self.draft.unchecked_assumptions {
-                    println!(
-                        "Warning: {a}. TLC evaluates every ASSUME first, so this result holds only if it is TRUE."
-                    );
-                }
             }
             Verdict::Paused { stats, checkpoint } => {
                 println!("{}", describe(&self.verdict));
@@ -339,11 +336,6 @@ impl Report {
             Verdict::Simulated => {
                 if let Some(sim) = &self.draft.simulation {
                     print_simulation(sim);
-                }
-                for a in &self.draft.unchecked_assumptions {
-                    println!(
-                        "Warning: {a}. TLC evaluates every ASSUME first, so this result holds only if it is TRUE."
-                    );
                 }
             }
             Verdict::Stopped(s) => {
@@ -392,7 +384,10 @@ impl Report {
                 }
                 print_totals(stats);
             }
-            Verdict::Violated { .. } | Verdict::Deadlock | Verdict::LivenessViolated { .. } => {
+            Verdict::Violated { .. }
+            | Verdict::Deadlock
+            | Verdict::LivenessViolated { .. }
+            | Verdict::PropertyViolated { .. } => {
                 if let Some(t) = &self.draft.trace_text {
                     println!("{t}");
                 } else {
@@ -646,20 +641,24 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::Invariant(n)) => format!("Error: Evaluating invariant {n} failed."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.".to_string(),
-        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a) })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action failed."),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
+        Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a) })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Stopped(s) => format!("{}: {}", serde_json::to_value(s.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default().replace('_', " "), s.message),
         Verdict::Violations { found, .. } => describe(&found.primary().failure.verdict()),
     }
 }
 
-fn eval_hint(e: &EvalError) -> Option<&'static str> {
+pub fn eval_hint(e: &EvalError) -> Option<&'static str> {
     match e {
         EvalError::EncodingOverflow(_) => Some(
-            "if TLC accepts the spec, an integer outgrew its inferred range: bound it in TypeOK or rerun with a larger --int-bits",
+            "if TLC accepts the spec, an integer outgrew its inferred range, a variable changed tuple/record shape from Init without a TypeOK, or a set over a large universe outgrew its member capacity: declare the full domain in TypeOK, add an invariant such as Cardinality(s) <= k, or rerun with a larger --int-bits",
         ),
         EvalError::Invariant(_) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain",
+        ),
+        EvalError::InitView => Some(
+            "TLC stops with this error too, such as a function the view applies outside its domain",
         ),
         EvalError::Assumption(_) => None,
     }

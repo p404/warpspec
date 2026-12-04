@@ -373,6 +373,39 @@ impl Gen<'_> {
                 };
                 h
             }
+            // a sparse set's used slots are its members
+            V::Sparse(..) => {
+                let ms = self.sp_members(cx, v)?;
+                let V::H(h) = self.h_guarded(cx, ms)? else {
+                    unreachable!()
+                };
+                h
+            }
+            V::RtFun(_, es) => {
+                let mut pushes = String::new();
+                for (k, held, x) in es {
+                    let gc = match held {
+                        V::C(CV::Bool(false)) => continue,
+                        V::C(CV::Bool(true)) => "true".to_string(),
+                        g => bv(g)?,
+                    };
+                    // a value outside the domain may be any bits, so it is lifted only there
+                    let mut inner = cx.clone();
+                    inner.stmts = Vec::new();
+                    let (kh, xh) = (self.lift(&mut inner, k)?, self.lift(&mut inner, x)?);
+                    if inner.checks != cx.checks {
+                        return Err("interning a function whose values raise errors".into());
+                    }
+                    let body = inner.stmts.join(" ");
+                    pushes.push_str(&format!("if {gc} {{ {body} m.push(({kh}, {xh})); }} "));
+                }
+                self.h_call(
+                    cx,
+                    "u32",
+                    "fun_of",
+                    &format!("&{{ let mut m: Vec<(u32, u32)> = Vec::new(); {pushes}m }}"),
+                )
+            }
             // SUBSET of a set of interned values, listed only where something ranges over it
             V::X(sx) if let SetX::Subset(inner) = &**sx => {
                 let h = self.lift(cx, inner)?;
@@ -525,7 +558,7 @@ impl Gen<'_> {
                 let len = self.ti(cx, n, Some((0, cap as i64)));
                 self.seq_cons_runtime(cx, t, &len, &xs)?
             }
-            Ty::Var { .. } | Ty::Map { .. } => {
+            Ty::Var { .. } | Ty::Map { .. } | Ty::Sparse { .. } => {
                 return Err(format!(
                     "decoding an interned value into a packed {t:?}, which the generator does not support yet"
                 ));
@@ -799,12 +832,13 @@ impl Gen<'_> {
                 Kind::Error => 0,
                 Kind::Overflow => 1,
                 Kind::Constrained => 2,
+                Kind::Truncated => 3,
             };
             oks.entry(key).or_default().push(format!("({c})"));
         }
         let mut stmts = sub.stmts.join(" ");
         // the member's checks: the first member that fails one stops the loop
-        for k in 0..3u8 {
+        for k in 0..4u8 {
             if let Some(cs) = oks.get(&k) {
                 stmts.push_str(&format!(
                     " if !({}) {{ ok{k} = false; break; }}",
@@ -876,15 +910,16 @@ impl Gen<'_> {
         };
         let t = self.t(
             cx,
-            &format!("({ty}, bool, bool, bool, bool)"),
+            &format!("({ty}, bool, bool, bool, bool, bool)"),
             format!(
-                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; let mut ok0 = true; let mut ok1 = true; let mut ok2 = true; for &{elem} in ms.iter() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, ok0, ok1, ok2) }}"
+                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; let mut ok0 = true; let mut ok1 = true; let mut ok2 = true; let mut ok3 = true; for &{elem} in ms.iter() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, ok0, ok1, ok2, ok3) }}"
             ),
         );
         self.check(cx, format!("{t}.1"), Kind::Error);
         self.check(cx, format!("{t}.2"), Kind::Error);
         self.check(cx, format!("{t}.3"), Kind::Overflow);
         self.check(cx, format!("{t}.4"), Kind::Constrained);
+        self.check(cx, format!("{t}.5"), Kind::Truncated);
         Ok(match ty {
             "bool" => V::B(self.t(cx, "bool", format!("{t}.0"))),
             "i64" => self.ti(cx, format!("{t}.0"), Some((0, i64::MAX))),
