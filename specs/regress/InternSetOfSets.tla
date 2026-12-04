@@ -1,5 +1,6 @@
 ---- MODULE InternSetOfSets ----
-\* A set of sets over a universe too wide for a bitset, held as an interned handle
+\* A set of sets over a universe too wide for a bitset, which packs statically as a sparse
+\* set rather than as handles into the interned arena
 EXTENDS Naturals, FiniteSets
 
 N == 13

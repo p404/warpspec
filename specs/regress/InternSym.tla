@@ -1,6 +1,7 @@
 ---- MODULE InternSym ----
-\* SYMMETRY over model values inside a set of sets too wide to pack, so the
-\* variable is held as interned handles and canonicalized by permuting them
+\* SYMMETRY over model values inside a set of sets too wide for a bitset. A sparse set,
+\* whose slots SYMMETRY cannot permute, would pack it, so the variable is held as
+\* interned handles and canonicalized by permuting them
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANT P
@@ -19,4 +20,6 @@ Next == /\ Cardinality(groups) < 2
 TypeOK == groups \subseteq SUBSET Cells
 
 Perms == Permutations(P)
+
+Small == Cardinality(groups) < 2
 ====

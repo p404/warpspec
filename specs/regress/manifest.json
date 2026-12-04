@@ -4268,6 +4268,10 @@
           "distinctStates": 31,
           "totalStates": 86,
           "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/InternSymTrace.cfg",
+          "result": "safety failure: Small"
         }
       ]
     },
