@@ -282,7 +282,7 @@ fn tempdir(root: &Path) -> Result<TempDir, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = root.join("tmp").join(format!(
+    let dir = root.join(crate::cache::TMP).join(format!(
         "cc-{}-{nanos}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
