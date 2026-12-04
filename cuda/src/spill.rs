@@ -62,6 +62,34 @@ impl Cuda<'_> {
         Ok(())
     }
 
+    fn collect_misses(&mut self, n_cand: u64, out: &mut Misses) -> Result<()> {
+        let w = self.meta.words;
+        self.miss_len.zero()?;
+        self.fstats.zero()?;
+        self.gpu.filter(
+            &self.cand,
+            n_cand,
+            &self.miss,
+            &self.miss_len,
+            self.cands,
+            &self.set,
+            self.g.nb,
+            &self.fstats,
+        )?;
+        let n_miss = self.miss_len.download_prefix(1)?[0].min(self.cands);
+        self.check(self.fstats.download_prefix(4)?[3])?;
+        if n_miss > 0 {
+            self.gpu.fingerprints(&self.miss, n_miss, &self.fps)?;
+            let (at, k) = (out.words.len(), n_miss as usize);
+            out.words.resize(at + k * w, 0);
+            self.miss.download(&mut out.words[at..])?;
+            let at = out.fps.len();
+            out.fps.resize(at + k, 0);
+            self.fps.download(&mut out.fps[at..])?;
+        }
+        Ok(())
+    }
+
     /// Stops on error bits a kernel set that no state's verdict explains, such as a full
     /// buffer
     fn check(&self, err: u64) -> Result<()> {
@@ -101,6 +129,7 @@ impl Engine for Cuda<'_> {
             &self.table,
             self.slots,
             &self.stats,
+            false,
         )?;
         let st = self.stats.download_prefix(5)?;
         let n_cand = self.cand_len.download_prefix(1)?[0];
@@ -111,6 +140,12 @@ impl Engine for Cuda<'_> {
             if stale && st[3] & ERR_TABLE_FULL != 0 {
                 // earlier spans' keys took the room, so the span may fit the empty table
                 return self.expand(words, seed, out);
+            }
+            if n == 1 {
+                let keep = n_cand.min(self.cands);
+                if keep > 0 {
+                    self.collect_misses(keep, out)?;
+                }
             }
             return Ok(Expanded::Overflow(Faults {
                 err: st[3] & (ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT),
@@ -130,33 +165,37 @@ impl Engine for Cuda<'_> {
             reached: Faults::default(),
         };
         if n_cand > 0 {
-            self.miss_len.zero()?;
-            self.fstats.zero()?;
-            self.gpu.filter(
-                &self.cand,
-                n_cand,
-                &self.miss,
-                &self.miss_len,
-                self.cands,
-                &self.set,
-                self.g.nb,
-                &self.fstats,
-            )?;
-            let n_miss = self.miss_len.download_prefix(1)?[0];
-            self.check(self.fstats.download_prefix(4)?[3])?;
-            self.gpu.fingerprints(&self.miss, n_miss, &self.fps)?;
-            let (at, k) = (out.words.len(), n_miss as usize);
-            out.words.resize(at + k * w, 0);
-            self.miss.download(&mut out.words[at..])?;
-            let at = out.fps.len();
-            out.fps.resize(at + k, 0);
-            self.fps.download(&mut out.fps[at..])?;
+            self.collect_misses(n_cand, out)?;
         }
 
         if self.fill > self.slots / 2 {
             self.clear_table()?;
         }
         Ok(Expanded::Done(c))
+    }
+
+    fn checks_new(&self) -> bool {
+        true
+    }
+
+    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+        let w = self.meta.words;
+        let mut faults = Faults::default();
+        for piece in words.chunks(self.frontier as usize * w) {
+            let n = (piece.len() / w) as u64;
+            if n == 0 {
+                continue;
+            }
+            self.cur.upload(piece)?;
+            self.stats.zero()?;
+            self.gpu.check(&self.cur, n, &self.stats)?;
+            let st = self.stats.download_prefix(5)?;
+            faults.add(Faults {
+                err: st[3],
+                inv: inv_code(st[4]),
+            });
+        }
+        Ok(faults)
     }
 
     fn end_level(&mut self) -> Result<()> {

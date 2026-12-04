@@ -42,9 +42,14 @@ WS_FN ws_u64 ws_load_relaxed(const ws_u64* p) {
 WS_FN ws_u64 ws_slot_of(ws_u64 fp, ws_u64 cap) { return ((fp >> 32) * cap) >> 32; }
 
 /// 0 = the key was present, 1 = this call added it, 2 = the probe window is full
-WS_FN ws_u32 ws_insert(ws_u64* table, ws_u64 cap, ws_u64 fp) {
+WS_FN ws_u32 ws_insert(ws_u64* table, ws_u64 cap, ws_u64 fp, const ws_u64* err_word) {
     ws_u64 i = ws_slot_of(fp, cap);
     for (ws_u32 probes = 0; probes < WS_MAX_PROBE; probes++) {
+        // poll the shared error word every 256 probes so a full table stops every warp promptly
+        // without adding any memory load to normal short probes
+        if ((probes & 255u) == 255u && (ws_load_relaxed(err_word) & WS_ERR_TABLE_FULL) != 0) {
+            return 2;
+        }
         ws_u64 cur = ws_load_relaxed(table + i);
         if (cur == fp) {
             return 0;
@@ -99,6 +104,8 @@ struct DevSink {
     ws_u64* next;
     ws_u64* next_len;
     ws_u64 next_cap;
+    ws_u64* stats;
+    bool check_inv;
     ws_u64 gen_all;
     ws_u64 gen_in;
     ws_u64 added;
@@ -112,23 +119,31 @@ struct DevSink {
 
     WS_FN void emit(const State& s) {
         gen_in += 1;
+        // a full table already stopped the level, and near full each probe walks the whole
+        // window
+        if ((err & WS_ERR_TABLE_FULL) != 0) {
+            return;
+        }
         // the hook for GPU liveness: every edge of the state graph passes here, its source
         // being the state the thread expands, so a liveness pass would record the edge (the
         // two fingerprints, and the action for fairness) before the duplicate check below
         // drops it
-        ws_u32 r = ws_insert(table, cap, fingerprint(s));
+        ws_u32 r = ws_insert(table, cap, fingerprint(s), stats + 3);
         if (r == 2) {
             err |= WS_ERR_TABLE_FULL;
+            atomicOr(stats + 3, WS_ERR_TABLE_FULL);
             return;
         }
         if (r == 0) {
             return;
         }
         added += 1;
-        ws_u32 c = invariants_hold(s);
-        if (c != 0) {
-            err |= WS_ERR_INVARIANT;
-            inv = inv == 0 ? c : ws_min(inv, c);
+        if (check_inv) {
+            ws_u32 c = invariants_hold(s);
+            if (c != 0) {
+                err |= WS_ERR_INVARIANT;
+                inv = inv == 0 ? c : ws_min(inv, c);
+            }
         }
         ws_u64 k = atomicAdd(next_len, 1ull);
         if (k < next_cap) {
@@ -139,13 +154,16 @@ struct DevSink {
     }
 };
 
-WS_FN DevSink ws_sink(ws_u64* table, ws_u64 cap, ws_u64* next, ws_u64* next_len, ws_u64 next_cap) {
+WS_FN DevSink ws_sink(ws_u64* table, ws_u64 cap, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
+                      ws_u64* stats, bool check_inv) {
     DevSink s;
     s.table = table;
     s.cap = cap;
     s.next = next;
     s.next_len = next_len;
     s.next_cap = next_cap;
+    s.stats = stats;
+    s.check_inv = check_inv;
     s.gen_all = 0;
     s.gen_in = 0;
     s.added = 0;
@@ -164,10 +182,13 @@ WS_FN ws_u64 ws_tid() { return (ws_u64)blockIdx.x * blockDim.x + threadIdx.x; }
 /// expands, and its successors, and so the generated count, can differ from another
 /// member's; TLC keeps the first Init lists, which parallel threads would race for
 WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
-                  ws_u64* table, ws_u64 cap, ws_u64* stats) {
-    DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
+                  ws_u64* table, ws_u64 cap, ws_u64* stats, ws_u64 check_inv) {
+    DevSink sink = ws_sink(table, cap, next, next_len, next_cap, stats, check_inv != 0);
     if (ws_tid() == 0) {
         for (ws_u64 i = 0; i < n_cur; i++) {
+            if ((sink.err & WS_ERR_TABLE_FULL) != 0) {
+                break;
+            }
             State s = ws_load(cur + i * WS_W);
             sink.emit(s);
         }
@@ -178,12 +199,16 @@ WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_le
 #else
 /// Inserts the initial states in `cur` and appends the new ones to `next`
 WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
-                  ws_u64* table, ws_u64 cap, ws_u64* stats) {
-    DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
+                  ws_u64* table, ws_u64 cap, ws_u64* stats, ws_u64 check_inv) {
+    DevSink sink = ws_sink(table, cap, next, next_len, next_cap, stats, check_inv != 0);
     ws_u64 tid = ws_tid();
     if (tid < n_cur) {
-        State s = ws_load(cur + tid * WS_W);
-        sink.emit(s);
+        if ((ws_load_relaxed(stats + 3) & WS_ERR_TABLE_FULL) != 0) {
+            sink.err |= WS_ERR_TABLE_FULL;
+        } else {
+            State s = ws_load(cur + tid * WS_W);
+            sink.emit(s);
+        }
     }
     ws_flush(stats, sink.gen_all, sink.gen_in, sink.added, sink.err);
     ws_flush_inv(stats, sink.inv);
@@ -192,10 +217,13 @@ WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_le
 
 /// Expands every state of `cur` (one BFS level) into `next`
 WS_KERNEL ws_expand(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
-                    ws_u64* table, ws_u64 cap, ws_u64* stats) {
-    DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
+                    ws_u64* table, ws_u64 cap, ws_u64* stats, ws_u64 check_inv) {
+    DevSink sink = ws_sink(table, cap, next, next_len, next_cap, stats, check_inv != 0);
     ws_u64 tid = ws_tid();
     if (tid < n_cur) {
+        // Seed local ERR_TABLE_FULL from global stats so DevSink::emit skips table probes once
+        // the table is full, while still running successors() so deadlocks are never masked.
+        sink.err |= ws_load_relaxed(stats + 3) & WS_ERR_TABLE_FULL;
         State s = ws_load(cur + tid * WS_W);
         if (successors(s, sink) == 0 && CHECK_DEADLOCK) {
             sink.err |= WS_ERR_DEADLOCK;
@@ -203,6 +231,22 @@ WS_KERNEL ws_expand(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_
     }
     ws_flush(stats, sink.gen_all, sink.gen_in, sink.added, sink.err);
     ws_flush_inv(stats, sink.inv);
+}
+
+/// Checks invariants on `n` newly discovered states (post-dedup for --compact and --spill)
+WS_KERNEL ws_check(const ws_u64* states, ws_u64 n, ws_u64* stats) {
+    ws_u64 tid = ws_tid();
+    ws_u64 err = 0;
+    ws_u32 inv = 0;
+    if (tid < n) {
+        ws_u32 c = invariants_hold(ws_load(states + tid * WS_W));
+        if (c != 0) {
+            err = WS_ERR_INVARIANT;
+            inv = c;
+        }
+    }
+    ws_flush(stats, 0, 0, 0, err);
+    ws_flush_inv(stats, inv);
 }
 
 /// Each state's fingerprint, for a host that keeps the visited set itself (--spill)

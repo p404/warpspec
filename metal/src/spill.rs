@@ -59,7 +59,7 @@ fn first_failure(a: u32, b: u32) -> u32 {
 }
 
 impl Faults {
-    fn add(&mut self, f: Faults) {
+    pub(crate) fn add(&mut self, f: Faults) {
         self.err |= f.err;
         self.inv = first_failure(self.inv, f.inv);
     }
@@ -172,8 +172,12 @@ pub(crate) trait Engine {
     fn geo(&self) -> cset::Geo;
     /// Expands the states `words` holds (Init's states, put through the emit site, with
     /// `seed`), removes duplicates within the level and appends to `out` those the hot tier
-    /// lacks, with their invariants checked
+    /// lacks; invariants on genuinely new states are checked by `check_new`
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded>;
+    /// Checks invariants on `words` (genuinely new states after hot-set and run deduplication)
+    fn check_new(&mut self, _words: &[u64]) -> Result<Faults> {
+        Ok(Faults::default())
+    }
     /// Clears the level table
     fn end_level(&mut self) -> Result<()>;
     /// Adds keys the hot tier lacks, all distinct, to it; the number that found no entry
@@ -1122,10 +1126,10 @@ impl<E: Engine> Search<'_, E> {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
         }
 
-        // the verdict is settled before anything more is written, so a failing write cannot
-        // take the place of the violation or the limit that ends the search
+        // drain checks invariants on the final batch of genuinely new states before settling
+        // the level's verdict, without writing anything further once a fault or limit is hit
+        self.drain(&mut misses, &mut next, &mut acc)?;
         acc.expand.stop()?;
-        self.drain(&mut misses, &mut next)?;
         if let Some(l) = self.full.take() {
             return Err(Halt::Fail(l.into()));
         }
@@ -1165,13 +1169,8 @@ impl<E: Engine> Search<'_, E> {
                 Expanded::Done(c) => {
                     acc.add(c);
                     a = b;
-                    if acc.expand.err != 0 {
-                        // the level ends in this violation, so nothing more goes to the store,
-                        // where a failing write could take its place
-                        out.words.clear();
-                        out.fps.clear();
-                    } else if out.fps.len() >= self.batch {
-                        self.drain(out, next)?;
+                    if out.fps.len() >= self.batch {
+                        self.drain(out, next, acc)?;
                     }
 
                     self.streak += 1;
@@ -1198,16 +1197,11 @@ impl<E: Engine> Search<'_, E> {
         Ok(())
     }
 
-    /// Drops the misses some run or an earlier miss of the batch holds, appends the rest to
-    /// `next` in the order they were found and adds them to the hot tier
-    fn drain(&mut self, m: &mut Misses, next: &mut Frontier) -> Result<()> {
+    /// Drops the misses some run or an earlier miss of the batch holds, checks invariants on
+    /// the genuinely new states, and when the level is still running appends them to `next`
+    /// and adds them to the hot tier
+    fn drain(&mut self, m: &mut Misses, next: &mut Frontier, acc: &mut Counts) -> Result<()> {
         let n = m.fps.len();
-        if self.full.is_some() {
-            // the search ends with this level, which only looks for violations now
-            m.words.clear();
-            m.fps.clear();
-            return Ok(());
-        }
         if n == 0 {
             return Ok(());
         }
@@ -1246,6 +1240,14 @@ impl<E: Engine> Search<'_, E> {
 
         m.words.clear();
         m.fps.clear();
+        acc.expand.add(self.eng.check_new(&words)?);
+        if acc.expand.err != 0 || self.full.is_some() {
+            // Keep checked fingerprints in the visited set so later batches of the failing level
+            // drop symmetric copies of already-checked orbits, without letting a store write
+            // failure replace the violation already found.
+            let _ = self.insert(&fps);
+            return Ok(());
+        }
         next.push(&mut self.store, &words)?;
         self.insert(&fps)
     }

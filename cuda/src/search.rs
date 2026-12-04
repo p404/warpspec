@@ -120,6 +120,7 @@ pub(crate) type R<T> = Result<T, SearchError>;
 struct Fns {
     seed: Function,
     expand: Function,
+    check: Function,
     filter: Function,
     vinsert: Function,
     fingerprints: Function,
@@ -176,6 +177,7 @@ impl Gpu {
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
+            check: f("ws_check")?,
             filter: f("ws_filter")?,
             vinsert: f("ws_vinsert")?,
             fingerprints: f("ws_fingerprints")?,
@@ -215,6 +217,7 @@ impl Gpu {
         table: &Buffer,
         slots: u64,
         stats: &Buffer,
+        check_inv: bool,
     ) -> R<()> {
         let f = if seed {
             &self.fns.seed
@@ -248,7 +251,22 @@ impl Gpu {
                     Arg::Buf(table),
                     Arg::U64(slots),
                     Arg::Buf(stats),
+                    Arg::U64(u64::from(check_inv)),
                 ],
+            )
+        }?)
+    }
+
+    /// Checks invariants on `states`' `n` newly discovered states into `stats`
+    pub(crate) fn check(&self, states: &Buffer, n: u64, stats: &Buffer) -> R<()> {
+        fits("ws_check", &[(states, n, self.w), (stats, 5, 1)])?;
+        // SAFETY: as in expand
+        Ok(unsafe {
+            self.dev.launch(
+                &self.fns.check,
+                grid(n),
+                BLOCK,
+                &[Arg::Buf(states), Arg::U64(n), Arg::Buf(stats)],
             )
         }?)
     }
@@ -422,7 +440,7 @@ fn plain(
     let start = Instant::now();
     cur.upload(&m.init)?;
     gpu.expand(
-        true, &cur, n_init, &next, &next_len, frontier, &table, slots, &stats,
+        true, &cur, n_init, &next, &next_len, frontier, &table, slots, &stats, true,
     )?;
     let mut tot = Totals::default();
     let mut per_level = Vec::new();
@@ -458,7 +476,7 @@ fn plain(
         next_len.zero()?;
         let t_level = Instant::now();
         gpu.expand(
-            false, &cur, n, &next, &next_len, frontier, &table, slots, &stats,
+            false, &cur, n, &next, &next_len, frontier, &table, slots, &stats, true,
         )?;
         if opts.levels {
             gpu.dev.synchronize()?;
@@ -529,7 +547,7 @@ fn compact(
     let start = Instant::now();
     cur.upload(&m.init)?;
     gpu.expand(
-        true, &cur, n_init, &cand, &cand_len, cands, &table, slots, &stats,
+        true, &cur, n_init, &cand, &cand_len, cands, &table, slots, &stats, false,
     )?;
     let mut tot = Totals::default();
     let mut per_level = Vec::new();
@@ -543,14 +561,26 @@ fn compact(
         let t_level = Instant::now();
         let n_cand = cand_len.download_prefix(1)?[0];
         let st = stats.download_prefix(5)?;
-        if let Some(stop) = stopped(st[3], st[4]) {
+        if st[3] & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) != 0 {
+            // Check invariants on retained genuinely new candidates before settling a capacity
+            // stop so an invariant violation in the kept prefix still outranks table/frontier full.
+            let keep = n_cand.min(cands);
+            if keep > 0 {
+                next_len.zero()?;
+                gpu.filter(&cand, keep, &next, &next_len, frontier, &set, nb, &fstats)?;
+                let n_next = next_len.download_prefix(1)?[0].min(frontier);
+                if n_next > 0 {
+                    gpu.check(&next, n_next, &stats)?;
+                }
+            }
+            let st = stats.download_prefix(5)?;
             tot.gen_all = st[0] + m.init_generated;
             tot.gen_in = st[1];
             tot.distinct = fstats.download_prefix(3)?[2];
             let r = report(&tot);
             return Ok(finish(
                 tot,
-                Some(stop),
+                stopped(st[3], st[4]),
                 device,
                 setup_s,
                 start,
@@ -564,7 +594,9 @@ fn compact(
             )));
         }
 
-        // filter, then insert once the filter has finished reading the set
+        // filter candidates against the compact set, then check invariants on genuinely new
+        // states (under SYMMETRY a visited orbit may hold an asymmetric invariant that another
+        // member breaks; TLC never checks the already-visited duplicate)
         next_len.zero()?;
         gpu.filter(&cand, n_cand, &next, &next_len, frontier, &set, nb, &fstats)?;
         let n_next = next_len.download_prefix(1)?[0];
@@ -585,6 +617,25 @@ fn compact(
             return Err(SearchError::Stopped(format!(
                 "frontier overflow: {n_next} > {frontier}"
             )));
+        }
+        if n_next > 0 {
+            gpu.check(&next, n_next, &stats)?;
+        }
+        let st = stats.download_prefix(5)?;
+        if let Some(stop) = stopped(st[3], st[4]) {
+            tot.gen_all = st[0] + m.init_generated;
+            tot.gen_in = st[1];
+            tot.distinct = f[2];
+            let r = report(&tot);
+            return Ok(finish(
+                tot,
+                Some(stop),
+                device,
+                setup_s,
+                start,
+                per_level,
+                r,
+            ));
         }
         gpu.vinsert(&next, n_next, &set, nb, &fstats)?;
         let f = fstats.download_prefix(4)?;
@@ -626,7 +677,7 @@ fn compact(
         std::mem::swap(&mut cur, &mut next);
         cand_len.zero()?;
         gpu.expand(
-            false, &cur, n_next, &cand, &cand_len, cands, &table, slots, &stats,
+            false, &cur, n_next, &cand, &cand_len, cands, &table, slots, &stats, false,
         )?;
     }
     let r = report(&tot);

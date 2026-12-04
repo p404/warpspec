@@ -1515,6 +1515,7 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     for k in [
         "ws_seed",
         "ws_expand",
+        "ws_check",
         "ws_filter",
         "ws_vinsert",
         "ws_fingerprints",
@@ -1680,6 +1681,7 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     for k in [
         "ws_seed",
         "ws_expand",
+        "ws_check",
         "ws_filter",
         "ws_vinsert",
         "ws_fingerprints",
@@ -8295,6 +8297,158 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
         let (_, rows) = seen.last().expect("two backends");
         for (backend, r) in &seen {
             assert_eq!(r, rows, "{name}: {backend}'s coverage differs from rustc's");
+        }
+    }
+}
+
+/// Under SYMMETRY, `--compact` and `--spill` check invariants only on genuinely new states
+/// (after hot-set and run deduplication), so an already-visited orbit reached through another
+/// member never raises a false violation on an asymmetric invariant, while a genuine new
+/// violating orbit still fails with exit 12.
+#[test]
+fn compact_symmetry_defers_invariants_past_dedup() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ok_tla = dir.path().join("SymAsymOk.tla");
+    let ok_cfg = dir.path().join("SymAsymOk.cfg");
+    std::fs::write(
+        &ok_tla,
+        "---- MODULE SymAsymOk ----\n\
+         EXTENDS TLC\n\
+         CONSTANTS p1, p2\n\
+         VARIABLE x\n\
+         Init == x = p1\n\
+         Next == x' \\in {p1, p2}\n\
+         Inv == x = p1\n\
+         Sym == Permutations({p1, p2})\n\
+         ====\n",
+    )
+    .expect("write ok tla");
+    std::fs::write(
+        &ok_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Sym\nCONSTANTS\n  p1 = p1\n  p2 = p2\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write ok cfg");
+
+    let bad_tla = dir.path().join("SymAsymBad.tla");
+    let bad_cfg = dir.path().join("SymAsymBad.cfg");
+    std::fs::write(
+        &bad_tla,
+        "---- MODULE SymAsymBad ----\n\
+         EXTENDS TLC\n\
+         CONSTANTS p1, p2\n\
+         VARIABLES x, step\n\
+         Init == x = p1 /\\ step = 0\n\
+         Next == step = 0 /\\ x' = p2 /\\ step' = 1\n\
+         Inv == x = p1\n\
+         Sym == Permutations({p1, p2})\n\
+         ====\n",
+    )
+    .expect("write bad tla");
+    std::fs::write(
+        &bad_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Sym\nCONSTANTS\n  p1 = p1\n  p2 = p2\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write bad cfg");
+
+    let spill_dir = dir.path().join("spill");
+    let spill_arg = spill_dir.to_str().expect("utf-8");
+
+    let out = run(&[
+        "check",
+        ok_tla.to_str().expect("utf-8"),
+        ok_cfg.to_str().expect("utf-8"),
+        "--cpu",
+        "--compact",
+        "64",
+        "--spill",
+        spill_arg,
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "cpu compact+spill ok: {v}");
+    assert_eq!(v["stats"]["distinct"], 1, "{v}");
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        for extra in [
+            vec!["--gpu", "--compact", "64", "--json"],
+            vec!["--gpu", "--compact", "64", "--spill", spill_arg, "--json"],
+        ] {
+            let mut argv = vec![
+                "check",
+                ok_tla.to_str().expect("utf-8"),
+                ok_cfg.to_str().expect("utf-8"),
+            ];
+            argv.extend_from_slice(&extra);
+            let out = run(&argv);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "metal ok {extra:?}: {v}");
+            assert_eq!(v["stats"]["distinct"], 1, "metal ok {extra:?}: {v}");
+
+            let mut argv = vec![
+                "check",
+                bad_tla.to_str().expect("utf-8"),
+                bad_cfg.to_str().expect("utf-8"),
+            ];
+            argv.extend_from_slice(&extra);
+            let out = run(&argv);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "metal bad {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "metal bad {extra:?}: {v}"
+            );
+        }
+
+        // One parent emitting 5 violating successors into a 4-slot level table still reports
+        // the invariant violation in the retained prefix rather than capacity alone.
+        let wide_tla = dir.path().join("WideViol.tla");
+        let wide_cfg = dir.path().join("WideViol.cfg");
+        std::fs::write(
+            &wide_tla,
+            "---- MODULE WideViol ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' \\in 1..5\nInv == x = 0\n====\n",
+        )
+        .expect("write wide tla");
+        std::fs::write(
+            &wide_cfg,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write wide cfg");
+        for extra in [
+            vec![
+                "--gpu",
+                "--compact",
+                "64",
+                "--slots",
+                "4",
+                "--no-trace",
+                "--json",
+            ],
+            vec![
+                "--gpu",
+                "--compact",
+                "64",
+                "--slots",
+                "4",
+                "--spill",
+                spill_arg,
+                "--no-trace",
+                "--json",
+            ],
+        ] {
+            let mut argv = vec![
+                "check",
+                wide_tla.to_str().expect("utf-8"),
+                wide_cfg.to_str().expect("utf-8"),
+            ];
+            argv.extend_from_slice(&extra);
+            let out = run(&argv);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "metal wide {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "metal wide {extra:?}: {v}"
+            );
         }
     }
 }
