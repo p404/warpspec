@@ -221,8 +221,20 @@ impl Inputs {
 }
 
 /// Runs a whole check; every failure ends up as the report's verdict
-pub fn run(opts: CheckOptions) -> Report {
+pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
+    // a POSTCONDITION reads the counterexample, so it is traced even under --no-trace, which
+    // then only keeps it out of the report
+    let cfg = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
+        .ok()
+        .map(|i| i.cfg);
+    let postconditions = cfg
+        .as_deref()
+        .is_some_and(|c| !crate::postcondition::configured(c).is_empty());
+    let hide_trace = opts.no_trace && postconditions && !opts.continue_search;
+    if hide_trace {
+        opts.no_trace = false;
+    }
     let mut draft = Draft::new(Some(&opts.spec));
     draft.mode = match (opts.simulate, opts.dfid) {
         (Some(_), _) => Mode::Simulate,
@@ -241,9 +253,18 @@ pub fn run(opts: CheckOptions) -> Report {
             crate::alias::apply(&run, &mut draft, &mut verdict);
         }
         // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
-        if !crate::postcondition::configured(&check.cfg).is_empty() {
-            crate::postcondition::apply(&check, &mut draft, &mut verdict);
+        if postconditions {
+            let settings = crate::postcondition::RunSettings {
+                workers: draft.threads.unwrap_or(1),
+                deadlock: !opts.no_deadlock
+                    && warpspec_syntax::cfg::parse_file(&check.cfg)
+                        .is_ok_and(|c| c.check_deadlock()),
+            };
+            crate::postcondition::apply(&check, &settings, &mut draft, &mut verdict);
         }
+    }
+    if hide_trace {
+        (draft.trace, draft.lasso_trace, draft.trace_text) = (None, None, None);
     }
     draft.timings.total_s = start.elapsed().as_secs_f64();
     Report { draft, verdict }

@@ -10,7 +10,7 @@
 
 ### POSTCONDITION and TLCExt
 
-- POSTCONDITION is no longer refused. Each one is evaluated once the check is done, as TLC evaluates it: after a search or simulation that found nothing, and after a violation's counterexample. `TLCGet("distinct")`, `"generated"`, `"diameter"`, `"queue"`, `"duration"`, `"stats"` and `"level"` read the finished run, and TLCExt's `CounterExample` and `ToTrace` read the counterexample the check printed. A POSTCONDITION that is false or fails to evaluate prints TLC's error and exits 10 (after a violation, the violation's code stands). This covers trace-validation specs such as EWD998ChanTrace, whose POSTCONDITION reads `TLCGet("stats").diameter`.
+- POSTCONDITION is no longer refused. Each one is evaluated once the check is done, as TLC evaluates it: after a search or simulation that found nothing, and after a violation's counterexample. `TLCGet("distinct")`, `"generated"`, `"diameter"`, `"queue"`, `"duration"`, `"stats"`, `"level"` and `"config"` read the finished run, and TLCExt's `CounterExample` and `ToTrace` read the counterexample the check found, a lasso's closing step included, even under `--no-trace`. A POSTCONDITION that is false or fails to evaluate prints TLC's error and exits 10 (after a violation, the violation's code stands). This covers trace-validation specs such as EWD998ChanTrace, whose POSTCONDITION reads `TLCGet("stats").diameter`.
 - TLCExt's `Trace` works in an ALIAS: the behavior up to each state of the counterexample.
 - `warpspec tlc` prints the state an initial-state PROPERTY fails in, inside the message, as TLC does.
 
