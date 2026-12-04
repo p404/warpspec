@@ -64,7 +64,8 @@ Options:
                       accepted and ignored with a warning: they tune TLC itself
   -dump, -dumpTrace, -generateSpecTE, -userFile, -debugger, -postcondition
                       refused: warpspec has no counterpart yet; `warpspec check --dump-dot`
-                      writes the state graph and `warpspec check --coverage` the coverage
+                      writes the state graph and `warpspec check --coverage` the coverage,
+                      and the cfg's POSTCONDITION names what -postcondition would
 
 The backend is chosen as `warpspec check` chooses it: the GPU when there is one, else the CPU.
 `warpspec check --help` lists warpspec's own options.";
@@ -185,7 +186,10 @@ const UNSUPPORTED: &[(&str, &str)] = &[
         "warpspec writes Print output only to the standard output",
     ),
     ("-debugger", "warpspec has no TLA+ debugger"),
-    ("-postcondition", "warpspec checks no POSTCONDITION"),
+    (
+        "-postcondition",
+        "warpspec reads the POSTCONDITIONs only from the cfg",
+    ),
 ];
 
 /// A TLC command line, parsed
@@ -502,6 +506,7 @@ impl Invocation {
             backend: BackendChoice::from_flags(self.dfid.is_some(), false),
             cpu_backend,
             simulate: self.simulate,
+            replay: None,
             threads: self.workers,
             slots: None,
             compact: None,
@@ -833,7 +838,18 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock) {
             out.push(Msg::new(CODE_GENERAL, Class::Warning, format!("{w}.")));
         }
     }
+    // TLC evaluates the POSTCONDITIONs before it reports a clean finish, and after a
+    // violation's counterexample
+    let post_first = matches!(
+        verdict,
+        Verdict::Passed(_) | Verdict::Simulated | Verdict::PostconditionFailed { .. }
+    );
+    if post_first {
+        postcondition(out, draft);
+    }
     match verdict {
+        // its error is the POSTCONDITION's, already out
+        Verdict::PostconditionFailed { .. } => {}
         Verdict::Passed(s) => out.push(match &s.dfid {
             Some(b) if !b.complete => Msg::new(
                 CODE_GENERAL,
@@ -906,6 +922,10 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock) {
         )),
         v => failure(out, v, draft.trace_text.as_deref(), dfid),
     }
+    // a refused POSTCONDITION is the stop's own message
+    if !post_first && !matches!(verdict, Verdict::Stopped(_)) {
+        postcondition(out, draft);
+    }
     if let Some(s) = counted
         && dfid
     {
@@ -936,6 +956,34 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock) {
         ));
     }
     finish(out, clock);
+}
+
+/// What the POSTCONDITIONs printed, then TLC's error for one that does not hold
+/// (`EC.TLC_POSTCONDITION_FALSE`, `EC.TLC_POSTCONDITION_EVALUATION_ERROR`) or warpspec's for
+/// one it could not evaluate
+fn postcondition(out: &mut Lines, draft: &crate::report::Draft) {
+    let Some(p) = &draft.postcondition else {
+        return;
+    };
+    for line in &p.printed {
+        out.push(Line::Output(line.clone()));
+    }
+    match p.failed() {
+        Some(c) => {
+            let code = match c.holds {
+                crate::postcondition::Holds::False => 2404,
+                _ => 2405,
+            };
+            if let Some(e) = c.tlc_error() {
+                out.push(Msg::new(code, Class::Error, e));
+            }
+        }
+        None => {
+            if let Some(r) = p.refusal() {
+                out.push(Msg::new(CODE_GENERAL, Class::Error, format!("{r}.")));
+            }
+        }
+    }
 }
 
 /// A cfg TLC cannot read, which it reports before SANY parses the spec
@@ -1015,10 +1063,21 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool) {
                 out.push(behavior());
             }
         }
-        Verdict::PropertyViolated { kind, property, .. } if kind == "initial" => out.push(error(
-            2108,
-            format!("Property {property} is violated by the initial state."),
-        )),
+        // TLC prints the initial state inside the message, as the runner's text has it
+        Verdict::PropertyViolated { kind, property, .. } if kind == "initial" => {
+            let state = trace_text
+                .and_then(|t| t.split_once("is violated by the initial state:\n"))
+                .map(|(_, s)| s.trim_end());
+            out.push(error(
+                2108,
+                match state {
+                    Some(s) => {
+                        format!("Property {property} is violated by the initial state:\n{s}\n")
+                    }
+                    None => format!("Property {property} is violated by the initial state."),
+                },
+            ));
+        }
         Verdict::PropertyViolated { property, .. } => {
             out.push(error(
                 2112,

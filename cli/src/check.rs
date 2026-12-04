@@ -13,6 +13,7 @@ use crate::cache::{self, Cache};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
+use crate::generator::AfterCheck;
 use crate::generator::{self, GenFlags, Generated};
 use crate::nvrtc_install;
 use crate::outcome::{Diagnostics, Failure, Stop, StopKind, Verdict, parse_runner};
@@ -122,6 +123,8 @@ pub struct CheckOptions {
     /// `--simulate`: walk random behaviors instead of searching every state; the BFS sizing
     /// options are `None` alongside it
     pub simulate: Option<Simulate>,
+    /// `--replay N`: walk behavior N of the simulation alone, on the CPU
+    pub replay: Option<u64>,
     pub threads: Threads,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
@@ -226,22 +229,32 @@ pub fn run(opts: CheckOptions) -> Report {
         (None, Some(_)) => Mode::Dfid,
         (None, None) => Mode::Exhaustive,
     };
-    let mut alias = None;
-    let mut verdict = run_into(&opts, &mut draft, &mut alias).unwrap_or_else(Verdict::Stopped);
-    // every backend's trace is in the draft by now, so one pass aliases them all
-    if let Some(a) = &alias {
-        crate::alias::apply(a, &mut draft, &mut verdict);
+    let mut after = None;
+    let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
+    if let Some(check) = after {
+        // every backend's trace is in the draft by now, so one pass aliases them all
+        if let Some(name) = crate::alias::configured(&check.cfg) {
+            let run = AliasRun {
+                name,
+                check: check.clone(),
+            };
+            crate::alias::apply(&run, &mut draft, &mut verdict);
+        }
+        // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
+        if !crate::postcondition::configured(&check.cfg).is_empty() {
+            crate::postcondition::apply(&check, &mut draft, &mut verdict);
+        }
     }
     draft.timings.total_s = start.elapsed().as_secs_f64();
     Report { draft, verdict }
 }
 
-/// Runs the check into `report`, setting `alias` when the cfg names an ALIAS its traces are
-/// printed through
+/// Runs the check into `report`, setting `after` once the generator and the inputs that
+/// evaluate the cfg's ALIAS and POSTCONDITIONs over the finished check are known
 fn run_into(
     opts: &CheckOptions,
     report: &mut Draft,
-    alias: &mut Option<AliasRun>,
+    after: &mut Option<AfterCheck>,
 ) -> Result<Verdict, Stop> {
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     report.simulation = opts.simulate.map(|plan| Simulation { plan, run: None });
@@ -255,8 +268,7 @@ fn run_into(
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
-    *alias = crate::alias::configured(&inputs.cfg).map(|name| AliasRun {
-        name,
+    *after = Some(AfterCheck {
         gen_bin: gen_bin.clone(),
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
@@ -434,6 +446,11 @@ fn run_into(
                 .gpu_blockers
                 .clone()
                 .expect("a GPU check's generation, run or recorded, holds its blockers");
+            // a simulation checks the PROPERTIES on each behavior, on the CPU
+            let blockers = match opts.simulate {
+                Some(_) => crate::gpu_sim::for_simulation(blockers),
+                None => blockers,
+            };
             if blockers.is_empty() {
                 backend
             } else {
@@ -1278,7 +1295,10 @@ pub(crate) fn describe(report: &mut Draft, opts: &CheckOptions, backend: &Backen
 /// How to run the runner for `opts`, on the GPU driver when `gpu`
 pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
     let search = match (opts.simulate, opts.dfid) {
-        (Some(sim), _) => Search::Simulate(sim),
+        (Some(sim), _) => match opts.replay {
+            Some(behavior) => Search::Replay { sim, behavior },
+            None => Search::Simulate(sim),
+        },
         (None, Some(depth)) => Search::Dfid(depth),
         (None, None) => Search::Bfs(Box::new(runner::Bfs {
             slots: opts.slots,

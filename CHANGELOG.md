@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Simulation checks PROPERTIES
+
+- `--simulate` checks the cfg's PROPERTIES on each behavior it walks, as TLC's simulator does, instead of refusing them: an action property (`[][A]_v`) on every step, and a temporal one (`<>P`, `[]<>P`, `<>[]P`, `~>`, under the SPECIFICATION's fairness) over each behavior with its states stuttering. A violation prints TLC's message and counterexample (a lasso for a temporal one) and exits 13. Initial-state properties are checked too, as TLC's breadth-first search checks them; TLC's simulator skips them.
+- The GPU simulation kernels check only invariants and deadlock, so a model with PROPERTIES simulates on the CPU under the default backend, with a note naming them. `--gpu --simulate` stops with one blocker per PROPERTY and a hint to pass `--skip-liveness` (which keeps the GPU) or `--cpu`.
+- `--replay N` (with `--simulate` and `--seed`) walks behavior `N` alone, and a failing run's last line names it. `--traces` is an alias of `--num-traces`, TLC's `-simulate num=N`.
+
+### POSTCONDITION and TLCExt
+
+- POSTCONDITION is no longer refused. Each one is evaluated once the check is done, as TLC evaluates it: after a search or simulation that found nothing, and after a violation's counterexample. `TLCGet("distinct")`, `"generated"`, `"diameter"`, `"queue"`, `"duration"`, `"stats"` and `"level"` read the finished run, and TLCExt's `CounterExample` and `ToTrace` read the counterexample the check printed. A POSTCONDITION that is false or fails to evaluate prints TLC's error and exits 10 (after a violation, the violation's code stands). This covers trace-validation specs such as EWD998ChanTrace, whose POSTCONDITION reads `TLCGet("stats").diameter`.
+- TLCExt's `Trace` works in an ALIAS: the behavior up to each state of the counterexample.
+- `warpspec tlc` prints the state an initial-state PROPERTY fails in, inside the message, as TLC does.
+
 ## [0.2.1] - 2026-12-03
 
 - The five platform binary npm packages moved to the `@warpspec` scope: `@warpspec/linux-x64-gnu`, `@warpspec/linux-arm64-gnu`, `@warpspec/darwin-arm64`, `@warpspec/darwin-x64` and `@warpspec/win32-x64-msvc`. npm's spam check refused the unscoped Windows package name, so scoped names let Windows npm installs work. `npx warpspec` and `npm install -g warpspec` are unchanged.
