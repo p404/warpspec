@@ -699,16 +699,28 @@ fn bv(v: &V) -> R<String> {
     }
 }
 
-/// The product of a slot's branch-count factors as a u32 expression
-pub fn mult_expr(vs: &[V]) -> R<String> {
-    if vs.is_empty() {
-        return Ok("1u32".into());
+/// Largest branch-count multiplicity that fits in the upper 30 bits of `build`'s u32 result;
+/// a product above this is reported as 0 so `successors` emits once and flags overflow
+pub const MULT_MAX: u64 = 0x3fff_ffff;
+
+/// Constant product (or `None` on overflow past `MULT_MAX`) and runtime i64 factor expressions
+/// for a slot's branch count
+pub fn mult_factors(vs: &[V]) -> R<(Option<u64>, Vec<String>)> {
+    let mut c: Option<u64> = Some(1);
+    let mut rt = Vec::new();
+    for v in vs {
+        match v {
+            V::C(CV::Int(n)) => {
+                c = c.and_then(|acc| {
+                    let f = u64::try_from(*n).ok().filter(|&f| f > 0 && f <= MULT_MAX)?;
+                    acc.checked_mul(f).filter(|&p| p <= MULT_MAX)
+                });
+            }
+            V::I(code) => rt.push(code.clone()),
+            _ => return Err(format!("expected an integer, got {v:?}")),
+        }
     }
-    let parts: R<Vec<String>> = vs
-        .iter()
-        .map(|v| iv(v).map(|x| format!("(({x}) as u32)")))
-        .collect();
-    Ok(parts?.join(" * "))
+    Ok((c, rt))
 }
 
 fn iv(v: &V) -> R<String> {
@@ -2169,7 +2181,7 @@ impl<'a> Gen<'a> {
                 "+" => CV::Int(fit(x.checked_add(y).ok_or_else(ovf)?)?),
                 "-" => CV::Int(fit(x.checked_sub(y).ok_or_else(ovf)?)?),
                 "*" => CV::Int(fit(x.checked_mul(y).ok_or_else(ovf)?)?),
-                "\\div" => CV::Int(div_floor(x, y).ok_or_else(ovf)?),
+                "\\div" => CV::Int(fit(div_floor(x, y).ok_or_else(ovf)?)?),
                 "%" if y > 0 => CV::Int(x.rem_euclid(y)),
                 "%" => return Err(ovf()),
                 "^" => CV::Int(fit(u32::try_from(y)
@@ -2264,7 +2276,7 @@ impl<'a> Gen<'a> {
                 if !known {
                     self.check(cx, ok, Kind::Error);
                 }
-                return self.arith_div(cx, op, x, y, ra, &b);
+                return self.arith_div(cx, op, x, y, ra, rb, &b);
             }
             "<" => V::B(self.t(cx, "bool", format!("{x} < {y}"))),
             "<=" | "=<" | "\\leq" => V::B(self.t(cx, "bool", format!("{x} <= {y}"))),
@@ -2276,6 +2288,7 @@ impl<'a> Gen<'a> {
     }
 
     /// A runtime \\div or %, its divisor already checked nonzero
+    #[allow(clippy::too_many_arguments)]
     fn arith_div(
         &self,
         cx: &mut Cx,
@@ -2283,6 +2296,7 @@ impl<'a> Gen<'a> {
         x: String,
         y: String,
         ra: Option<(i64, i64)>,
+        rb: Option<(i64, i64)>,
         b: &V,
     ) -> R<V> {
         Ok(match op {
@@ -2306,7 +2320,22 @@ impl<'a> Gen<'a> {
                         "if {y} == 0 {{ 0 }} else {{ {x}.div_euclid({y}) - (({y} < 0 && {x}.rem_euclid({y}) != 0) as i64) }}"
                     ),
                 };
-                self.ti(cx, e, r)
+                let v = self.ti(cx, e, r);
+                // TLC's integers are 32-bit; i32::MIN \div -1 leaves that range
+                let (lo, hi) = (i64::from(i32::MIN), i64::from(i32::MAX));
+                let can_overflow = !r.is_some_and(|(a, b)| a >= lo && b <= hi)
+                    && !matches!(b, V::C(CV::Int(d)) if *d != -1)
+                    && !ra.is_some_and(|(a, _)| a > lo)
+                    && !rb.is_some_and(|(blo, bhi)| blo > -1 || bhi < -1);
+                if can_overflow {
+                    let c = iv(&v)?;
+                    self.check(
+                        cx,
+                        format!("({lo}i64 <= {c} && {c} <= {hi}i64)"),
+                        Kind::Error,
+                    );
+                }
+                v
             }
             "%" => {
                 let r = match b {
@@ -7118,6 +7147,85 @@ impl<'a> Gen<'a> {
         walk(self, e, env, &mut Vec::new())
     }
 
+    /// Combines two branch multiplicities (`a * b` when `mul`, `a + b` otherwise), saturating
+    /// at `MULT_MAX + 1` in `i64` arithmetic so nested multiplicities past 2^30 (e.g.
+    /// `\A i \in 1..31 : (TRUE \/ TRUE)`) reach the `r >> 2 == 0` overflow sentinel rather than
+    /// aborting earlier with a 32-bit TLA+ integer overflow error that hides invariant checks
+    fn mult_combine(&self, cx: &mut Cx, mul: bool, a: V, b: V) -> R<V> {
+        use V::C;
+        const CAP: i64 = MULT_MAX as i64 + 1;
+        match (&a, &b) {
+            (C(CV::Int(x)), C(CV::Int(y))) => {
+                let v = if mul {
+                    x.saturating_mul(*y)
+                } else {
+                    x.saturating_add(*y)
+                };
+                return Ok(C(CV::Int(v.min(CAP))));
+            }
+            (C(CV::Int(0)), _) if mul => return Ok(C(CV::Int(0))),
+            (_, C(CV::Int(0))) if mul => return Ok(C(CV::Int(0))),
+            (C(CV::Int(1)), _) if mul => return Ok(b),
+            (_, C(CV::Int(1))) if mul => return Ok(a),
+            (C(CV::Int(0)), _) if !mul => return Ok(b),
+            (_, C(CV::Int(0))) if !mul => return Ok(a),
+            _ => {}
+        }
+        let x = iv(&a)?;
+        let y = iv(&b)?;
+        let expr = if mul {
+            format!("({x}) * ({y})")
+        } else {
+            format!("({x}) + ({y})")
+        };
+        let bounds = self
+            .irange(&a)
+            .zip(self.irange(&b))
+            .map(|((al, ah), (bl, bh))| {
+                let lo = if mul {
+                    al.saturating_mul(bl)
+                } else {
+                    al.saturating_add(bl)
+                }
+                .clamp(0, CAP);
+                let hi = if mul {
+                    ah.saturating_mul(bh)
+                } else {
+                    ah.saturating_add(bh)
+                }
+                .clamp(0, CAP);
+                (lo, hi)
+            });
+        if let Some((lo, hi)) = bounds
+            && hi <= CAP
+            && self
+                .irange(&a)
+                .zip(self.irange(&b))
+                .is_some_and(|((_, ah), (_, bh))| {
+                    (if mul {
+                        ah.saturating_mul(bh)
+                    } else {
+                        ah.saturating_add(bh)
+                    }) <= CAP
+                })
+        {
+            let t = self.t(cx, "i64", expr);
+            self.ibounds.borrow_mut().insert(t.clone(), (lo, hi));
+            return Ok(V::I(t));
+        }
+        // Every operand of `mult` is in `0..=CAP` (`2^30`), so `x * y <= 2^60` never overflows i64
+        let raw = self.t(cx, "i64", expr);
+        let t = self.t(
+            cx,
+            "i64",
+            format!("if {raw} > {CAP}i64 {{ {CAP}i64 }} else {{ {raw} }}"),
+        );
+        self.ibounds
+            .borrow_mut()
+            .insert(t.clone(), bounds.unwrap_or((0, CAP)));
+        Ok(V::I(t))
+    }
+
     /// The number of branches TLC's successor walk forks a primeless `e` into: `\/`
     /// adds, `/\` and `\A` multiply, `\E` sums over its witnesses, IF and CASE take
     /// their arm (Tool.java getNextStates); any other formula is 1 if true, else 0
@@ -7133,7 +7241,7 @@ impl<'a> Gen<'a> {
                     // later one's checks need the earlier ones to yield
                     let go = self.positive(cx, acc.clone())?;
                     let m = self.mult_after(cx, env, &go, true, x)?;
-                    acc = self.arith(cx, "*", acc, m)?;
+                    acc = self.mult_combine(cx, true, acc, m)?;
                     if matches!(acc, C(CV::Int(0))) {
                         break;
                     }
@@ -7144,7 +7252,7 @@ impl<'a> Gen<'a> {
                 let mut acc = zero();
                 for x in xs {
                     let m = self.mult(cx, env, x)?;
-                    acc = self.arith(cx, "+", acc, m)?;
+                    acc = self.mult_combine(cx, false, acc, m)?;
                 }
                 acc
             }
@@ -7163,11 +7271,11 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     let m = self.select(cx, &g, m, if *all { one() } else { zero() })?;
-                    acc = self.arith(cx, if *all { "*" } else { "+" }, acc, m)?;
+                    acc = self.mult_combine(cx, *all, acc, m)?;
                 }
                 if !ones.is_empty() {
                     let n = self.count(cx, ones)?;
-                    acc = self.arith(cx, "+", acc, n)?;
+                    acc = self.mult_combine(cx, false, acc, n)?;
                 }
                 acc
             }

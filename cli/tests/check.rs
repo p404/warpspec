@@ -8298,3 +8298,141 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
         }
     }
 }
+
+/// Soundness regressions verified across CPU backends (and Metal on Apple Silicon):
+/// 1. An action whose primeless branch multiplicity is a multiple of 2^30 must never silently
+///    drop transitions: an invariant violation still fails with exit 12 and a trace, and a safe
+///    model stops with exit 75 instead of miscounting generated states.
+/// 2. Runtime `i32::MIN \div -1` overflows TLC's 32-bit integers and stops with exit 75.
+/// 3. Shadowing a standard module or putting an ASSUME in a local proof module is refused.
+#[test]
+fn soundness_regressions_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let write = |name: &str, tla: &str, cfg: &str| -> (String, String) {
+        let p = dir.path().join(format!("{name}.tla"));
+        let c = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(&p, tla).expect("write tla");
+        std::fs::write(&c, cfg).expect("write cfg");
+        (
+            p.to_str().expect("utf-8").to_string(),
+            c.to_str().expect("utf-8").to_string(),
+        )
+    };
+
+    // 1a. Multiplicity 2^30 (1024^3) reaching an invariant violation -> exit 12 with trace
+    let (mult_viol_tla, mult_viol_cfg) = write(
+        "MultViol",
+        "---- MODULE MultViol ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext ==\n    /\\ \\E a \\in 1..1024 : TRUE\n    /\\ \\E b \\in 1..1024 : TRUE\n    /\\ \\E c \\in 1..1024 : TRUE\n    /\\ x' = 1\nInv == x = 0\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    // 1b. Multiplicity 2^30 when invariant holds -> exit 75 (overflow, not silent 0 ok)
+    let (mult_ovf_tla, mult_ovf_cfg) = write(
+        "MultOvf",
+        "---- MODULE MultOvf ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext ==\n    /\\ \\E a \\in 1..1024 : TRUE\n    /\\ \\E b \\in 1..1024 : TRUE\n    /\\ \\E c \\in 1..1024 : TRUE\n    /\\ x' = 1\nInv == x \\in {0, 1}\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    // 2. Runtime i32::MIN \div -1 -> exit 75 (integer overflow error)
+    let (div_tla, div_cfg) = write(
+        "DivMinNeg1",
+        "---- MODULE DivMinNeg1 ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x \\in {-2147483647 - 1, 0} /\\ y \\in {-1, 1}\nNext == x' = (IF (x \\div y) > 0 THEN 0 ELSE x) /\\ UNCHANGED y\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            &mult_viol_tla,
+            &mult_viol_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "MultViol {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "MultViol {backend}: {v}");
+        let trace = v["trace"].as_array().expect("MultViol trace");
+        assert_eq!(trace.len(), 2, "MultViol {backend}: {v}");
+        assert_eq!(trace[0]["vars"]["x"], 0);
+        assert_eq!(trace[1]["vars"]["x"], 1);
+
+        let out = run(&[
+            "check",
+            &mult_ovf_tla,
+            &mult_ovf_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "MultOvf {backend}: {v}");
+        assert_eq!(v["result"], "error", "MultOvf {backend}: {v}");
+
+        let out = run(&[
+            "check",
+            &div_tla,
+            &div_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "DivMinNeg1 {backend}: {v}");
+        assert_eq!(v["result"], "error", "DivMinNeg1 {backend}: {v}");
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        let out = run(&["check", &mult_viol_tla, &mult_viol_cfg, "--gpu", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "MultViol metal: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "MultViol metal: {v}");
+        let trace = v["trace"].as_array().expect("MultViol metal trace");
+        assert_eq!(trace.len(), 2, "MultViol metal: {v}");
+        assert_eq!(trace[0]["vars"]["x"], 0);
+        assert_eq!(trace[1]["vars"]["x"], 1);
+
+        let out = run(&["check", &mult_ovf_tla, &mult_ovf_cfg, "--gpu", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "MultOvf metal: {v}");
+        assert_eq!(v["result"], "error", "MultOvf metal: {v}");
+
+        let out = run(&["check", &div_tla, &div_cfg, "--gpu", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "DivMinNeg1 metal: {v}");
+        assert_eq!(v["result"], "error", "DivMinNeg1 metal: {v}");
+    }
+
+    // 3. Shadowed local standard / proof module with ASSUME FALSE -> refused (exit 1, not 0)
+    let shadow_dir = tempfile::tempdir().expect("shadow dir");
+    std::fs::write(
+        shadow_dir.path().join("TLAPS.tla"),
+        "---- MODULE TLAPS ----\nASSUME FALSE\n====\n",
+    )
+    .expect("write TLAPS");
+    let shadow_tla = shadow_dir.path().join("Main.tla");
+    let shadow_cfg = shadow_dir.path().join("Main.cfg");
+    std::fs::write(
+        &shadow_tla,
+        "---- MODULE Main ----\nEXTENDS Naturals, TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+    )
+    .expect("write Main");
+    std::fs::write(&shadow_cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").expect("write cfg");
+    let out = run(&[
+        "check",
+        shadow_tla.to_str().expect("utf-8"),
+        shadow_cfg.to_str().expect("utf-8"),
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "shadow TLAPS: {v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("local proof module TLAPS contains an ASSUME")),
+        "{v}"
+    );
+}

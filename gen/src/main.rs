@@ -127,7 +127,18 @@ struct Args {
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
 const DEFAULT_INT_BITS: u32 = 5;
 
-/// Modules TLC builds in, which are never read from source here
+/// Proof modules whose theorems and proof tags the generator skips
+const PROOF: &[&str] = &[
+    "TLAPS",
+    "NaturalsInduction",
+    "WellFoundedInduction",
+    "FiniteSetTheorems",
+    "SequenceTheorems",
+    "SequencesExtTheorems",
+    "FunctionTheorems",
+];
+
+/// Modules TLC builds in or that only hold TLAPS proofs, which are never read from source here
 const STANDARD: &[&str] = &[
     "Naturals",
     "Integers",
@@ -335,18 +346,85 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         levels,
     };
     for file in checked.sources() {
+        // a module copied out of the root file has the root file's path
+        let shown = file.path.as_ref().map_or_else(
+            || format!("(built-in) {}.tla", file.name),
+            |p| p.display().to_string(),
+        );
         if STANDARD.contains(&&*file.name) {
+            let is_proof = PROOF.contains(&&*file.name);
+            let builtin = if is_proof {
+                bundled::is_builtin_text(&file.name, &file.text)
+            } else {
+                file.standard
+                    || warpspec_syntax::standard_source(&file.name)
+                        .is_some_and(|s| s == &*file.text)
+            };
+            if !builtin {
+                if !is_proof {
+                    bail!(
+                        "{shown}: shadows standard module {}, which the generator evaluates natively",
+                        file.name
+                    );
+                }
+                for ext in &file.module.extends {
+                    if !STANDARD.contains(&&*ext.name) {
+                        bail!(
+                            "{shown}: local proof module {} EXTENDS {}, which the generator skips",
+                            file.name,
+                            ext.name
+                        );
+                    }
+                }
+                for unit in &file.module.units {
+                    match unit {
+                        warpspec_syntax::ast::Unit::Assume { .. } => bail!(
+                            "{shown}: local proof module {} contains an ASSUME, which the generator skips",
+                            file.name
+                        ),
+                        warpspec_syntax::ast::Unit::Instance { .. } => bail!(
+                            "{shown}: local proof module {} contains an INSTANCE, which the generator skips",
+                            file.name
+                        ),
+                        warpspec_syntax::ast::Unit::Module(_) => bail!(
+                            "{shown}: local proof module {} contains a nested module, which the generator skips",
+                            file.name
+                        ),
+                        warpspec_syntax::ast::Unit::Def(def)
+                            if matches!(
+                                def.kind,
+                                warpspec_syntax::ast::DefKind::Instance { .. }
+                            ) =>
+                        {
+                            bail!(
+                                "{shown}: local proof module {} contains an INSTANCE, which the generator skips",
+                                file.name
+                            );
+                        }
+                        warpspec_syntax::ast::Unit::Def(def)
+                            if STANDARD_OPS.contains(&&*def.name.name)
+                                || !def
+                                    .name
+                                    .name
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                        {
+                            bail!(
+                                "{shown}: local proof module {} defines {}, which shadows a standard operator",
+                                file.name,
+                                def.name.name
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if let Ok(m) = warpspec_syntax::lower::lower(&file.module) {
                 uses.standard_defs
                     .extend(m.defs.iter().map(|d| d.name.clone()));
             }
             continue;
         }
-        // a module copied out of the root file has the root file's path
-        let shown = file.path.as_ref().map_or_else(
-            || format!("(built-in) {}.tla", file.name),
-            |p| p.display().to_string(),
-        );
         if bundled::is_builtin_text(&file.name, &file.text) {
             uses.builtin_text.insert(file.name.to_string());
         }
@@ -7118,5 +7196,193 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         let (out, gpu) = (dir.join("m.rs"), via_sub("gpu.json"));
         distinct_outputs(&inputs, &[("OUT", &out), ("--gpu-eligibility", &gpu)]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A local copy that modifies a standard module, or a local proof module containing an
+    /// ASSUME or shadowing a standard operator, is refused rather than silently skipped; an
+    /// unmodified standard/proof copy or a proof module with only theorems still compiles
+    #[test]
+    fn local_standard_and_proof_module_shadows_are_refused() {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let main = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+        let err = compile_main(
+            "shadow-nat",
+            &[("Naturals", "ASSUME FALSE\nNat == {0}"), ("Main", main)],
+            cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("shadows standard module Naturals"), "{err}");
+
+        let tlc_main = "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+        let err = compile_main(
+            "shadow-tlc",
+            &[("TLC", "PrintT(v) == FALSE"), ("Main", tlc_main)],
+            cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("shadows standard module TLC"), "{err}");
+
+        let tlaps_main = "EXTENDS Naturals, TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+        let err = compile_main(
+            "shadow-tlaps-assume",
+            &[("TLAPS", "ASSUME FALSE"), ("Main", tlaps_main)],
+            cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("local proof module TLAPS contains an ASSUME"),
+            "{err}"
+        );
+
+        let err = compile_main(
+            "shadow-tlaps-op",
+            &[("TLAPS", "Len(s) == 999"), ("Main", tlaps_main)],
+            cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("local proof module TLAPS defines Len"),
+            "{err}"
+        );
+
+        let err = compile_main(
+            "shadow-proof-sym-op",
+            &[
+                (
+                    "Main",
+                    "EXTENDS Naturals, TLAPS\nVARIABLE x\nInit == x = 0\nNext == x' = 1 + 1",
+                ),
+                ("TLAPS", "a + b == 0"),
+            ],
+            cfg,
+        )
+        .expect_err("symbolic operator redefinition in local proof module must be refused")
+        .to_string();
+        assert!(
+            err.contains("local proof module TLAPS defines +, which shadows a standard operator"),
+            "{err}"
+        );
+
+        let err = compile_main(
+            "shadow-proof-extends",
+            &[
+                (
+                    "Main",
+                    "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+                ),
+                ("TLAPS", "EXTENDS Helper"),
+                ("Helper", "ASSUME FALSE"),
+            ],
+            cfg,
+        )
+        .expect_err("local proof module extending non-standard module must be refused")
+        .to_string();
+        assert!(
+            err.contains("local proof module TLAPS EXTENDS Helper, which the generator skips"),
+            "{err}"
+        );
+
+        // a local proof module with only theorems (no top-level ASSUME or standard-op shadow)
+        // still compiles cleanly
+        compile_main(
+            "local-tlaps-theorem",
+            &[
+                ("TLAPS", "THEOREM T == TRUE = TRUE\nOBVIOUS"),
+                ("Main", tlaps_main),
+            ],
+            cfg,
+        )
+        .expect("a theorem-only local proof module still compiles");
+
+        // an exact copy of a standard module on disk still compiles cleanly
+        let std_nat = warpspec_syntax::standard_source("Naturals").unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("tla-gpu-gen-exact-nat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Naturals.tla"), std_nat).unwrap();
+        std::fs::write(
+            dir.join("Main.tla"),
+            format!("---- MODULE Main ----\n{main}\n====\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("Main.cfg"), cfg).unwrap();
+        let args = Args::parse_from([
+            "tla-gpu-gen",
+            dir.join("Main.tla").to_str().unwrap(),
+            dir.join("Main.cfg").to_str().unwrap(),
+            dir.join("out.rs").to_str().unwrap(),
+        ]);
+        let res = compile(
+            &args,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut BTreeSet::new(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        res.expect("an unmodified local Naturals.tla still compiles");
+    }
+
+    /// `i32::MIN \div -1` overflows TLC's 32-bit integers, both in constant folding and in
+    /// runtime arithmetic
+    #[test]
+    fn div_min_int_by_minus_one_overflows() {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let constant = "EXTENDS Integers\nVARIABLE x\nASSUME ((-2147483647 - 1) \\div (-1)) > 0\nInit == x = 0\nNext == UNCHANGED x";
+        let err = compile_main("div-const-ovf", &[("Main", constant)], cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflows TLC's integers"), "{err}");
+
+        let runtime = "EXTENDS Integers\nVARIABLES x, y\nInit == x \\in {-2147483647 - 1, 0} /\\ y \\in {-1, 1}\nNext == x' = (IF (x \\div y) > 0 THEN 0 ELSE x) /\\ UNCHANGED y";
+        let (m, r) = compile_model("div-rt-ovf", &[("Main", runtime)], cfg).unwrap();
+        let rs = emit::file(&m, &r);
+        assert!(
+            rs.contains("-2147483648i64 <=") && rs.contains("<= 2147483647i64"),
+            "runtime \\div with -1 divisor must guard against i32::MIN overflow:\n{rs}"
+        );
+
+        let safe = "EXTENDS Integers\nVARIABLE x\nInit == x \\in {-10, 10}\nNext == x' = x \\div 2";
+        let (m_safe, r_safe) = compile_model("div-safe", &[("Main", safe)], cfg).unwrap();
+        let rs_safe = emit::file(&m_safe, &r_safe);
+        assert!(
+            !rs_safe.contains("-2147483648i64 <="),
+            "division by constant 2 needs no i32 overflow guard:\n{rs_safe}"
+        );
+    }
+
+    /// Branch multiplicities at or above 2^30 do not wrap modulo 2^30 in `build`'s packed u32:
+    /// constant overflow emits the 0 sentinel directly and runtime factors multiply in u64 with
+    /// an exact `MULT_MAX` bound, lowering cleanly to MSL and CUDA
+    #[test]
+    fn branch_multiplicity_overflow_uses_zero_sentinel_and_lowers() {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let const_ovf = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == /\\ \\E a \\in 1..1024 : TRUE\n        /\\ \\E b \\in 1..1024 : TRUE\n        /\\ \\E c \\in 1..1024 : TRUE\n        /\\ x' = 1\nInv == x = 0";
+        let (m, r) = compile_model("mult-const-ovf", &[("Main", const_ovf)], cfg).unwrap();
+        let rs = emit::file(&m, &r);
+        assert!(rs.contains("(0 << 2) | BUILT"), "{rs}");
+        let ir = warpspec_lir::lower(&rs).expect("constant mult overflow lowers to LIR");
+        warpspec_lir::emit(&ir, Dialect::Msl).expect("lowers to MSL");
+        warpspec_lir::emit(&ir, Dialect::Cuda).expect("lowers to CUDA");
+
+        let rt_mult = "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..2\nNext == /\\ \\E a \\in 1..4 : a > x\n        /\\ \\E b \\in 1..4 : b > x\n        /\\ x' = x\nInv == TRUE";
+        let (m2, r2) = compile_model("mult-rt", &[("Main", rt_mult)], cfg).unwrap();
+        let rs2 = emit::file(&m2, &r2);
+        assert!(rs2.contains("let mut km: u64 ="), "{rs2}");
+        assert!(rs2.contains("1073741823"), "{rs2}");
+        let ir2 = warpspec_lir::lower(&rs2).expect("runtime mult lowers to LIR");
+        warpspec_lir::emit(&ir2, Dialect::Msl).expect("lowers to MSL");
+        warpspec_lir::emit(&ir2, Dialect::Cuda).expect("lowers to CUDA");
+
+        // Nested multiplicity past i32::MAX (`2^31`) saturates cleanly into the overflow sentinel
+        // (keeping `BUILT`) rather than failing earlier as a 32-bit integer arithmetic error.
+        let nested = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (\\A i \\in 1..31 : (TRUE \\/ TRUE)) /\\ x' = 1\nInv == x = 0";
+        let (m3, r3) = compile_model("mult-nested", &[("Main", nested)], cfg).unwrap();
+        let rs3 = emit::file(&m3, &r3);
+        assert!(rs3.contains("(0 << 2) | BUILT"), "{rs3}");
     }
 }

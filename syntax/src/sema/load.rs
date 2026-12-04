@@ -58,6 +58,14 @@ const STANDARD_MODULES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The text of standard module `name` built into this crate, if any
+pub fn standard_source(name: &str) -> Option<&'static str> {
+    STANDARD_MODULES
+        .iter()
+        .find(|(standard, _)| *standard == name)
+        .map(|&(_, src)| src)
+}
+
 /// One parsed file of a spec
 #[derive(Clone, Debug)]
 pub struct SourceFile {

@@ -26,15 +26,16 @@ const TRACED_TAIL: &str = "        }
 /// One build of slot `k`, emitted once per copy TLC counts, as `successors` emits them
 const TRACED: &str = "            State t = s;
             uint r = m_build(s, t, k);
+            uint cnt = (r >> 2) == 0u ? 1u : (r >> 2);
             if ((r & 3u) != m_DISABLED) {
-                n += r >> 2;
+                n += cnt;
             }
             if ((r & 3u) == m_BUILT) {
-                for (uint j = r >> 2; j > 0u; j--) {
+                for (uint j = cnt; j > 0u; j--) {
                     f.emit(k, t);
                 }
             }
-            if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {
+            if ((r & 3u) == m_OVERFLOW || ((r & 3u) != m_DISABLED && (r >> 2) == 0u)) {
                 f.overflow(k);
             }
 ";
@@ -43,15 +44,16 @@ const TRACED_FAMILY: &str = "            array<ulong, @FAM@> it = ws_fill<ulong,
             while (true) {
                 State t = s;
                 uint r = m_build(s, t, k, it);
+                uint cnt = (r >> 2) == 0u ? 1u : (r >> 2);
                 if ((r & 3u) != m_DISABLED) {
-                    n += r >> 2;
+                    n += cnt;
                 }
                 if ((r & 3u) == m_BUILT) {
-                    for (uint j = r >> 2; j > 0u; j--) {
+                    for (uint j = cnt; j > 0u; j--) {
                         f.emit(k, t);
                     }
                 }
-                if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {
+                if ((r & 3u) == m_OVERFLOW || ((r & 3u) != m_DISABLED && (r >> 2) == 0u)) {
                     f.overflow(k);
                 }
                 if (m_cursor_done(it)) {

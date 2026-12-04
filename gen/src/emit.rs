@@ -151,14 +151,19 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
     }
     roots.extend(sl.writes.iter().map(|w| w.3.as_str()));
     // the result is (branch count << 2) | outcome; the count is how many times TLC
-    // generates this successor
-    let k = crate::stage::mult_expr(&sl.cx.mult).expect("branch count is an integer");
+    // generates this successor, or 0 when the product exceeds MULT_MAX (2^30 - 1)
+    let (mult_const, mult_rt) =
+        crate::stage::mult_factors(&sl.cx.mult).expect("branch count is an integer");
     let kc = if sl.cx.mult.is_empty() {
         "1".to_string()
+    } else if mult_const.is_none() {
+        "0".to_string()
     } else {
         "k".to_string()
     };
-    roots.push(&k);
+    if mult_const.is_some() {
+        roots.extend(mult_rt.iter().map(|s| s.as_str()));
+    }
     // a model that runs TLC's runtime operators builds every slot, so the slot checks its own
     // guards, after the effects TLC evaluates before them
     let rt = m.rt.is_some();
@@ -230,8 +235,30 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
         write!(o, "{ind}    DISABLED\n{ind}}}").unwrap();
         return o;
     }
-    if !sl.cx.mult.is_empty() {
-        writeln!(o, "{ind}    let k: u32 = {k};").unwrap();
+    if !sl.cx.mult.is_empty()
+        && let Some(c) = mult_const
+    {
+        let max = crate::stage::MULT_MAX;
+        if mult_rt.is_empty() {
+            writeln!(o, "{ind}    let k: u32 = {c}u32;").unwrap();
+        } else if c == 1 && mult_rt.len() == 1 {
+            let x = &mult_rt[0];
+            writeln!(
+                o,
+                "{ind}    let kf0: i64 = {x};\n{ind}    let k: u32 = if kf0 <= 0i64 || kf0 > {max}i64 {{ 0u32 }} else {{ kf0 as u32 }};"
+            )
+            .unwrap();
+        } else {
+            writeln!(o, "{ind}    let mut km: u64 = {c}u64;").unwrap();
+            for (i, x) in mult_rt.iter().enumerate() {
+                writeln!(
+                    o,
+                    "{ind}    let kf{i}: i64 = {x};\n{ind}    if km == 0u64 || kf{i} <= 0i64 || kf{i} > {max}i64 {{\n{ind}        km = 0u64;\n{ind}    }} else {{\n{ind}        km *= kf{i} as u64;\n{ind}        if km > {max}u64 {{\n{ind}            km = 0u64;\n{ind}        }}\n{ind}    }}"
+                )
+                .unwrap();
+            }
+            writeln!(o, "{ind}    let k: u32 = km as u32;").unwrap();
+        }
     }
     // TLC's errors building the successor come before any pruning; then its CONSTRAINT, the
     // bounds and the conjuncts left over, an error evaluating which stops the run; then its
@@ -422,22 +449,30 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let r = build(s, &mut t, k);
             let c = r & 3;
             if c != DISABLED {
-                // one emit site; a slot whose fork TLC counts j times emits j times
-                let mut j = r >> 2;
+                // one emit site; a slot whose fork TLC counts j times emits j times;
+                // r >> 2 == 0 signals a multiplicity past 2^30 - 1: emit once so any invariant
+                // violation is still caught, and flag overflow so the run does not miscount
+                let mult_ovf = (r >> 2) == 0;
+                let mut j = if mult_ovf { 1 } else { r >> 2 };
+                if 0xffff_ffffu32 - n < j {
+                    n = 0xffff_ffffu32;
+                } else {
+                    n += j;
+                }
                 while j > 0 {
                     j -= 1;
-                    n += 1;
                     sink.generated();
                     if c == BUILT {
                         sink.emit(&t);
-                    } else if c == OVERFLOW {
+                    }
+                    if c == OVERFLOW || mult_ovf {
                         sink.overflow();
                     }
                 }
-                if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+                if S::PRUNED && c == CONSTRAINED {
                     let code = pruned(s, k, &[]);
                     // once per generated copy, as TLC checks and reports each
-                    let mut j = r >> 2;
+                    let mut j = if mult_ovf { 1 } else { r >> 2 };
                     while code != 0 && j > 0 {
                         j -= 1;
                         sink.pruned(code);
@@ -473,22 +508,30 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                 let r = build(s, &mut t, k, &mut it);
                 let c = r & 3;
                 if c != DISABLED {
-                    // one emit site; a slot whose fork TLC counts j times emits j times
-                    let mut j = r >> 2;
+                    // one emit site; a slot whose fork TLC counts j times emits j times;
+                    // r >> 2 == 0 signals a multiplicity past 2^30 - 1: emit once so any invariant
+                    // violation is still caught, and flag overflow so the run does not miscount
+                    let mult_ovf = (r >> 2) == 0;
+                    let mut j = if mult_ovf { 1 } else { r >> 2 };
+                    if 0xffff_ffffu32 - n < j {
+                        n = 0xffff_ffffu32;
+                    } else {
+                        n += j;
+                    }
                     while j > 0 {
                         j -= 1;
-                        n += 1;
                         sink.generated();
                         if c == BUILT {
                             sink.emit(&t);
-                        } else if c == OVERFLOW {
+                        }
+                        if c == OVERFLOW || mult_ovf {
                             sink.overflow();
                         }
                     }
-                    if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+                    if S::PRUNED && c == CONSTRAINED {
                         let code = pruned(s, k, &from);
                         // once per generated copy, as TLC checks and reports each
-                        let mut j = r >> 2;
+                        let mut j = if mult_ovf { 1 } else { r >> 2 };
                         while code != 0 && j > 0 {
                             j -= 1;
                             sink.pruned(code);
@@ -522,15 +565,23 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let r = build(s, &mut t, k);
         let c = r & 3;
         if c != DISABLED {
-            // one emit site; a slot whose fork TLC counts j times emits j times
-            let mut j = r >> 2;
+            // one emit site; a slot whose fork TLC counts j times emits j times;
+            // r >> 2 == 0 signals a multiplicity past 2^30 - 1: emit once so any invariant
+            // violation is still caught, and flag overflow so the run does not miscount
+            let mult_ovf = (r >> 2) == 0;
+            let mut j = if mult_ovf { 1 } else { r >> 2 };
+            if 0xffff_ffffu32 - n < j {
+                n = 0xffff_ffffu32;
+            } else {
+                n += j;
+            }
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(&t);
-                } else if c == OVERFLOW {
+                }
+                if c == OVERFLOW || mult_ovf {
                     sink.overflow();
                 }
             }
@@ -557,15 +608,23 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let r = build(s, &mut t, k, &mut it);
             let c = r & 3;
             if c != DISABLED {
-                // one emit site; a slot whose fork TLC counts j times emits j times
-                let mut j = r >> 2;
+                // one emit site; a slot whose fork TLC counts j times emits j times;
+                // r >> 2 == 0 signals a multiplicity past 2^30 - 1: emit once so any invariant
+                // violation is still caught, and flag overflow so the run does not miscount
+                let mult_ovf = (r >> 2) == 0;
+                let mut j = if mult_ovf { 1 } else { r >> 2 };
+                if 0xffff_ffffu32 - n < j {
+                    n = 0xffff_ffffu32;
+                } else {
+                    n += j;
+                }
                 while j > 0 {
                     j -= 1;
-                    n += 1;
                     sink.generated();
                     if c == BUILT {
                         sink.emit(&t);
-                    } else if c == OVERFLOW {
+                    }
+                    if c == OVERFLOW || mult_ovf {
                         sink.overflow();
                     }
                 }
@@ -857,7 +916,7 @@ const OVERFLOW: u32 = 3;
         let pruned_call = |k: usize, it: &str| {
             if checked {
                 format!(
-                    "            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {{\n                let code = pruned_{k}(s, {it});\n                // once per generated copy, as TLC checks and reports each\n                let mut j = r >> 2;\n                while code != 0 && j > 0 {{\n                    j -= 1;\n                    sink.pruned(code);\n                }}\n            }}\n"
+                    "            if S::PRUNED && c == CONSTRAINED {{\n                let code = pruned_{k}(s, {it});\n                // once per generated copy, as TLC checks and reports each\n                let mut j = if mult_ovf {{ 1 }} else {{ r >> 2 }};\n                while code != 0 && j > 0 {{\n                    j -= 1;\n                    sink.pruned(code);\n                }}\n            }}\n"
                 )
             } else {
                 String::new()
@@ -870,11 +929,11 @@ const OVERFLOW: u32 = 3;
                 ""
             };
             writeln!(o, "    if (m[{}] >> {}) & 1 != 0 {{\n        let mut it = [0u64; FAM];\n        let it = &mut it;\n        loop {{\n{from}        let mut t = *s;\n        let t = &mut t;\n        let r: u32 = {};", k / 64, k % 64, slot_body(m, k, "        ")).unwrap();
-            writeln!(o, "        let c = r & 3;\n        if c != DISABLED {{\n            let mut j = r >> 2;\n            while j > 0 {{\n                j -= 1;\n                n += 1;\n                sink.generated();\n                if c == BUILT {{\n                    sink.emit(t);\n                }} else if c == OVERFLOW {{\n                    sink.overflow();\n                }}\n            }}\n{}        }}\n        if cursor_done(it) {{\n            break;\n        }}\n        }}\n    }}", pruned_call(k, "&from")).unwrap();
+            writeln!(o, "        let c = r & 3;\n        if c != DISABLED {{\n            let mult_ovf = (r >> 2) == 0;\n            let mut j = if mult_ovf {{ 1 }} else {{ r >> 2 }};\n            if 0xffff_ffffu32 - n < j {{\n                n = 0xffff_ffffu32;\n            }} else {{\n                n += j;\n            }}\n            while j > 0 {{\n                j -= 1;\n                sink.generated();\n                if c == BUILT {{\n                    sink.emit(t);\n                }}\n                if c == OVERFLOW || mult_ovf {{\n                    sink.overflow();\n                }}\n            }}\n{}        }}\n        if cursor_done(it) {{\n            break;\n        }}\n        }}\n    }}", pruned_call(k, "&from")).unwrap();
             continue;
         }
         writeln!(o, "    if (m[{}] >> {}) & 1 != 0 {{\n        let mut t = *s;\n        let t = &mut t;\n        let r: u32 = {};", k / 64, k % 64, slot_body(m, k, "        ")).unwrap();
-        writeln!(o, "        let c = r & 3;\n        if c != DISABLED {{\n            let mut j = r >> 2;\n            while j > 0 {{\n                j -= 1;\n                n += 1;\n                sink.generated();\n                if c == BUILT {{\n                    sink.emit(t);\n                }} else if c == OVERFLOW {{\n                    sink.overflow();\n                }}\n            }}\n{}        }}\n    }}", pruned_call(k, "&[]")).unwrap();
+        writeln!(o, "        let c = r & 3;\n        if c != DISABLED {{\n            let mult_ovf = (r >> 2) == 0;\n            let mut j = if mult_ovf {{ 1 }} else {{ r >> 2 }};\n            if 0xffff_ffffu32 - n < j {{\n                n = 0xffff_ffffu32;\n            }} else {{\n                n += j;\n            }}\n            while j > 0 {{\n                j -= 1;\n                sink.generated();\n                if c == BUILT {{\n                    sink.emit(t);\n                }}\n                if c == OVERFLOW || mult_ovf {{\n                    sink.overflow();\n                }}\n            }}\n{}        }}\n    }}", pruned_call(k, "&[]")).unwrap();
     }
     if m.rt.is_none() {
         writeln!(o, "    n\n}}\n").unwrap();
@@ -2110,27 +2169,34 @@ fn trace_module(m: &Model, families: bool) -> String {
         )
         .unwrap();
     }
-    // the body run on each enabled slot `k`, running the statement `call` when the slot's
-    // result is `code`
-    let slot_body = |code: &str, call: &str| {
+    // the body run on each enabled slot `k`, running the statement `call` when `cond` holds on
+    // the slot's result `r`
+    let slot_body = |cond: &str, call: &str| {
         if families {
             format!(
-                "let mut it = [0u64; super::FAM];\n                loop {{\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if r & 3 == super::{code} && r >> 2 > 0 {{\n                        {call}\n                    }}\n                    if super::cursor_done(&it) {{\n                        break;\n                    }}\n                }}"
+                "let mut it = [0u64; super::FAM];\n                loop {{\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if {cond} {{\n                        {call}\n                    }}\n                    if super::cursor_done(&it) {{\n                        break;\n                    }}\n                }}"
             )
         } else {
             format!(
-                "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if r & 3 == super::{code} && r >> 2 > 0 {{\n                    {call}\n                }}"
+                "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if {cond} {{\n                    {call}\n                }}"
             )
         }
     };
     let pruned_build = if families {
-        "let mut it = [0u64; super::FAM];\n                loop {\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    let code = if r & 3 == super::CONSTRAINED && r >> 2 > 0 { super::pruned(s, k, &from) } else { 0 };\n                    if code != 0 {\n                        f(k, code, &from);\n                    }\n                    if super::cursor_done(&it) {\n                        break;\n                    }\n                }"
+        "let mut it = [0u64; super::FAM];\n                loop {\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &from) } else { 0 };\n                    if code != 0 {\n                        f(k, code, &from);\n                    }\n                    if super::cursor_done(&it) {\n                        break;\n                    }\n                }"
     } else {
-        "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                let code = if r & 3 == super::CONSTRAINED && r >> 2 > 0 { super::pruned(s, k, &[]) } else { 0 };\n                if code != 0 {\n                    f(k, code, &[]);\n                }"
+        "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &[]) } else { 0 };\n                if code != 0 {\n                    f(k, code, &[]);\n                }"
     };
-    // once per copy, as `successors` emits them, so each copy keeps the slot that built it
-    let build = slot_body("BUILT", "for _ in 0..r >> 2 { f(k, &t); }");
-    let overflow = slot_body("OVERFLOW", "f(k);");
+    // once per copy, as `successors` emits them, so each copy keeps the slot that built it;
+    // r >> 2 == 0 signals a multiplicity past 2^30 - 1, emitted once and reported as overflow
+    let build = slot_body(
+        "r & 3 == super::BUILT",
+        "for _ in 0..(r >> 2).max(1) { f(k, &t); }",
+    );
+    let overflow = slot_body(
+        "r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && (r >> 2) == 0)",
+        "f(k);",
+    );
     // a model that runs TLC's runtime operators builds every slot in order, as its
     // `successors` does, so a slot's guard reads the registers the slots before it wrote
     let (mask, past) = if m.rt.is_some() {
