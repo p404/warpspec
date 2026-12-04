@@ -1073,6 +1073,9 @@ pub fn fingerprint(s: &State) -> u64 {
         for (w, off, _, raw) in &v.writes {
             writeln!(o, "    view[{w}] |= ({raw}) << {off};").unwrap();
         }
+        if m.canon.is_some() {
+            o.push_str("    let view = canon(&view);\n");
+        }
         if v.one_word {
             o.push_str("    fmix(0x9e37_79b9_7f4a_7c15 ^ view[0])\n}\n\n");
         } else {

@@ -1227,6 +1227,228 @@ impl<'a> Gen<'a> {
         Ok(V::Map { keys, dom, vals })
     }
 
+    /// A 1-hot domain bitset over `len` keys with bit `idx` (`0 <= idx < len`) set
+    fn dom_one_hot(&self, cx: &mut Cx, idx: &str, len: usize) -> DomWords {
+        let nw = len.div_ceil(64);
+        if nw == 1 {
+            return vec![(
+                self.t(cx, "u64", format!("1u64 << {idx}")),
+                mask(len as u32),
+            )];
+        }
+        (0..nw)
+            .map(|w| {
+                let m = if w + 1 < nw {
+                    u64::MAX
+                } else {
+                    mask((len - 64 * w) as u32)
+                };
+                let code = self.t(
+                    cx,
+                    "u64",
+                    format!("if ({idx} >> 6) == {w} {{ 1u64 << ({idx} & 63) }} else {{ 0u64 }}"),
+                );
+                (code, m)
+            })
+            .collect()
+    }
+
+    /// `k :> v` for a runtime key `k` whose possible values are a small finite set: a map over
+    /// those keys holding only `k` mapped to `v`. Uses direct index shifts rather than `eq` so
+    /// mixed-class enum universes never raise spurious TLC comparison errors
+    pub(super) fn map_singleton(&self, cx: &mut Cx, k: &V, v: V) -> R<Option<V>> {
+        const MAX_SINGLETON_KEYS: usize = 256;
+        match k {
+            V::E(u, c) if !u.list.is_empty() && u.len() <= MAX_SINGLETON_KEYS => {
+                if u.len() == 1 {
+                    return Ok(Some(super::norm(V::Fun(vec![(u.list[0].clone(), v)]))));
+                }
+                let dom = self.dom_one_hot(cx, c, u.len());
+                Ok(Some(V::Map {
+                    keys: u.clone(),
+                    dom,
+                    vals: vec![v; u.len()],
+                }))
+            }
+            V::B(c) => {
+                let keys = Rc::new(Univ::new(vec![CV::Bool(false), CV::Bool(true)]));
+                let dom = vec![(self.t(cx, "u64", format!("1u64 << ({c} as u64)")), 0b11u64)];
+                Ok(Some(V::Map {
+                    keys,
+                    dom,
+                    vals: vec![v.clone(), v],
+                }))
+            }
+            V::I(c) => {
+                let Some((lo, hi)) = self.irange(k) else {
+                    return Ok(None);
+                };
+                let Some(span) = hi.checked_sub(lo) else {
+                    return Ok(None);
+                };
+                if !(0..MAX_SINGLETON_KEYS as i64).contains(&span) {
+                    return Ok(None);
+                }
+                if span == 0 {
+                    return Ok(Some(super::norm(V::Fun(vec![(CV::Int(lo), v)]))));
+                }
+                let len = (span + 1) as usize;
+                let keys = Rc::new(Univ::new((lo..=hi).map(CV::Int).collect()));
+                let idx = if lo == 0 {
+                    self.t(cx, "u64", format!("({c}) as u64"))
+                } else {
+                    self.t(cx, "u64", format!("(({c}) - ({lo})) as u64"))
+                };
+                let dom = self.dom_one_hot(cx, &idx, len);
+                Ok(Some(V::Map {
+                    keys,
+                    dom,
+                    vals: vec![v; len],
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Raises TLC's error where `a @@ b` places keys of incomparable classes into the merged
+    /// domain (e.g. a Boolean key from `a` and an integer key from `b`), matching TLC's
+    /// domain merge comparability check. Zero overhead when all keys share compatible classes
+    fn combine_clash(
+        &self,
+        cx: &mut Cx,
+        keys: &Univ,
+        da: &[(String, u64)],
+        db: &[(String, u64)],
+    ) -> R<()> {
+        let mut clash = V::C(CV::Bool(false));
+        let by = key_classes(keys);
+        let held = |ws: &[(String, u64)], ix: &[usize]| -> Vec<usize> {
+            ix.iter().copied().filter(|&i| may(ws, i)).collect()
+        };
+        for (x, xi) in &by {
+            let x_a = held(da, xi);
+            if x_a.is_empty() {
+                continue;
+            }
+            for (y, yi) in &by {
+                let y_b = held(db, yi);
+                if y_b.is_empty() {
+                    continue;
+                }
+                if clashes(*x, *y) {
+                    let pa = self.holds_any(cx, da, &x_a);
+                    let pb = self.holds_any(cx, db, &y_b);
+                    let both = self.and(cx, pa, pb)?;
+                    clash = self.or(cx, clash, both)?;
+                } else if x == y && matches!(x, Class::Fun | Class::Set) {
+                    for (i, js) in clash_pairs(keys, &x_a, &y_b, Cmp::Eq)? {
+                        let pa = self.dom_bit(cx, da, i);
+                        let pb = self.holds_any(cx, db, &js);
+                        let both = self.and(cx, pa, pb)?;
+                        clash = self.or(cx, clash, both)?;
+                    }
+                }
+            }
+        }
+        if !matches!(clash, V::C(CV::Bool(false))) {
+            let ok = self.not(cx, clash)?;
+            self.check(cx, bv(&ok)?, Kind::Error);
+        }
+        Ok(())
+    }
+
+    /// `a @@ b` when at least one side is a runtime-domain function (map, sequence, enum of
+    /// constant functions, or variant record): the union of both domains, taking `a`'s value
+    /// wherever `a` holds the key and `b`'s otherwise. Preserves the other operand directly when
+    /// one side's domain is statically empty (e.g. `<<>> @@ seq` keeps `V::Seq`), and collapses
+    /// back to a fixed-domain `V::Fun` when every key's membership is statically constant
+    pub(super) fn map_combine(&self, cx: &mut Cx, a: &V, b: &V) -> R<Option<V>> {
+        let Some(keys) = self.map_keys(a, b) else {
+            return Ok(None);
+        };
+        let (Some((da, va)), Some((db, vb))) =
+            (self.as_map(cx, a, &keys)?, self.as_map(cx, b, &keys)?)
+        else {
+            return Ok(None);
+        };
+        if da.iter().all(|(_, m)| *m == 0) {
+            return Ok(Some(b.clone()));
+        }
+        if db.iter().all(|(_, m)| *m == 0) {
+            return Ok(Some(a.clone()));
+        }
+        if keys.list.is_empty() {
+            return Ok(Some(V::C(CV::Fun(vec![]))));
+        }
+        self.combine_clash(cx, &keys, &da, &db)?;
+        let const_word = |code: &str| {
+            code.strip_prefix("0x")
+                .and_then(|s| s.strip_suffix("u64"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+        };
+        let mut dom = Vec::with_capacity(da.len());
+        for ((p, m), (q, n)) in da.iter().zip(&db) {
+            let combined = match (*m, *n) {
+                (0, 0) => ("0x0u64".to_string(), 0),
+                (_, 0) => (p.clone(), *m),
+                (0, _) => (q.clone(), *n),
+                _ => match (const_word(p), const_word(q)) {
+                    (Some(x), Some(y)) => (format!("{:#x}u64", x | y), x | y),
+                    // `p` can only set bits in `m`, so when `y` already covers `m`, `p | y == y`
+                    (None, Some(y)) if (*m & !y) == 0 => (format!("{y:#x}u64"), y),
+                    (Some(x), None) if (*n & !x) == 0 => (format!("{x:#x}u64"), x),
+                    _ => (self.t(cx, "u64", format!("({p}) | ({q})")), m | n),
+                },
+            };
+            dom.push(combined);
+        }
+        let mut vals = Vec::with_capacity(keys.len());
+        for (i, (x, y)) in va.into_iter().zip(vb).enumerate() {
+            vals.push(match (may(&da, i), may(&db, i)) {
+                (true, true) => match (self.dom_bit(cx, &da, i), self.dom_bit(cx, &db, i)) {
+                    (V::C(CV::Bool(true)), _) => x,
+                    (V::C(CV::Bool(false)), _) => y,
+                    // When both domains test the exact same bit, `a` wins wherever the key is
+                    // present, avoiding any dead `select`/conversion on `y`.
+                    (V::B(ac), V::B(bc)) if ac == bc => x,
+                    (bit, _) => match self.dom_bit(cx, &dom, i) {
+                        V::C(CV::Bool(false)) => absent(),
+                        V::C(CV::Bool(true)) => self.select(cx, &bit, x, y)?,
+                        // Guard value selection by membership in the merged domain so a
+                        // conversion check on `y` never fires for an absent key (e.g.
+                        // `(k :> seq) @@ (k :> rec)` at keys other than `k`).
+                        V::B(in_dom) => {
+                            Self::under(cx, &in_dom, true, |cx| self.select(cx, &bit, x, y))?
+                        }
+                        _ => unreachable!(),
+                    },
+                },
+                (true, false) => x,
+                (false, true) => y,
+                (false, false) => absent(),
+            });
+        }
+        let mut const_kv = Some(Vec::with_capacity(keys.len()));
+        for (i, k) in keys.list.iter().enumerate() {
+            match self.dom_bit(cx, &dom, i) {
+                V::C(CV::Bool(true)) => {
+                    if let Some(kv) = &mut const_kv {
+                        kv.push((k.clone(), vals[i].clone()));
+                    }
+                }
+                V::C(CV::Bool(false)) => {}
+                _ => {
+                    const_kv = None;
+                    break;
+                }
+            }
+        }
+        if let Some(kv) = const_kv {
+            return Ok(Some(super::norm(V::Fun(kv))));
+        }
+        Ok(Some(V::Map { keys, dom, vals }))
+    }
+
     /// f[k] for a map: a key outside the domain is TLC's error
     pub(super) fn map_apply(
         &self,

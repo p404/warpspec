@@ -10827,20 +10827,32 @@ impl<'a> Gen<'a> {
             "\\o" => self.concat(cx, x, y),
             ":>" => match x {
                 C(k) => Ok(norm(V::Fun(vec![(k, y)]))),
-                _ => Err(":> with a runtime key".into()),
+                other => match self.map_singleton(cx, &other, y)? {
+                    Some(v) => Ok(v),
+                    None => Err(":> with a runtime key".into()),
+                },
             },
             "@@" => {
-                let (Some(g), Some(h)) = (graph(&x), graph(&y)) else {
-                    return Err("@@ of non-functions".into());
-                };
-                let mut kv = g;
-                for (k, v) in h {
-                    if !kv.iter().any(|(d, _)| *d == k) {
-                        kv.push((k, v));
+                if let (Some(g), Some(h)) = (graph(&x), graph(&y)) {
+                    if g.is_empty() {
+                        return Ok(y);
                     }
+                    if h.is_empty() {
+                        return Ok(x);
+                    }
+                    let mut kv = g;
+                    for (k, v) in h {
+                        if !kv.iter().any(|(d, _)| *d == k) {
+                            kv.push((k, v));
+                        }
+                    }
+                    kv.sort_by(|a, b| a.0.cmp(&b.0));
+                    Ok(norm(V::Fun(kv)))
+                } else if let Some(m) = self.map_combine(cx, &x, &y)? {
+                    Ok(m)
+                } else {
+                    Err("@@ of non-functions".into())
                 }
-                kv.sort_by(|a, b| a.0.cmp(&b.0));
-                Ok(norm(V::Fun(kv)))
             }
             op if op == crate::act::CDOT && self.cdot => Err("\\cdot outside an action".into()),
             _ => Err(format!("unsupported operator {op}")),

@@ -217,6 +217,101 @@ fn sub(p: &Pos, off: u32, width: u32) -> Pos {
     }
 }
 
+/// Whether `p` leaves every value of `t` unchanged; an error when it takes some value of
+/// `t` outside `t`. Every part is checked, a zero-width one included, since a part `p`
+/// fixes can still be one whose image is missing
+fn ty_fixed_perm(t: &Ty, p: &Perm, path: &str) -> R<bool> {
+    Ok(match t {
+        Ty::Int { .. } | Ty::Bool => true,
+        Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, p, path)?),
+        Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
+            let mut all = true;
+            for (n, t) in fs {
+                all &= ty_fixed_perm(t, p, &format!("{path}.{n}"))?;
+            }
+            all
+        }
+        Ty::Fun(kv) => {
+            let mut all = true;
+            for (k, t) in kv {
+                let k2 = apply(k, p);
+                if !kv.iter().any(|(k, _)| *k == k2) {
+                    return Err(format!(
+                        "{path}: domain holds {k} but not its symmetric image {k2}"
+                    ));
+                }
+                all &= k2 == *k;
+                all &= ty_fixed_perm(t, p, &format!("{path}[{k}]"))?;
+            }
+            all
+        }
+        Ty::Map { keys, val } => {
+            let ks = is_id(&remap(keys, p, path)?);
+            let vs = ty_fixed_perm(val, p, path)?;
+            ks && vs
+        }
+        // a sequence bounded to length 0 is only `<<>>`, so its element type holds nothing
+        Ty::Seq { cap: Some(0), .. } => true,
+        Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => ty_fixed_perm(elem, p, path)?,
+    })
+}
+
+/// Whether `p` leaves every value laid out by `l` unchanged; an error when it takes some
+/// value outside its layout
+fn lay_fixed_perm(l: &Lay, p: &Perm, path: &str) -> R<bool> {
+    Ok(match l {
+        Lay::Leaf(_, t) | Lay::Wide(_, _, t) => ty_fixed_perm(t, p, path)?,
+        Lay::Set(u, _) => is_id(&remap(u, p, path)?),
+        Lay::Sparse(t, _, _) => ty_fixed_perm(t, p, path)?,
+        Lay::Map { keys, val, .. } => {
+            let ks = is_id(&remap(keys, p, path)?);
+            let vs = ty_fixed_perm(val, p, path)?;
+            ks && vs
+        }
+        Lay::Rec(fs) => {
+            let mut all = true;
+            for (n, f) in fs {
+                all &= lay_fixed_perm(f, p, &format!("{path}.{n}"))?;
+            }
+            all
+        }
+        Lay::Fun(kv) => {
+            let mut all = true;
+            for (k, f) in kv {
+                let k2 = apply(k, p);
+                if !kv.iter().any(|(k, _)| *k == k2) {
+                    return Err(format!(
+                        "{path}: domain holds {k} but not its symmetric image {k2}"
+                    ));
+                }
+                all &= k2 == *k;
+                all &= lay_fixed_perm(f, p, &format!("{path}[{k}]"))?;
+            }
+            all
+        }
+    })
+}
+
+/// Whether every permutation in `group` leaves every value of `t` unchanged; an error when
+/// some permutation takes a value of `t` outside `t`
+pub fn ty_fixed(t: &Ty, group: &[Perm], path: &str) -> R<bool> {
+    let mut all = true;
+    for p in group {
+        all &= ty_fixed_perm(t, p, path)?;
+    }
+    Ok(all)
+}
+
+/// Whether every permutation in `group` leaves every value laid out by `l` unchanged; an
+/// error when some permutation takes a value outside its layout
+pub fn lay_fixed(l: &Lay, group: &[Perm], path: &str) -> R<bool> {
+    let mut all = true;
+    for p in group {
+        all &= lay_fixed_perm(l, p, path)?;
+    }
+    Ok(all)
+}
+
 impl Emit<'_> {
     fn copy(&mut self, a: &Pos, b: &Pos) {
         if a.width == 0 {
@@ -248,35 +343,7 @@ impl Emit<'_> {
     /// `t` outside `t`. Every part is checked, a zero-width one included, since a part `p`
     /// fixes can still be one whose image is missing
     fn fixed(&self, t: &Ty, path: &str) -> R<bool> {
-        Ok(match t {
-            Ty::Int { .. } | Ty::Bool => true,
-            Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, self.p, path)?),
-            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
-                let mut all = true;
-                for (n, t) in fs {
-                    all &= self.fixed(t, &format!("{path}.{n}"))?;
-                }
-                all
-            }
-            Ty::Fun(kv) => {
-                let mut all = true;
-                for (k, t) in kv {
-                    let k2 = apply(k, self.p);
-                    if !kv.iter().any(|(k, _)| *k == k2) {
-                        return Err(format!(
-                            "{path}: domain holds {k} but not its symmetric image {k2}"
-                        ));
-                    }
-                    all &= k2 == *k;
-                    all &= self.fixed(t, &format!("{path}[{k}]"))?;
-                }
-                all
-            }
-            Ty::Map { keys, val } => is_id(&remap(keys, self.p, path)?) && self.fixed(val, path)?,
-            // a sequence bounded to length 0 is only `<<>>`, so its element type holds nothing
-            Ty::Seq { cap: Some(0), .. } => true,
-            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => self.fixed(elem, path)?,
-        })
+        ty_fixed_perm(t, self.p, path)
     }
 
     /// Whether the image of a value of type `t` reads the conditions `leaf` is given: whether
@@ -694,6 +761,31 @@ fn table_const(name: &str, ty: &str, items: Vec<String>, zero: &str) -> String {
 /// so code size does not grow with the group. Images are built a word at a time and
 /// compared with the least so far as they go, so most stop after their first word
 pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
+    canon_src_for(layout, group, "State", "W")
+}
+
+/// Rust source for `canon` over a packed VIEW of `layout.words` words. When `group` fixes
+/// every value of the view, emits a direct identity function so `fingerprint` does no loop
+/// work while keeping `SYMMETRY = true`
+pub fn canon_view_src(layout: &Layout, group: &[Perm]) -> R<String> {
+    let mut fixed = true;
+    for (n, l) in &layout.vars {
+        fixed &= lay_fixed(l, group, n)?;
+    }
+    let state_ty = format!("[u64; {}]", layout.words);
+    if fixed {
+        return Ok(format!(
+            "/// SYMMETRY: every permutation fixes the VIEW, so the view is its own canonical form\n\
+             #[inline(always)]\n\
+             pub fn canon(s: &{state_ty}) -> {state_ty} {{\n\
+             \x20   *s\n\
+             }}\n\n"
+        ));
+    }
+    canon_src_for(layout, group, &state_ty, &layout.words.to_string())
+}
+
+fn canon_src_for(layout: &Layout, group: &[Perm], state_ty: &str, words_expr: &str) -> R<String> {
     let mut tables = HashMap::new();
     let mut flat = Vec::new();
     let mut t = Tables::default();
@@ -723,7 +815,7 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
     writeln!(o, "const SYM_N: usize = {};", group.len()).unwrap();
     writeln!(
         o,
-        "/// Where the masked shifts building word w of element k's image start: entry k * W + w"
+        "/// Where the masked shifts building word w of element k's image start: entry k * {words_expr} + w"
     )
     .unwrap();
     writeln!(
@@ -787,71 +879,73 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
         flat.iter().map(|x| hex(*x)).collect(),
         "0",
     ));
-    o.push_str(
+    write!(
+        o,
         r#"
 #[inline(always)]
-fn sym_field(s: &State, w: u32, off: u32, width: u32) -> u64 {
-    let m = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+fn sym_field(s: &{state_ty}, w: u32, off: u32, width: u32) -> u64 {{
+    let m = if width >= 64 {{ u64::MAX }} else {{ (1u64 << width) - 1 }};
     (s[w as usize] >> off) & m
-}
+}}
 
 /// The least of `s` and its images under the other elements of the SYMMETRY group, which
 /// TLC fingerprints. An image is built a word at a time and dropped at the first word above
 /// the least so far. Inlined because the GPU build allows no calls in the PTX; the body is
 /// a walk over the tables, so each copy stays small whatever the group's size
 #[inline(always)]
-pub fn canon(s: &State) -> State {
+pub fn canon(s: &{state_ty}) -> {state_ty} {{
     let mut m = *s;
     let mut k = 0;
-    while k < SYM_N {
-        let mut t = [0u64; W];
+    while k < SYM_N {{
+        let mut t = [0u64; {words_expr}];
         // whether the image's words so far equal the least's
         let mut tie = true;
         let mut w = 0;
-        while w < W {
-            let g = k * W + w;
+        while w < {words_expr} {{
+            let g = k * {words_expr} + w;
             let mut x = 0u64;
             let mut i = SYM_SHIFT_AT[g] as usize;
-            while i < SYM_SHIFT_AT[g + 1] as usize {
+            while i < SYM_SHIFT_AT[g + 1] as usize {{
                 let (sw, l, r, mask) = SYM_SHIFT[i];
                 x |= ((s[sw as usize] & mask) << l) >> r;
                 i += 1;
-            }
+            }}
             let mut i = SYM_LOOK_AT[g] as usize;
-            while i < SYM_LOOK_AT[g + 1] as usize {
+            while i < SYM_LOOK_AT[g + 1] as usize {{
                 let (sw, so, width, dof, tab, c0, c1) = SYM_LOOK[i];
                 let mut on = true;
                 let mut c = c0 as usize;
-                while c < c1 as usize {
+                while c < c1 as usize {{
                     let (cw, co, cwidth, codes) = SYM_COND[c];
                     on &= (codes >> sym_field(s, cw, co, cwidth)) & 1 != 0;
                     c += 1;
-                }
-                if on {
+                }}
+                if on {{
                     x |= SYM_TAB[tab as usize + sym_field(s, sw, so, width) as usize] << dof;
-                }
+                }}
                 i += 1;
-            }
+            }}
             t[w] = x;
-            if tie {
-                if x > m[w] {
+            if tie {{
+                if x > m[w] {{
                     break;
-                }
+                }}
                 tie = x == m[w];
-            }
+            }}
             w += 1;
-        }
+        }}
         // an image that stopped early is above the least; one equal to it changes nothing
-        if !tie {
+        if !tie {{
             m = t;
-        }
+        }}
         k += 1;
-    }
+    }}
     m
-}
+}}
 
 "#,
-    );
+    )
+    .unwrap();
     Ok(o)
 }
 
