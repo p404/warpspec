@@ -19,6 +19,7 @@ use crate::backend::BackendChoice;
 use crate::check::{self, CheckOptions, Threads};
 use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::GenFlags;
+use crate::java::ModulePath;
 use crate::outcome::{EvalError, OverflowSite, Stop, StopKind, Verdict};
 use crate::report::{self, Draft, Mode, Report};
 use crate::runner;
@@ -66,6 +67,8 @@ Options:
                       refused: warpspec has no counterpart yet; `warpspec check --dump-dot`
                       writes the state graph and `warpspec check --coverage` the coverage
 
+Modules are looked up as TLC looks them up: in the working directory, then the spec's
+directory, then the CommunityModules, TLC and TLAPS modules built into warpspec.
 The backend is chosen as `warpspec check` chooses it: the GPU when there is one, else the CPU.
 `warpspec check --help` lists warpspec's own options.";
 
@@ -207,8 +210,11 @@ pub struct Invocation {
     pub no_warning: bool,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
-    /// Directories to look for EXTENDS and INSTANCE modules in, which TLC reads from Java's
-    /// `-DTLA-Library` and `warpspec java` passes on
+    /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
+    /// searches its working directory first
+    pub lib_first: Vec<PathBuf>,
+    /// Directories searched after the spec's own, which `warpspec java` takes from the
+    /// command line TLC would read them from (`-DTLA-Library`, the classpath)
     pub libs: Vec<PathBuf>,
 }
 
@@ -281,6 +287,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         tool: false,
         no_warning: false,
         ignored: Vec::new(),
+        lib_first: Vec::new(),
         libs: Vec::new(),
     };
     let (mut simulate, mut traces, mut depth, mut seed) = (false, None, None, None);
@@ -514,6 +521,7 @@ impl Invocation {
             checkpoint,
             generator: GenFlags {
                 libs: self.libs.clone(),
+                lib_first: self.lib_first.clone(),
                 int_bits: None,
                 skip_liveness: false,
                 ..GenFlags::default()
@@ -554,14 +562,17 @@ fn config_path(config: &Path, spec: &Path) -> PathBuf {
     config.to_path_buf()
 }
 
-/// `warpspec tlc`: runs the check the TLC command line `args` asks for, with modules also
-/// looked up in `libs` (Java's `-DTLA-Library`), prints TLC's messages and exits with TLC's
-/// exit code
-pub fn main(args: &[OsString], libs: &[PathBuf]) -> ExitCode {
+/// `warpspec tlc`: runs the check the TLC command line `args` asks for, prints TLC's messages
+/// and exits with TLC's exit code. Modules are looked up as TLC looks them up: in the working
+/// directory, then the spec's, then `path`, which `warpspec java` takes from the Java command
+/// line; a spec not found where its path points is looked up there too
+pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
     let started = SystemTime::now();
     let inv = match parse(args) {
         Ok(inv) => Invocation {
-            libs: libs.to_vec(),
+            spec: path.find(&inv.spec),
+            lib_first: std::env::current_dir().into_iter().collect(),
+            libs: path.dirs().collect(),
             ..inv
         },
         Err(ArgError::Help) => {

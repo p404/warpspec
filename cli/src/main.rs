@@ -432,12 +432,15 @@ fn main() -> ExitCode {
         }
         Cmd::Conform(args) => run_conform(*args),
         Cmd::Runner(args) => zero_rustc::runner_main(args.installed(), args.args),
-        Cmd::Tlc(args) => tlc::main(&args.args, &[]),
-        Cmd::Sany(args) => sany::main(&args.args, &[]),
-        Cmd::Java(args) => java::main(&args.args),
+        Cmd::Tlc(args) => tlc::main(&args.args, &java::ModulePath::default()),
+        // clap drops a `--`, which SANY's command line and java's pass on, so these two read
+        // their arguments as given
+        Cmd::Sany(_) => sany::main(&passed_args(), sany::Search::Warpspec),
+        Cmd::Java(_) => java::main(&passed_args()),
         Cmd::Gen(args) => {
             let flags = generator::GenFlags {
                 libs: args.generator.libs,
+                lib_first: Vec::new(),
                 int_bits: args.generator.int_bits,
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
@@ -599,6 +602,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         ),
         generator: generator::GenFlags {
             libs: args.generator.libs,
+            lib_first: Vec::new(),
             int_bits: args.generator.int_bits,
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
@@ -637,6 +641,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
             cpu_backend,
             generator: generator::GenFlags {
                 libs: args.generator.libs,
+                lib_first: Vec::new(),
                 int_bits: args.generator.int_bits,
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
@@ -683,6 +688,11 @@ fn flag_given(flag: &str) -> bool {
             a.strip_prefix(flag)
                 .is_some_and(|v| v.is_empty() || v.starts_with('='))
         })
+}
+
+/// The arguments after the subcommand, exactly as given: `warpspec` takes no option before it
+fn passed_args() -> Vec<OsString> {
+    std::env::args_os().skip(2).collect()
 }
 
 /// clap's error without its `error: ` prefix and closing `--help` advice
