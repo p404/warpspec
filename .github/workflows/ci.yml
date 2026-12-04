@@ -52,7 +52,7 @@ env:
   RUST_BACKTRACE: "1"
   # warpspec's integration suites that read only cli/tests/specs and specs/, not the corpus,
   # the cache suites among them; tlc.rs skips its TLC comparisons without tla2tools.jar
-  CLI_TESTS: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test tlc --test upgrade
+  CLI_TESTS: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test no_io --test progress --test schema --test seq_errors --test tlc --test upgrade
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
   # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
   SKIP_SLOW: --skip real_rustc

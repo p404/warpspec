@@ -70,6 +70,7 @@ Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, an
 | `--coverage`, `--dump-dot PATH`, `--dump-states PATH` | Per-action generated and new state counts, as TLC's `-coverage` reports them, the state graph as Graphviz DOT, or every state as TLC's `-dump` writes them (CPU) |
 | `--dump-trace-json PATH`, `--dump-trace-tla PATH`, `--diff-trace` | Write the counterexample as TLC's `-dumpTrace json` or `tla` does, or print each trace state with only what changed, as `-difftrace` does |
 | `--skip-liveness`, `--no-deadlock` | Skip liveness, initial-state and `[][A]_v` `PROPERTY` checks, or turn deadlock checking off at run time |
+| `--no-io` | Refuse CommunityModules host I/O operators (`IOUtils` environment, process and file ops; `Json`, `CSV` and `CBOR` file ops) during generation, `ALIAS` and `POSTCONDITION`, while keeping pure CommunityModules operators and `TLC!Print`/`PrintT` enabled |
 | `--unsafe-symmetry-liveness` | Under `SYMMETRY`, check temporal `PROPERTIES` over the symmetry-reduced graph as TLC does, not over every state: faster, but it can miss a violation or report one no behavior has (CPU) |
 | `--no-trace`, `--trace-limit N` | Skip counterexample reconstruction, or cap the states its search keeps |
 | `--lib DIR`, `--int-bits N` | Extra module directory (repeatable), or the bits for an integer no bound covers (1 to 32) |
@@ -94,7 +95,7 @@ warpspec tlc -help
 
 It always uses TLC's 32-bit integers (`--tlc-ints`). It runs `-coverage`, `-dump`, `-dump dot`, `-dumpTrace json|tla` and `-difftrace`; [architecture.md](architecture.md#exit-codes-and-tlcs-command-line) lists where its output differs from TLC's.
 
-Under `SYMMETRY`, `warpspec tlc` checks temporal `PROPERTIES` over the reduced graph as TLC does, with TLC's warning that this can miss violations. Its one option of its own, `--sound-symmetry-liveness`, checks them over every state as `warpspec check` does.
+Under `SYMMETRY`, `warpspec tlc` checks temporal `PROPERTIES` over the reduced graph as TLC does, with TLC's warning that this can miss violations. warpspec's own double-dashed options `--sound-symmetry-liveness` (check temporal `PROPERTIES` over every state as `warpspec check` does) and `--no-io` (refuse CommunityModules host I/O operators) also work here and through `warpspec java`.
 
 ## `warpspec sany`
 
