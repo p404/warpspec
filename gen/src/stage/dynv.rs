@@ -916,10 +916,18 @@ impl Gen<'_> {
             ),
         );
         self.check(cx, format!("{t}.1"), Kind::Error);
-        self.check(cx, format!("{t}.2"), Kind::Error);
-        self.check(cx, format!("{t}.3"), Kind::Overflow);
-        self.check(cx, format!("{t}.4"), Kind::Constrained);
-        self.check(cx, format!("{t}.5"), Kind::Truncated);
+        // only the kinds the body raises, so a slot that cannot prune is not taken for one
+        // that can
+        for (k, kind) in [
+            (0u8, Kind::Error),
+            (1, Kind::Overflow),
+            (2, Kind::Constrained),
+            (3, Kind::Truncated),
+        ] {
+            if oks.contains_key(&k) {
+                self.check(cx, format!("{t}.{}", k + 2), kind);
+            }
+        }
         Ok(match ty {
             "bool" => V::B(self.t(cx, "bool", format!("{t}.0"))),
             "i64" => self.ti(cx, format!("{t}.0"), Some((0, i64::MAX))),
