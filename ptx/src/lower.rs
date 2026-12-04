@@ -1946,13 +1946,28 @@ impl<'m> Tr<'_, 'm> {
                         self.cx.words
                     ));
                 }
+                // a full table already stopped the level, so skip probing further successors
+                let full = self
+                    .b
+                    .op2(Op2::And, It::U64, sink.err, crate::kernels::ERR_TABLE_FULL);
+                let skip = self.b.setp(Cmp::Ne, It::U64, full, 0);
+                let after = self.b.label();
+                self.b.push(Inst::Op2 {
+                    op: Op2::Add,
+                    t: It::U64,
+                    d: sink.gen_in,
+                    a: Src::Reg(sink.gen_in),
+                    b: Src::Imm(1),
+                });
+                self.b.branch(skip, true, after);
                 let mut args = sink.ctx.clone();
                 args.extend(words);
                 let r = self
                     .b
                     .call(EMIT_FN, Some(Class::B64), args)
                     .expect("a return register");
-                emit_result(self.b, sink, r);
+                emit_result_no_gen_in(self.b, sink, r);
+                self.b.place(after);
             }
         }
         Ok(())
@@ -1963,6 +1978,17 @@ impl<'m> Tr<'_, 'm> {
 /// the sink's counters: one more generated in the model, bit 0 a new state, bits 8..16 error
 /// bits, the high word an invariant code
 pub(crate) fn emit_result(b: &mut Body, sink: &SinkRegs, r: Reg) {
+    b.push(Inst::Op2 {
+        op: Op2::Add,
+        t: It::U64,
+        d: sink.gen_in,
+        a: Src::Reg(sink.gen_in),
+        b: Src::Imm(1),
+    });
+    emit_result_no_gen_in(b, sink, r);
+}
+
+fn emit_result_no_gen_in(b: &mut Body, sink: &SinkRegs, r: Reg) {
     let add = |b: &mut Body, d: Reg, v: Src| {
         b.push(Inst::Op2 {
             op: Op2::Add,
@@ -1972,7 +1998,6 @@ pub(crate) fn emit_result(b: &mut Body, sink: &SinkRegs, r: Reg) {
             b: v,
         })
     };
-    add(b, sink.gen_in, Src::Imm(1));
     let new = b.op2(Op2::And, It::U64, r, 1);
     add(b, sink.added, Src::Reg(new));
     let e = b.op2(Op2::Shr, It::U64, r, 8);

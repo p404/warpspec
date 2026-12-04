@@ -80,6 +80,7 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
             k.seed()
         },
         k.expand(&mut data)?,
+        k.check(),
         k.fingerprints(),
         k.filter(),
         k.vinsert(),
@@ -420,13 +421,14 @@ impl Kernels<'_, '_> {
     /// invariant code in the high word
     fn emit_fn(&self) -> Function {
         let w = self.w as usize;
-        let mut classes = vec![Class::B64; 5];
+        let mut classes = vec![Class::B64; 7];
         classes.extend(vec![Class::B64; w]);
         let (mut f, p, r) = func(EMIT_FN, &classes, Some(Class::B64));
         let ret = r.expect("a return register");
         let b = &mut f.body;
-        let [table, cap, next, next_len, next_cap] = [p[0], p[1], p[2], p[3], p[4]];
-        let s = p[5..].to_vec();
+        let [table, cap, next, next_len, next_cap, err_ptr, check_inv] =
+            [p[0], p[1], p[2], p[3], p[4], p[5], p[6]];
+        let s = p[7..].to_vec();
         let fp = b
             .call(FINGERPRINT_FN, Some(Class::B64), s.clone())
             .expect("a return register");
@@ -435,11 +437,30 @@ impl Kernels<'_, '_> {
         let i = slot_of(b, fp, cap);
         let i = b.copy(i);
         let probes = b.imm(Class::B32, 0);
-        let (top, next_slot, full, present, added) =
-            (b.label(), b.label(), b.label(), b.label(), b.label());
+        let (top, probe_slot, next_slot, full, present, added) = (
+            b.label(),
+            b.label(),
+            b.label(),
+            b.label(),
+            b.label(),
+            b.label(),
+        );
         b.place(top);
         let out = b.setp(Cmp::Ge, It::U32, probes, MAX_PROBE);
         b.branch(out, true, full);
+        let poll = b.op2(Op2::And, It::U32, probes, 255);
+        let check_global = b.setp(Cmp::Eq, It::U32, poll, 255);
+        b.branch(check_global, false, probe_slot);
+        let gerr = b.reg(Class::B64);
+        b.push(Inst::LdRelaxed {
+            d: gerr,
+            a: err_ptr,
+            off: 0,
+        });
+        let gfull = b.op2(Op2::And, It::U64, gerr, ERR_TABLE_FULL);
+        let stopped = b.setp(Cmp::Ne, It::U64, gfull, 0);
+        b.branch(stopped, true, full);
+        b.place(probe_slot);
         let at = entry_addr(b, table, i, 1);
         let cur = b.reg(Class::B64);
         b.push(Inst::LdRelaxed {
@@ -477,17 +498,35 @@ impl Kernels<'_, '_> {
         update(b, Op2::Add, It::U32, probes, 1);
         b.goto(top);
         b.place(full);
+        let flag = b.imm(Class::B64, ERR_TABLE_FULL);
+        let old = b.reg(Class::B64);
+        b.push(Inst::Atom {
+            op: Atom::Or,
+            d: old,
+            a: err_ptr,
+            off: 0,
+            b: Src::Reg(flag),
+            c: None,
+        });
         ret_with(b, ret, ERR_TABLE_FULL << 8);
         b.place(present);
         ret_with(b, ret, 0);
 
-        // a new state: its invariants, then the next frontier
+        // a new state: its invariants (when not deferred to ws_check), then the next frontier
         b.place(added);
-        let c = b
+        let c = b.imm(Class::B32, 0);
+        let err = b.imm(Class::B64, 0);
+        let skip_inv = b.setp(Cmp::Eq, It::U64, check_inv, 0);
+        let after_inv = b.label();
+        b.branch(skip_inv, true, after_inv);
+        let inv_res = b
             .call(INVARIANTS_FN, Some(Class::B32), s.clone())
             .expect("a return register");
+        mov(b, c, inv_res);
         let failed = b.setp(Cmp::Ne, It::U32, c, 0);
-        let err = b.selp(It::U64, ERR_INVARIANT, 0, failed);
+        let inv_err = b.selp(It::U64, ERR_INVARIANT, 0, failed);
+        mov(b, err, inv_err);
+        b.place(after_inv);
         let k = b.reg(Class::B64);
         b.push(Inst::Atom {
             op: Atom::Add,
@@ -516,7 +555,7 @@ impl Kernels<'_, '_> {
     }
 
     /// The seed and expand kernels' parameters
-    const LEVEL: [&'static str; 8] = [
+    const LEVEL: [&'static str; 9] = [
         "p_cur",
         "p_n",
         "p_next",
@@ -525,16 +564,30 @@ impl Kernels<'_, '_> {
         "p_table",
         "p_cap",
         "p_stats",
+        "p_check_inv",
     ];
-    const LEVEL_PTRS: [bool; 8] = [true, false, true, true, false, true, false, true];
+    const LEVEL_PTRS: [bool; 9] = [true, false, true, true, false, true, false, true, false];
 
-    /// The sink and the level kernels' parameters: (cur, n, sink, stats)
-    fn level_prologue(b: &mut Body) -> (Reg, Reg, SinkRegs, Reg) {
+    /// The sink and the level kernels' parameters: (cur, n, sink, stats, err_ptr)
+    fn level_prologue(b: &mut Body) -> (Reg, Reg, SinkRegs, Reg, Reg) {
         let p = params(b, &Self::LEVEL, &Self::LEVEL_PTRS);
-        let [cur, n, next, next_len, next_cap, table, cap, stats] =
-            [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]];
-        let sink = sink_regs(b, vec![table, cap, next, next_len, next_cap]);
-        (cur, n, sink, stats)
+        let [
+            cur,
+            n,
+            next,
+            next_len,
+            next_cap,
+            table,
+            cap,
+            stats,
+            check_inv,
+        ] = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]];
+        let err_ptr = b.op2(Op2::Add, It::U64, stats, 24);
+        let sink = sink_regs(
+            b,
+            vec![table, cap, next, next_len, next_cap, err_ptr, check_inv],
+        );
+        (cur, n, sink, stats, err_ptr)
     }
 
     fn level_epilogue(b: &mut Body, sink: &SinkRegs, stats: Reg) {
@@ -558,11 +611,23 @@ impl Kernels<'_, '_> {
     /// to `next`
     fn seed(&self) -> Function {
         let mut b = Body::default();
-        let (cur, n, sink, stats) = Self::level_prologue(&mut b);
+        let (cur, n, sink, stats, err_ptr) = Self::level_prologue(&mut b);
         let t = tid(&mut b);
-        let done = b.label();
+        let (done, run) = (b.label(), b.label());
         let out = b.setp(Cmp::Ge, It::U64, t, n);
         b.branch(out, true, done);
+        let gerr = b.reg(Class::B64);
+        b.push(Inst::LdRelaxed {
+            d: gerr,
+            a: err_ptr,
+            off: 0,
+        });
+        let gfull = b.op2(Op2::And, It::U64, gerr, ERR_TABLE_FULL);
+        let stopped = b.setp(Cmp::Ne, It::U64, gfull, 0);
+        b.branch(stopped, false, run);
+        update(&mut b, Op2::Or, It::U64, sink.err, ERR_TABLE_FULL);
+        b.goto(done);
+        b.place(run);
         let a = entry_addr(&mut b, cur, t, self.w);
         self.emit_at(&mut b, &sink, a);
         b.place(done);
@@ -574,7 +639,7 @@ impl Kernels<'_, '_> {
     /// TLC keeps the first state Init lists for an orbit
     fn ordered_seed(&self) -> Function {
         let mut b = Body::default();
-        let (cur, n, sink, stats) = Self::level_prologue(&mut b);
+        let (cur, n, sink, stats, _err_ptr) = Self::level_prologue(&mut b);
         let t = tid(&mut b);
         let done = b.label();
         let other = b.setp(Cmp::Ne, It::U64, t, 0);
@@ -584,6 +649,9 @@ impl Kernels<'_, '_> {
         b.place(top);
         let end = b.setp(Cmp::Ge, It::U64, i, n);
         b.branch(end, true, done);
+        let full = b.op2(Op2::And, It::U64, sink.err, ERR_TABLE_FULL);
+        let stopped = b.setp(Cmp::Ne, It::U64, full, 0);
+        b.branch(stopped, true, done);
         let a = entry_addr(&mut b, cur, i, self.w);
         self.emit_at(&mut b, &sink, a);
         update(&mut b, Op2::Add, It::U64, i, 1);
@@ -597,11 +665,21 @@ impl Kernels<'_, '_> {
     /// `successors` inlined
     fn expand(&self, data: &mut DataSet) -> R<Function> {
         let mut b = Body::default();
-        let (cur, n, sink, stats) = Self::level_prologue(&mut b);
+        let (cur, n, sink, stats, err_ptr) = Self::level_prologue(&mut b);
         let t = tid(&mut b);
         let done = b.label();
         let out = b.setp(Cmp::Ge, It::U64, t, n);
         b.branch(out, true, done);
+        // Seed local ERR_TABLE_FULL from global stats so SinkCall::Emit skips table probes once
+        // the table is full, while still running successors() so deadlocks are never masked.
+        let gerr = b.reg(Class::B64);
+        b.push(Inst::LdRelaxed {
+            d: gerr,
+            a: err_ptr,
+            off: 0,
+        });
+        let gfull = b.op2(Op2::And, It::U64, gerr, ERR_TABLE_FULL);
+        update(&mut b, Op2::Or, It::U64, sink.err, gfull);
         let a = entry_addr(&mut b, cur, t, self.w);
         let s = load_state(&mut b, a, self.w);
         let state = Val::Agg(s.iter().map(|&r| Val::S(r)).collect());
@@ -618,6 +696,38 @@ impl Kernels<'_, '_> {
         b.place(done);
         Self::level_epilogue(&mut b, &sink, stats);
         Ok(entry("ws_expand", &Self::LEVEL, b))
+    }
+
+    /// `ws_check`: checks invariants on `n` newly discovered states (post-dedup for --compact
+    /// and --spill)
+    fn check(&self) -> Function {
+        const P: [&str; 3] = ["p_states", "p_n", "p_stats"];
+        let mut b = Body::default();
+        let p = params(&mut b, &P, &[true, false, true]);
+        let [states, n, stats] = [p[0], p[1], p[2]];
+        let zero = b.imm(Class::B64, 0);
+        let zero2 = b.imm(Class::B64, 0);
+        let zero3 = b.imm(Class::B64, 0);
+        let err = b.imm(Class::B64, 0);
+        let inv = b.imm(Class::B32, 0);
+        let t = tid(&mut b);
+        let done = b.label();
+        let out = b.setp(Cmp::Ge, It::U64, t, n);
+        b.branch(out, true, done);
+        let a = entry_addr(&mut b, states, t, self.w);
+        let s = load_state(&mut b, a, self.w);
+        let c = b
+            .call(INVARIANTS_FN, Some(Class::B32), s)
+            .expect("a return register");
+        let failed = b.setp(Cmp::Ne, It::U32, c, 0);
+        let e = b.selp(It::U64, ERR_INVARIANT, 0, failed);
+        mov(&mut b, err, e);
+        mov(&mut b, inv, c);
+        b.place(done);
+        flush(&mut b, stats, [zero, zero2, zero3, err]);
+        flush_inv(&mut b, stats, inv);
+        b.push(Inst::Ret);
+        entry("ws_check", &P, b)
     }
 
     /// `ws_fingerprints`: each state's fingerprint, for a host that keeps the visited set

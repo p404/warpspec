@@ -37,9 +37,10 @@ WS_FN ws_u64 fingerprint(const State& s) {
 }
 "#;
 
-const KERNELS: [&str; 5] = [
+const KERNELS: [&str; 6] = [
     "ws_seed",
     "ws_expand",
+    "ws_check",
     "ws_fingerprints",
     "ws_filter",
     "ws_vinsert",

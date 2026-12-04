@@ -197,7 +197,8 @@ struct Outcome {
 /// kernel's unpacking of it is checked too: (result, new, error bits, invariant code)
 fn made_up(k: u64) -> (u64, u64, u64, u64) {
     let added = k % 2;
-    let err = if k % 3 == 2 { 8 } else { 0 } | if k % 5 == 4 { 2 } else { 0 };
+    // trigger ERR_TABLE_FULL (8) after the earlier emits exercise every invariant code and bit 2
+    let err = if k % 7 == 6 { 8 } else { 0 } | if k % 5 == 4 { 2 } else { 0 };
     let code = [0, 3, 0, 1 << 30 | 2, 5][(k % 5) as usize];
     (code << 32 | err << 8 | added, added, err, code)
 }
@@ -207,8 +208,13 @@ fn interp_outcome(m: &Module, it: &Interp, s: &[u64]) -> Outcome {
     let successors = interp_call(it, "successors", s, Some(&mut rec)).map(|n| {
         let mut st = [rec.generated, rec.emitted.len() as u64, 0, 0, 0];
         let mut inv = 0;
-        for k in 0..rec.emitted.len() as u64 {
-            let (_, added, err, code) = made_up(k);
+        let mut kept = Vec::new();
+        for (k, state) in rec.emitted.into_iter().enumerate() {
+            if st[3] & crate::kernels::ERR_TABLE_FULL != 0 {
+                break;
+            }
+            kept.push(state);
+            let (_, added, err, code) = made_up(k as u64);
             st[2] += added;
             st[3] |= err;
             if code != 0 {
@@ -224,7 +230,7 @@ fn interp_outcome(m: &Module, it: &Interp, s: &[u64]) -> Outcome {
         if inv != 0 {
             st[4] = 0xffff_ffff - inv;
         }
-        (st, rec.emitted)
+        (st, kept)
     });
     Outcome {
         fingerprint: interp_call(it, "fingerprint", s, None).map(|v| scalar(&v)),
@@ -240,7 +246,7 @@ fn ptx_outcome(p: &Ptx, w: u64, s: &[u64]) -> Outcome {
         crate::lower::EMIT_FN,
         Box::new(|_, args| {
             let mut e = emitted.borrow_mut();
-            e.push(args[5..].to_vec());
+            e.push(args[7..].to_vec());
             made_up(e.len() as u64 - 1).0
         }),
     );
@@ -256,7 +262,7 @@ fn ptx_outcome(p: &Ptx, w: u64, s: &[u64]) -> Outcome {
     );
     let ran = sim(mc.launch(
         "ws_expand",
-        &[cur, 1, next, next_len, 0, table, 1, stats],
+        &[cur, 1, next, next_len, 0, table, 1, stats, 1],
         1,
     ));
     let successors = ran.map(|()| {
@@ -392,7 +398,7 @@ fn ptx_search(m: &Module, p: &Ptx, limit: u64) -> Vec<Option<Level>> {
         mc.mem.zero(next_len, 1);
         let ran = mc.launch(
             kernel,
-            &[cur, n, next, next_len, frontier, table, slots, stats],
+            &[cur, n, next, next_len, frontier, table, slots, stats, 1],
             n,
         );
         if sim(ran).is_none() {
@@ -428,7 +434,9 @@ fn ptx_compact_search(m: &Module, p: &Ptx, limit: u64, nb: u64) -> (Vec<Vec<u64>
     let init = &m.meta.init;
     let n_init = init.len() as u64 / w;
     mc.mem.write_words(cur, init);
-    let level = [cur, n_init, cand, cand_len, frontier, table, slots, stats];
+    let level = [
+        cur, n_init, cand, cand_len, frontier, table, slots, stats, 0,
+    ];
     sim(mc.launch("ws_seed", &level, n_init)).expect("the seed runs");
     let mut levels = Vec::new();
     loop {
@@ -441,6 +449,14 @@ fn ptx_compact_search(m: &Module, p: &Ptx, limit: u64, nb: u64) -> (Vec<Vec<u64>
         let n_next = mc.mem.words(next_len, 1)[0];
         let f = mc.mem.words(fstats, 4);
         assert_eq!(f[3], 0, "the filter's error bits");
+        if n_next > 0 {
+            sim(mc.launch("ws_check", &[next, n_next, stats], n_next)).expect("the check runs");
+            let st = mc.mem.words(stats, 5);
+            assert_eq!(
+                st[3], 0,
+                "an invariant failed in a level the exact search passed"
+            );
+        }
         sim(mc.launch("ws_vinsert", &[next, n_next, set, nb, fstats], n_next))
             .expect("the insert runs");
         let f = mc.mem.words(fstats, 4);
@@ -453,7 +469,9 @@ fn ptx_compact_search(m: &Module, p: &Ptx, limit: u64, nb: u64) -> (Vec<Vec<u64>
         mc.mem.zero(table, slots);
         mc.mem.zero(cand_len, 1);
         mc.mem.write_words(cur, &states);
-        let level = [cur, n_next, cand, cand_len, frontier, table, slots, stats];
+        let level = [
+            cur, n_next, cand, cand_len, frontier, table, slots, stats, 0,
+        ];
         sim(mc.launch("ws_expand", &level, n_next)).expect("the expand runs");
     }
 }
@@ -1000,4 +1018,124 @@ pub fn tabled_oob(x: u64) -> u64 {
     }
     drop(mc);
     assembles(&p, "literal-indices");
+}
+
+/// Under SYMMETRY, `--compact` defers `invariants_hold` until after `ws_filter` drops
+/// already-visited orbits: `ws_expand(..., check_inv=0)` skips invariants while `ws_check`
+/// catches violations on genuinely new states. Also verifies `ws_expand` exits promptly when
+/// `ERR_TABLE_FULL` is set in `stats[3]`.
+#[test]
+fn compact_defers_invariants_and_table_full_short_circuits() {
+    let src = r#"
+pub type State = [u64; 1];
+pub struct Params;
+pub const W: usize = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub trait Sink {
+    fn generated(&mut self);
+    fn emit(&mut self, s: &State);
+    fn overflow(&mut self);
+    const PRUNED: bool;
+    fn pruned(&mut self, code: u32);
+}
+pub const INIT: [State; 1] = [[0u64]];
+pub const INIT_GENERATED: u64 = 1;
+pub const INVARIANT_NAMES: &[&str] = &["Inv"];
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub const HAS_PRUNED_CHECKS: bool = false;
+pub fn fingerprint(s: &State) -> u64 {
+    if s[0] <= 1 { 0x1234_5678_9abc_def1u64 } else { 0x2234_5678_9abc_def2u64 }
+}
+pub fn invariants_hold(s: &State, _p: &Params) -> u32 {
+    if s[0] == 0 { 0 } else { 1 }
+}
+pub fn successors<S: Sink>(s: &State, _p: &Params, sink: &mut S) -> u32 {
+    sink.generated();
+    let t = [if s[0] == 0 { 1u64 } else { 0u64 }];
+    sink.emit(&t);
+    1
+}
+"#;
+    let m = warpspec_lir::opt::optimize(&warpspec_lir::lower(src).expect("lowers"));
+    let p = crate::kernels::module(&m, Target::new(89).expect("sm_89"), true).expect("ptx");
+
+    let mut mc = Machine::new(&p);
+    let nb = 64u64;
+    let set = mc.mem.buffer(nb * 8);
+    let cur = mc.mem.buffer(4);
+    let cand = mc.mem.buffer(4);
+    let next = mc.mem.buffer(4);
+    let (cand_len, next_len, table) = (mc.mem.buffer(1), mc.mem.buffer(1), mc.mem.buffer(16));
+    let (stats, fstats) = (mc.mem.buffer(5), mc.mem.buffer(4));
+
+    // Level 0: seed [0] with check_inv = 0, filter, check [0] (ok), insert
+    mc.mem.write_words(cur, &[0]);
+    sim(mc.launch(
+        "ws_seed",
+        &[cur, 1, cand, cand_len, 4, table, 16, stats, 0],
+        1,
+    ))
+    .expect("seed");
+    sim(mc.launch(
+        "ws_filter",
+        &[cand, 1, next, next_len, 4, set, nb, fstats],
+        1,
+    ))
+    .expect("filter");
+    assert_eq!(mc.mem.words(next_len, 1)[0], 1);
+    sim(mc.launch("ws_check", &[next, 1, stats], 1)).expect("check level 0");
+    assert_eq!(mc.mem.words(stats, 5)[3], 0);
+    sim(mc.launch("ws_vinsert", &[next, 1, set, nb, fstats], 1)).expect("vinsert");
+
+    // Level 1: expand [0] -> [1] (same orbit fp as [0], breaks asymmetric invariant!)
+    mc.mem.zero(table, 16);
+    mc.mem.zero(cand_len, 1);
+    mc.mem.zero(next_len, 1);
+    sim(mc.launch(
+        "ws_expand",
+        &[cur, 1, cand, cand_len, 4, table, 16, stats, 0],
+        1,
+    ))
+    .expect("expand");
+    assert_eq!(mc.mem.words(stats, 5)[3], 0, "expand must defer invariants");
+    assert_eq!(mc.mem.words(cand_len, 1)[0], 1);
+    sim(mc.launch(
+        "ws_filter",
+        &[cand, 1, next, next_len, 4, set, nb, fstats],
+        1,
+    ))
+    .expect("filter 1");
+    assert_eq!(
+        mc.mem.words(next_len, 1)[0],
+        0,
+        "already-visited orbit dropped"
+    );
+
+    // Genuine new violating state [2] IS caught by ws_check
+    mc.mem.write_words(next, &[2]);
+    sim(mc.launch("ws_check", &[next, 1, stats], 1)).expect("check violating");
+    let st = mc.mem.words(stats, 5);
+    assert_eq!(
+        st[3] & crate::kernels::ERR_INVARIANT,
+        crate::kernels::ERR_INVARIANT
+    );
+    assert_eq!(u32::MAX - st[4] as u32, 1);
+
+    // Pre-set ERR_TABLE_FULL in stats[3]: ws_expand skips work immediately
+    mc.mem.zero(stats, 5);
+    mc.mem
+        .write_words(stats + 24, &[crate::kernels::ERR_TABLE_FULL]);
+    mc.mem.zero(cand_len, 1);
+    sim(mc.launch(
+        "ws_expand",
+        &[cur, 1, cand, cand_len, 4, table, 16, stats, 1],
+        1,
+    ))
+    .expect("short-circuited expand");
+    assert_eq!(mc.mem.words(cand_len, 1)[0], 0);
+    assert_eq!(
+        mc.mem.words(stats, 5)[3] & crate::kernels::ERR_TABLE_FULL,
+        crate::kernels::ERR_TABLE_FULL
+    );
 }
