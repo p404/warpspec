@@ -207,6 +207,9 @@ pub struct Invocation {
     pub no_warning: bool,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
+    /// Directories to look for EXTENDS and INSTANCE modules in, which TLC reads from Java's
+    /// `-DTLA-Library` and `warpspec java` passes on
+    pub libs: Vec<PathBuf>,
 }
 
 /// Why a command line cannot run
@@ -278,6 +281,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         tool: false,
         no_warning: false,
         ignored: Vec::new(),
+        libs: Vec::new(),
     };
     let (mut simulate, mut traces, mut depth, mut seed) = (false, None, None, None);
     // the arguments after -simulate that TLC reads as its options, such as `num=10`
@@ -509,7 +513,7 @@ impl Invocation {
             spill: None,
             checkpoint,
             generator: GenFlags {
-                libs: Vec::new(),
+                libs: self.libs.clone(),
                 int_bits: None,
                 skip_liveness: false,
                 ..GenFlags::default()
@@ -550,12 +554,16 @@ fn config_path(config: &Path, spec: &Path) -> PathBuf {
     config.to_path_buf()
 }
 
-/// `warpspec tlc`: runs the check the TLC command line `args` asks for, prints TLC's messages
-/// and exits with TLC's exit code
-pub fn main(args: &[OsString]) -> ExitCode {
+/// `warpspec tlc`: runs the check the TLC command line `args` asks for, with modules also
+/// looked up in `libs` (Java's `-DTLA-Library`), prints TLC's messages and exits with TLC's
+/// exit code
+pub fn main(args: &[OsString], libs: &[PathBuf]) -> ExitCode {
     let started = SystemTime::now();
     let inv = match parse(args) {
-        Ok(inv) => inv,
+        Ok(inv) => Invocation {
+            libs: libs.to_vec(),
+            ..inv
+        },
         Err(ArgError::Help) => {
             println!("{HELP}");
             return ExitCode::SUCCESS;

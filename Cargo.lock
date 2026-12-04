@@ -943,6 +943,7 @@ dependencies = [
  "color-eyre",
  "serde_json",
  "warpspec-lir",
+ "warpspec-modules",
  "warpspec-syntax",
  "warpspec-trace",
 ]
@@ -1086,6 +1087,7 @@ dependencies = [
  "warpspec-cuda",
  "warpspec-lir",
  "warpspec-metal",
+ "warpspec-modules",
  "warpspec-syntax",
  "warpspec-trace",
  "windows-sys 0.61.2",
@@ -1142,6 +1144,13 @@ dependencies = [
  "serde_json",
  "warpspec-lir",
  "warpspec-trace",
+]
+
+[[package]]
+name = "warpspec-modules"
+version = "0.2.1"
+dependencies = [
+ "warpspec-syntax",
 ]
 
 [[package]]
