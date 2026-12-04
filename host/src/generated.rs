@@ -80,6 +80,11 @@ pub trait Spec: 'static {
     fn overflow_action(s: &Self::St) -> Option<OverflowAction>;
 }
 
+/// The overflow site a model names for a sequence that a pruned successor's capacity cut
+/// short, which the CONSTRAINT bounding the sequence sizes, so no layout flag widens it; no
+/// entry of the generator's `site:` table
+pub const TRUNCATED_SITE: u64 = u64::MAX - 1;
+
 /// The action of Next that overflowed from a state, as far as the model can name it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowAction {
@@ -747,7 +752,7 @@ macro_rules! models {
                     if first.is_none() {
                         $name::trace::pruned(s, |k, code, _| {
                             if code == $name::PRUNED_TRUNCATED {
-                                first.get_or_insert($crate::generated::OverflowAction::Slot { slot: k, site: None });
+                                first.get_or_insert($crate::generated::OverflowAction::Slot { slot: k, site: Some($crate::generated::TRUNCATED_SITE) });
                             }
                         });
                     }

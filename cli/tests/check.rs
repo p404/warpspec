@@ -4507,32 +4507,46 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 }
 
 /// A pruned successor whose sequence its capacity cut short stops the check as an encoding
-/// overflow, with the trace to the state it was built from and the action that built it
+/// overflow, with the trace to the state it was built from and the action that built it.
+/// Integer elements widen until their words round up to room for the 13th, which TLC passes
+/// with 1 distinct state of 2 generated; elements TypeOK bounds never do, so the widening
+/// stops at `--int-bits 32` on the cut
 #[test]
 fn a_pruned_successor_cut_short_names_its_action() {
+    let check = |spec: &str, mode: &[&str], widen: bool| {
+        let path = format!("cli/tests/specs/{spec}.tla");
+        let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
+        args.extend(mode);
+        if !widen {
+            args.push("--no-auto-widen");
+        }
+        let out = run(&args);
+        (out.status.code(), json(&out))
+    };
+    let stops_on_the_cut = |code: Option<i32>, v: &serde_json::Value, what: &str| {
+        assert_eq!(code, Some(75), "{what}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
+        assert_eq!(v["error"]["action"], "Grow", "{what}: {v}");
+        assert_eq!(v["error"]["cause"]["kind"], "cut", "{what}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 1, "{what}: {v}");
+        assert_eq!(trace[0]["action"], "Initial predicate", "{what}: {v}");
+    };
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        let out = run(&[
-            &[
-                "check",
-                "cli/tests/specs/PrunedTruncated.tla",
-                "--cpu",
-                "--json",
-            ][..],
-            mode,
-        ]
-        .concat());
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "{mode:?}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{mode:?}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("with action Grow")),
+        for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
+            let (code, v) = check(spec, mode, false);
+            stops_on_the_cut(code, &v, &format!("{spec} {mode:?} unwidened"));
+        }
+        let (code, v) = check("PrunedTruncated", mode, true);
+        assert_eq!(code, Some(0), "{mode:?}: {v}");
+        assert_eq!(
+            (&v["stats"]["distinct"], &v["stats"]["generated"]),
+            (&1.into(), &2.into()),
             "{mode:?}: {v}"
         );
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 1, "{mode:?}: {v}");
-        assert_eq!(trace[0]["action"], "Initial predicate", "{mode:?}: {v}");
+        let (code, v) = check("PrunedTruncatedWide", mode, true);
+        stops_on_the_cut(code, &v, &format!("PrunedTruncatedWide {mode:?}"));
+        assert_eq!(v["auto_widen"]["room"]["int_bits"], 32, "{mode:?}: {v}");
     }
 }
 
@@ -4579,51 +4593,87 @@ fn a_state_constraint_prunes_before_later_successor_checks() {
 }
 
 // TLC reports TypeOK on GuardCutDirect and GuardCutMemo (exit 12) and passes
-// GuardCutUnread; warpspec cannot read the cut-short value, so it must stop on
-// the cut rather than let a guard over that value pass the spec
+// GuardCutUnread; the default layout cannot read the cut-short value, so it must stop on
+// the cut rather than let a guard over that value pass the spec, and widening its integer
+// elements then gives it room for TLC's verdict
 #[test]
 fn a_guard_reading_a_cut_short_value_stops_on_the_cut() {
-    let check = |cfg: &str| {
-        let out = run(&[
+    let check = |cfg: &str, widen: bool| {
+        let cfg = format!("cli/tests/specs/GuardCut{cfg}.cfg");
+        let mut args = vec![
             "check",
             "cli/tests/specs/GuardCut.tla",
-            &format!("cli/tests/specs/GuardCut{cfg}.cfg"),
+            cfg.as_str(),
             "--cpu",
             "--json",
-        ]);
+        ];
+        if !widen {
+            args.push("--no-auto-widen");
+        }
+        let out = run(&args);
         let v = json(&out);
         (out.status.code(), v)
     };
     for next in ["Direct", "Memo"] {
-        let (code, v) = check(next);
+        let (code, v) = check(next, false);
         assert_eq!(code, Some(75), "{next}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{next}: {v}");
         assert_eq!(v["error"]["action"], next, "{next}: {v}");
+        assert_eq!(v["error"]["cause"]["kind"], "cut", "{next}: {v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{next}: {v}");
+        let (code, v) = check(next, true);
+        assert_eq!(code, Some(12), "{next}: {v}");
+        assert_eq!(v["violation"]["property"], "TypeOK", "{next}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{next}: {v}");
+        assert_eq!(trace[1]["action"], next, "{next}: {v}");
     }
-    let (code, v) = check("Unread");
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["result"], "ok", "{v}");
+    for widen in [false, true] {
+        let (code, v) = check("Unread", widen);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(v["result"], "ok", "{v}");
+    }
 }
 
-// TLC reports Inv on the 13-element successor under every cfg (exit 12); warpspec has no
-// room for it, so it must stop on the cut rather than let a folded guard or IF drop the
-// successor (Fold, FoldLet, FoldParam, FoldIf) or a CONSTRAINT prune it and its checks read
-// the cut-short value (Prune, and Reuse, whose ACTION_CONSTRAINT stages the same Append)
+// TLC reports Inv on the 13-element successor under every cfg (exit 12); the default layout
+// has no room for it, so it must stop on the cut rather than let a folded guard or IF drop
+// the successor (Fold, FoldLet, FoldParam, FoldIf) or a CONSTRAINT prune it and its checks
+// read the cut-short value (Prune, and Reuse, whose ACTION_CONSTRAINT stages the same
+// Append). Widening then gives it room: the Fold cfgs' cap-sized sequence once its integer
+// elements round its words up, the others' once `--seq-words` does
 #[test]
 fn an_append_cut_short_stops_before_a_fold_or_a_prune_hides_it() {
-    for next in ["Fold", "Prune", "FoldLet", "FoldParam", "FoldIf", "Reuse"] {
-        let out = run(&[
-            "check",
-            "cli/tests/specs/AppendCut.tla",
-            &format!("cli/tests/specs/AppendCut{next}.cfg"),
-            "--cpu",
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "{next}: {v}");
+    for (next, cause) in [
+        ("Fold", "cut"),
+        ("Prune", "seq_len"),
+        ("FoldLet", "cut"),
+        ("FoldParam", "cut"),
+        ("FoldIf", "cut"),
+        ("Reuse", "seq_len"),
+    ] {
+        let check = |widen: bool| {
+            let cfg = format!("cli/tests/specs/AppendCut{next}.cfg");
+            let mut args = vec![
+                "check",
+                "cli/tests/specs/AppendCut.tla",
+                cfg.as_str(),
+                "--cpu",
+                "--json",
+            ];
+            if !widen {
+                args.push("--no-auto-widen");
+            }
+            let out = run(&args);
+            (out.status.code(), json(&out))
+        };
+        let (code, v) = check(false);
+        assert_eq!(code, Some(75), "{next}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{next}: {v}");
         assert_eq!(v["error"]["action"], next, "{next}: {v}");
+        assert_eq!(v["error"]["cause"]["kind"], cause, "{next}: {v}");
+        let (code, v) = check(true);
+        assert_eq!(code, Some(12), "{next}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{next}: {v}");
     }
 }
 

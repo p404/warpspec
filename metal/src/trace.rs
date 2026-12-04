@@ -34,6 +34,16 @@ fn bytes_of<T: Copy>(v: &T) -> &[u8] {
 }
 
 /// A lowered model's trace kernels, compiled
+/// The first build from a state that overflowed the encoding
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Overflowed {
+    /// Its slot, in the order `successors` builds them
+    pub slot: u32,
+    /// The overflow site its failed check left: 0 for an error TLC raises too, else an entry
+    /// of the generator's `site:` table, from 1; None when the check names none
+    pub site: Option<u64>,
+}
+
 pub struct Tracer {
     gpu: Gpu,
     count: Kernel,
@@ -81,8 +91,9 @@ impl Tracer {
     }
 
     /// The first slot of Next whose build from `state` overflows the encoding, as the CPU
-    /// runner's `overflow_action` names it, or None when none does
-    pub fn overflow_slot(&mut self, state: &[u64]) -> Result<Option<u32>> {
+    /// runner's `overflow_action` names it, with the overflow site its failed check left, or
+    /// None when none does
+    pub fn first_overflow(&mut self, state: &[u64]) -> Result<Option<Overflowed>> {
         if state.len() != self.words.max(1) {
             return Err(eyre!(
                 "a state of {} words, not {}",
@@ -92,16 +103,26 @@ impl Tracer {
         }
         let cur = self.upload(state, "overflowing state")?;
         let slot = self.gpu.buffer(4, "overflowing slot")?;
+        let site = self.gpu.buffer(8, "overflow site")?;
         let args = TrArgs { n: 1 };
         self.gpu_s += run(
             &self.gpu,
             &self.overflow,
-            &[Arg::Buf(&cur), Arg::Buf(&slot), Arg::Bytes(bytes_of(&args))],
+            &[
+                Arg::Buf(&cur),
+                Arg::Buf(&slot),
+                Arg::Buf(&site),
+                Arg::Bytes(bytes_of(&args)),
+            ],
             1,
         )?;
         // SAFETY: the dispatch finished
-        let k: u32 = unsafe { read(&slot, 1) }[0];
-        Ok((k != u32::MAX).then_some(k))
+        let (k, at): (u32, u64) = unsafe { (read(&slot, 1)[0], read(&site, 1)[0]) };
+        Ok((k != u32::MAX).then(|| Overflowed {
+            slot: k,
+            // the model's NO_SITE names none, such as for the cfg's VIEW
+            site: (at != u64::MAX).then_some(at),
+        }))
     }
 
     /// A buffer holding `words`

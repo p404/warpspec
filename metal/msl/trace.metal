@@ -21,7 +21,7 @@ struct TrCount {
         kids += 1;
     }
 
-    void overflow(uint k) {}
+    void overflow(uint k, ulong site) {}
 };
 
 /// Writes a state's successors from `at` on, each with its fingerprint, invariant code and
@@ -41,20 +41,23 @@ struct TrEmit {
         at += 1;
     }
 
-    void overflow(uint k) {}
+    void overflow(uint k, ulong site) {}
 };
 
 /// The first slot whose build overflows, in the order `successors` builds them, as the CPU
-/// runner's `overflow_action` names it; WS_NO_SLOT when none does
+/// runner's `overflow_action` names it, with the overflow site its failed check left;
+/// WS_NO_SLOT when none does
 constant uint WS_NO_SLOT = 0xffffffffu;
 struct TrOverflow {
     uint first;
+    ulong site;
 
     void emit(uint k, thread const State& t) {}
 
-    void overflow(uint k) {
+    void overflow(uint k, ulong at) {
         if (first == WS_NO_SLOT) {
             first = k;
+            site = at;
         }
     }
 };
@@ -119,11 +122,12 @@ kernel void ws_tr_eval(
 }
 
 /// Per state of `cur`: the first slot whose build of a successor overflows the encoding, or
-/// WS_NO_SLOT
+/// WS_NO_SLOT, and the overflow site that build left
 kernel void ws_tr_overflow(
     device const ulong* cur [[buffer(0)]],
     device uint* slot [[buffer(1)]],
-    constant TrArgs& a [[buffer(2)]],
+    device ulong* site [[buffer(2)]],
+    constant TrArgs& a [[buffer(3)]],
     uint tid [[thread_position_in_grid]])
 {
     if (ulong(tid) >= a.n) {
@@ -132,6 +136,8 @@ kernel void ws_tr_overflow(
     State s = ws_load(cur + ulong(tid) * WS_W);
     TrOverflow o;
     o.first = WS_NO_SLOT;
+    o.site = 0ul;
     traced_successors(s, o);
     slot[tid] = o.first;
+    site[tid] = o.site;
 }

@@ -183,7 +183,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v1: i64 = (v0 as i64) + 0;
             let v7: i64 = v1.wrapping_add(1i64);
             let v8: bool = v7 <= 2i64;
-            if !((v8)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v8) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         1 => 'b: {
@@ -224,7 +224,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v31: i64 = (v30 as i64) + 0;
             let v35: i64 = v31.wrapping_add(1i64);
             let v36: bool = v35 <= 2i64;
-            if !((v36)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v36) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         4 => 'b: {
@@ -332,7 +332,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v1: i64 = (v0 as i64) + 0;
             let v7: i64 = v1.wrapping_add(1i64);
             let v8: bool = v7 <= 2i64;
-            if !((v8)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v8) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;
@@ -427,7 +427,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v31: i64 = (v30 as i64) + 0;
             let v35: i64 = v31.wrapping_add(1i64);
             let v36: bool = v35 <= 2i64;
-            if !((v36)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v36) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;

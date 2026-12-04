@@ -35,7 +35,7 @@ const TRACED: &str = "            State t = s;
                 }
             }
             if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {
-                f.overflow(k);
+                f.overflow(k, t[0]);
             }
 ";
 /// A family slot builds one successor per value its cursor walks, until the cursor is done
@@ -52,7 +52,7 @@ const TRACED_FAMILY: &str = "            array<ulong, @FAM@> it = ws_fill<ulong,
                     }
                 }
                 if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {
-                    f.overflow(k);
+                    f.overflow(k, t[0]);
                 }
                 if (m_cursor_done(it)) {
                     break;
@@ -61,8 +61,9 @@ const TRACED_FAMILY: &str = "            array<ulong, @FAM@> it = ws_fill<ulong,
 ";
 
 /// The model's successors with the slot that built each, in the order `successors` emits
-/// them: `f.emit(k, t)` for each successor `t` slot `k` builds, and `f.overflow(k)` for each
-/// build of slot `k` that left the encoding (the Rust `trace::overflows`), returning what
+/// them: `f.emit(k, t)` for each successor `t` slot `k` builds, and `f.overflow(k, site)` for
+/// each build of slot `k` that left the encoding, with the overflow site its failed check left
+/// in the successor's first word (the Rust `trace::overflows`), returning what
 /// `successors` returns (0 is a deadlock). The kernels hold no copy of the Rust `trace` module, so this is
 /// written over the slot functions every generated model has, `enabled` and `build`
 pub(crate) fn traced_successors(m: &Module) -> Result<String, Blocker> {

@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
-use tla_gpu_host::generated::ModelCode;
+use tla_gpu_host::generated::{ModelCode, TRUNCATED_SITE};
 use tla_gpu_host::model_abi::{
     self, ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Fairness, INV_EVAL_ERROR,
     INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LivenessCheck, LivenessTables,
@@ -768,11 +768,15 @@ unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
     };
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
+    // a sequence a pruned successor's slot cut short, which `overflow_slot` falls back to,
+    // names the truncation's own site
+    let site = traced.overflow_site(st).or_else(|| {
+        let mut cut = false;
+        traced.traced_pruned(st, &mut |_, code, _| cut |= code == PRUNED_TRUNCATED);
+        cut.then_some(TRUNCATED_SITE)
+    });
     // the model's NO_SITE names none, as 0 does here
-    traced
-        .overflow_site(st)
-        .and_then(|site| site.checked_add(1))
-        .unwrap_or(0)
+    site.and_then(|site| site.checked_add(1)).unwrap_or(0)
 }
 
 type LiveStateAbi = unsafe extern "C" fn(*mut c_void, *const u64, bool, *mut u64) -> u32;

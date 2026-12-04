@@ -220,13 +220,19 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
     // a failed check leaves its overflow site in t[0], which is otherwise unused when the
     // slot stops the run, and 0 for an error TLC raises, so a replay can name the cause
     if sl.cx.probe {
-        // an error TLC raises before evaluating the branch's later guards, which may be false
-        writeln!(
-            o,
-            "{ind}    if !({}) {{ t[0] = 0; break 'b (1 << 2) | OVERFLOW; }}",
-            conj(&err)
-        )
-        .unwrap();
+        // an error TLC raises, or a value cut short that TLC reads, before evaluating the
+        // branch's later guards, which may be false
+        for (c, k) in next
+            .iter()
+            .filter(|(_, k)| *k == Kind::Error || k.overflows())
+        {
+            writeln!(
+                o,
+                "{ind}    if !({c}) {{ t[0] = {}; break 'b (1 << 2) | OVERFLOW; }}",
+                crate::stage::site_of(*k)
+            )
+            .unwrap();
+        }
         write!(o, "{ind}    DISABLED\n{ind}}}").unwrap();
         return o;
     }

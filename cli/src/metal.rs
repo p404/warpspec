@@ -1200,6 +1200,9 @@ pub fn stage(
         note_to(report, opts, n);
     }
     let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
+    // the stop names an overflow beside the invariant its level failed, as the CPU runner's
+    // does, so the check settles it with a wider layout
+    report.level_overflow = crate::outcome::level_overflowed(&ran.stderr);
     if let Some(stats) = parsed.verdict.stats() {
         report.timings.search_s = stats.search.seconds;
     }
@@ -1385,14 +1388,16 @@ fn simulate(
     if let Some(cause) = ran.cause.filter(|_| !opts.no_trace) {
         // the trace is extra: the verdict stands without it, as the CPU runner's does
         match sim_trace(&sim, model, layout, &o, ended, cause) {
-            Ok(r) => {
-                // as the runner's trace names the action that overflowed (outcome.rs)
+            Ok((r, at)) => {
+                // as the runner's trace names the action that overflowed, and its site
+                // (outcome.rs)
                 if let Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
                     action,
-                    ..
+                    site,
                 })) = &mut verdict
                 {
                     *action = r.json["violation"]["name"].as_str().map(str::to_string);
+                    *site = at;
                 }
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
@@ -1439,7 +1444,7 @@ fn sim_trace(
     o: &SimOptions,
     ended: Ended,
     cause: Cause,
-) -> Result<Rendered, String> {
+) -> Result<(Rendered, Option<u64>), String> {
     let layout = match layout {
         TraceLayout::Ready(l) => l,
         TraceLayout::Unavailable(why) => {
@@ -1470,6 +1475,8 @@ fn sim_trace(
         Cause::Overflow => Failure::Overflow { slot: None },
     };
     let w = model.meta.words;
+    // the site an overflow's failed check left, which names what to widen
+    let mut site = None;
     let path = match ended {
         Ended::Passed => return Err("no counterexample trace: no behavior failed".to_string()),
         Ended::Init { index, .. } => warpspec_trace::Path {
@@ -1498,17 +1505,18 @@ fn sim_trace(
                 })?;
             if let Failure::Overflow { slot } = &mut failure {
                 let last = path.states.last().expect("label keeps the walk's states");
-                *slot = tracer.overflow_slot(last).map_err(|e| kernels(&e))?;
-                if slot.is_none() {
+                let Some(first) = tracer.first_overflow(last).map_err(|e| kernels(&e))? else {
                     return Err(format!(
                         "no counterexample trace: no action overflows from the last state of behavior {id}, a bug in the Metal simulation; {CPU_TRACE}"
                     ));
-                }
+                };
+                *slot = Some(first.slot);
+                site = first.site;
             }
             path
         }
     };
-    Ok(warpspec_trace::render(layout, &path, &failure))
+    Ok((warpspec_trace::render(layout, &path, &failure), site))
 }
 
 #[cfg(test)]

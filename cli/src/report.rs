@@ -705,6 +705,9 @@ pub fn eval_hint(e: &EvalError, cause: Option<&crate::widen::Cause>) -> Option<&
         (EvalError::EncodingOverflow(_), Some(Cause::Site(s))) if s.kind == SiteKind::Int => Some(
             "bound the integer in TypeOK or a CONSTRAINT; past 32 bits TLC's integers overflow too",
         ),
+        (EvalError::EncodingOverflow(_), Some(Cause::Site(s))) if s.kind == SiteKind::Cut => Some(
+            "TLC checks the invariants on a successor the CONSTRAINT prunes, which here holds one element past the cap that sizes the sequence: guard the action that grows it with `Len(s) < k` so the CONSTRAINT never prunes it",
+        ),
         (EvalError::EncodingOverflow(_), Some(Cause::Site(s))) if s.kind == SiteKind::SeqLen => {
             Some(
                 "bound the sequence's length with `Len(s) <= k` in TypeOK or a CONSTRAINT, or pass a larger --seq-words",

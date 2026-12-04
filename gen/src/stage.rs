@@ -288,6 +288,16 @@ pub fn site_of(k: Kind) -> u32 {
     }
 }
 
+/// The kind of a raised check on a sequence an Append cut short at its CONSTRAINT cap, which
+/// stops the run where TLC reads the longer value
+pub fn cut() -> Kind {
+    overflow(
+        Why::Cut,
+        "Append",
+        "the capacity its CONSTRAINT's cap gives it",
+    )
+}
+
 /// The kind of a check that fails for a value of kind `why` the encoding cannot hold where
 /// `op` builds it, which the site names by the variable being stored when there is one
 pub fn overflow(why: Why, op: &str, detail: impl Into<String>) -> Kind {
@@ -804,6 +814,10 @@ pub enum Why {
     Value,
     /// A sequence past the widest one the generator packs (`MAX_SEQ_BITS`), whatever the flags
     Limit,
+    /// A sequence an Append cut short at the capacity a CONSTRAINT's cap gives it, read where
+    /// TLC reads the longer value; only integer elements that `--int-bits` widens round its
+    /// words up to room for one more
+    Cut,
 }
 
 impl Why {
@@ -813,6 +827,7 @@ impl Why {
             Why::SeqLen => "seq_len",
             Why::Value => "value",
             Why::Limit => "limit",
+            Why::Cut => "cut",
         }
     }
 }
@@ -10444,7 +10459,7 @@ impl<'a> Gen<'a> {
             let reached = bv(&self.and(out, pg, open.clone())?)?;
             // a cut-short value is no error TLC raises, only one the encoding cannot hold
             let kind = if *k == Kind::Truncated {
-                overflow(Why::Value, "Append", "a sequence past its CONSTRAINT cap")
+                cut()
             } else {
                 Kind::Error
             };

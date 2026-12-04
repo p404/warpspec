@@ -1050,6 +1050,19 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
         .collect()
 }
 
+/// Whether a stop's `checker error:` message names a successor that overflowed in Next beside
+/// the invariant its level failed, which that successor may fail first in a wider layout. Every
+/// backend reporting through the runner's message (the CPU runner, CUDA's settle run, Metal)
+/// lists each failure of the level it stopped in
+pub fn level_overflowed(stderr: &str) -> bool {
+    level_failures(stderr).iter().any(|v| {
+        matches!(
+            v,
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

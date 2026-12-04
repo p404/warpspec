@@ -288,8 +288,9 @@ pub struct ModelVTable {
     /// it null, as each invariant's effects run only as `invariants_hold` runs them
     pub invariant_failed: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, k: u32) -> u32>,
     /// Version 7, optional: 1 + the overflow site the failed check of `overflow_slot`'s slot
-    /// left, which is 0 for an error TLC raises too and else an entry of the generator's
-    /// `site:` table, from 1; or 0 when the model cannot name one
+    /// left, which is 0 for an error TLC raises too, `generated::TRUNCATED_SITE` for a sequence
+    /// a pruned successor's capacity cut short, and else an entry of the generator's `site:`
+    /// table, from 1; or 0 when the model cannot name one
     pub overflow_site: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
 }
 
@@ -1942,9 +1943,9 @@ mod tests {
         refuse(&|v, _| v.abi_version = ABI_VERSION + 1, &format!("ABI version {}", ABI_VERSION + 1));
         refuse(&|v, _| v.abi_version = 0, "ABI version 0");
         // a table of another version may be shorter than this one; only its version is read
-        let short: &'static u64 = Box::leak(Box::new(7));
+        let short: &'static u64 = Box::leak(Box::new(u64::from(ABI_VERSION + 1)));
         let err = unsafe { install((short as *const u64).cast(), None, ModelCode::Library(0)) }.unwrap_err();
-        assert!(format!("{err:#}").contains("ABI version 7"), "{err:#}");
+        assert!(format!("{err:#}").contains(&format!("ABI version {}", ABI_VERSION + 1)), "{err:#}");
         refuse(&|_, m| m.words = 0, "a state of 0 words");
         refuse(&|_, m| m.words = MAX_WORDS + 1, "a state of 65 words");
         refuse(&|v, _| v.successors = None, "no successors callback");

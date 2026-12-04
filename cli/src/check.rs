@@ -16,8 +16,7 @@ use crate::eligibility::{self, Gpu};
 use crate::generator::{self, GenFlags, Generated};
 use crate::nvrtc_install;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, level_failures,
-    parse_runner,
+    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -378,9 +377,11 @@ fn next_room(
             widen::MAX_WIDENINGS
         )));
     }
-    // the last widening left this check's bound where it was, so the flag does not set it
-    if let (widen::Cause::Site(_), Some(last)) = (cause, log.steps.last())
+    // the last widening left this check's bound where it was, so the flag does not set it;
+    // a cut sequence's elements only round up to room for one more at some wider width
+    if let (widen::Cause::Site(s), Some(last)) = (cause, log.steps.last())
         && last.cause == *cause
+        && s.kind != widen::SiteKind::Cut
     {
         return Err(Some(format!(
             "{}, which the last widening did not move",
@@ -784,12 +785,7 @@ fn run_into(
     let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
     // the runner names an overflow beside the invariant a level failed, whose successor may
     // fail an invariant TLC checks first
-    report.level_overflow = level_failures(&output.stderr).iter().any(|v| {
-        matches!(
-            v,
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
-        )
-    });
+    report.level_overflow = crate::outcome::level_overflowed(&output.stderr);
     if opts.continue_search {
         continued(report, opts, &mut parsed.verdict);
     }

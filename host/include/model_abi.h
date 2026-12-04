@@ -199,8 +199,9 @@ typedef struct {
        into invariant_names alone, 0 when it holds; NULL with a runtime table */
     uint32_t (*invariant_failed)(void *ctx, const uint64_t *state, uint32_t k);
     /* version 7, optional: 1 + the overflow site overflow_slot's failed check left (0 for an
-       error TLC raises too, else an entry of the generator's site table, from 1), or 0 when
-       the model cannot name one */
+       error TLC raises too, UINT64_MAX - 1 for a sequence a pruned successor's capacity cut
+       short, else an entry of the generator's site table, from 1), or 0 when the model cannot
+       name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
 } ws_model_vtable;
 

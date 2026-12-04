@@ -1,7 +1,7 @@
 //! Adaptive re-layout end to end: a check that overflows its encoding runs again with a
 //! wider one and reports what TLC reports, a violation TLC reports first still wins, and
 //! sequences past two words, Append at a full carrier (issue #26) included, keep TLC's
-//! counts and traces on every CPU backend
+//! counts and traces on every CPU backend; widening runs depth first and on Metal too
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -164,17 +164,19 @@ fn a_layout_too_wide_to_generate_falls_back_to_one_flag() {
 fn append_at_a_full_carrier_keeps_the_tail_successor() {
     // issue #26: twelve 10-bit elements fill 124 of a u128's bits, and Tail(Append(s, x))
     // passes through thirteen; TLC breaks Safe in the 13th state
-    for backend in ["jit", "c", "rustc"] {
-        let (out, v) = check(
-            "cli/tests/specs/SeqAppendTail.tla",
-            &["--cpu-backend", backend],
-        );
+    let spec = "cli/tests/specs/SeqAppendTail.tla";
+    for backend in ["jit", "rustc"] {
+        let (out, v) = check(spec, &["--cpu-backend", backend]);
         assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
         assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
         let trace = trace_of(&v, "s");
         assert_eq!(trace.len(), 13, "{backend}: {v}");
         assert_eq!(trace[12], Value::from(vec![1023; 12]), "{backend}: {v}");
     }
+    // its CONSTRAINT prunes states TLC still checks, which the C model library skips
+    let (out, v) = check(spec, &["--cpu-backend", "c"]);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "build", "{v}");
 }
 
 #[test]
@@ -237,4 +239,89 @@ fn sequences_past_two_words_keep_tlcs_counts() {
         text.contains("/\\ s = <<200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950>>"),
         "{text}"
     );
+}
+
+#[test]
+fn a_dfid_overflow_before_a_violation_widens_and_one_after_does_not() {
+    // depth first, Next reaches x = 100 before x = 1: an overflow there may fail an
+    // invariant TLC checks first, so the check widens and reports A, as TLC -dfid does
+    for backend in ["jit", "rustc"] {
+        let extra = ["--dfid", "10", "--cpu-backend", backend];
+        let (out, v) = check("cli/tests/specs/WidenFirstInCfg.tla", &extra);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "A", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "x"), [0, 100], "{backend}: {v}");
+        let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+        assert_eq!(steps[0]["cause"]["kind"], "same_level", "{backend}: {v}");
+
+        let (out, v) = check("cli/tests/specs/WidenSameLevel.tla", &extra);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "x"), [0, 1], "{backend}: {v}");
+        assert_eq!(
+            v["auto_widen"]["steps"].as_array().map(Vec::len),
+            Some(1),
+            "{backend}: {v}"
+        );
+
+        // x = 1 fails before Next reaches the overflow, so it is reported from the narrow run
+        let (out, v) = check("cli/tests/specs/WidenDfidAfter.tla", &extra);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "x"), [0, 1], "{backend}: {v}");
+        assert_eq!(v["auto_widen"]["steps"], Value::Null, "{backend}: {v}");
+    }
+
+    // a lone overflow widens past it to TLC's counts, depth first as breadth first
+    let (out, v) = check("cli/tests/specs/WidenCount.tla", &["--dfid", "200"]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["stats"]["distinct"], 101, "{v}");
+    assert_eq!(v["auto_widen"]["steps"][0]["cause"]["kind"], "int", "{v}");
+}
+
+/// Widening on Metal, whose stop names each failure of the level it stopped in as the CPU
+/// runner's does; the GPU names no overflow's site, so a lone overflow widens both flags
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod metal {
+    use super::*;
+
+    fn gpu(spec: &str) -> (Output, Value) {
+        let out = run(&["check", spec, "--gpu", "--json"]);
+        let v = json(&out);
+        assert_eq!(v["backend"], "metal", "{v}");
+        (out, v)
+    }
+
+    #[test]
+    fn a_narrow_integer_widens_on_metal() {
+        let (out, v) = gpu("cli/tests/specs/WidenCount.tla");
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(counts(&v), (101, 101, 101), "{v}");
+        let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+        assert_eq!(steps.len(), 1, "{v}");
+        assert_eq!(steps[0]["cause"]["kind"], "unknown", "{v}");
+        assert_eq!(steps[0]["to"]["int_bits"], 10, "{v}");
+
+        let (out, v) = gpu("cli/tests/specs/WidenPast.tla");
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(trace_of(&v, "x"), [0, 1, 2], "{v}");
+    }
+
+    #[test]
+    fn a_same_level_overflow_settles_on_metal() {
+        let (out, v) = gpu("cli/tests/specs/WidenSameLevel.tla");
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(trace_of(&v, "x"), [0, 1], "{v}");
+        let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+        assert_eq!(steps.len(), 1, "{v}");
+        assert_eq!(steps[0]["cause"]["kind"], "same_level", "{v}");
+
+        // wider, x = 100 fails A, which comes first in the cfg, as TLC reports
+        let (out, v) = gpu("cli/tests/specs/WidenFirstInCfg.tla");
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "A", "{v}");
+        assert_eq!(trace_of(&v, "x"), [0, 100], "{v}");
+    }
 }

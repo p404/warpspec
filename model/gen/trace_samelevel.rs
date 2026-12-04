@@ -224,7 +224,7 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v28: u64 = (s[0] >> 12) & 0x3f;
             let v29: i64 = (v28 as i64) + 0;
             let v31: i64 = v29.wrapping_sub(60i64);
-            if !((v31 != 0)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v31 != 0) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         },
         5 => 'b: {
@@ -408,7 +408,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v28: u64 = (s[0] >> 12) & 0x3f;
             let v29: i64 = (v28 as i64) + 0;
             let v31: i64 = v29.wrapping_sub(60i64);
-            if !((v31 != 0)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !(v31 != 0) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             DISABLED
         };
         let c = r & 3;

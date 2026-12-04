@@ -8,7 +8,7 @@ use std::path::Path;
 use warpspec_lir::Dialect;
 use warpspec_metal::Model;
 use warpspec_metal::sim::{CHUNK, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Options, Simulator};
-use warpspec_metal::trace::Tracer;
+use warpspec_metal::trace::{Overflowed, Tracer};
 
 fn lowered(name: &str) -> Model {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../model/gen/{name}.rs"));
@@ -120,9 +120,16 @@ fn deadlocks_and_overflows_stop_the_walk() {
     let path = warpspec_trace::label(&mut tracer, states, None).unwrap();
     let last = path.states.last().unwrap();
     assert_eq!(last, &vec![2]);
-    let slot = tracer.overflow_slot(last).unwrap();
-    assert_eq!(slot, Some(1));
-    assert_eq!(tracer.overflow_slot(&[0]).unwrap(), None);
+    // the division by zero is an error TLC raises too, site 0
+    let first = tracer.first_overflow(last).unwrap();
+    assert_eq!(
+        first,
+        Some(Overflowed {
+            slot: 1,
+            site: Some(0)
+        })
+    );
+    assert_eq!(tracer.first_overflow(&[0]).unwrap(), None);
 }
 
 #[test]

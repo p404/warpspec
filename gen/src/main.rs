@@ -2642,10 +2642,16 @@ fn compile_staged(
         // TLC raises an error before evaluating the guards after it, so an error that precedes
         // some of the branch's guards gets a slot of its own under only the guards before it
         let full = (b.pre.len(), b.post.len(), b.family.len());
-        let mut at: BTreeMap<(usize, usize, usize), Vec<String>> = BTreeMap::new();
-        for (ok, np, nq, nf, _) in &b.err_at {
+        let mut at: BTreeMap<(usize, usize, usize), Vec<(String, stage::Kind)>> = BTreeMap::new();
+        for (ok, np, nq, nf, k) in &b.err_at {
             if b.dead || (*np, *nq, *nf) != full {
-                at.entry((*np, *nq, *nf)).or_default().push(ok.clone());
+                // a value cut short is no error TLC raises, only one the encoding cannot hold
+                let k = if *k == stage::Kind::Truncated {
+                    stage::cut()
+                } else {
+                    stage::Kind::Error
+                };
+                at.entry((*np, *nq, *nf)).or_default().push((ok.clone(), k));
             }
         }
         for ((np, nq, nf), oks) in at {
@@ -2657,7 +2663,7 @@ fn compile_staged(
                 b.pre[..np].to_vec(),
                 b.post[..nq].to_vec(),
                 fkey,
-                oks.clone(),
+                oks.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>(),
             );
             if !probes.insert(key) {
                 continue;
@@ -2666,7 +2672,7 @@ fn compile_staged(
             p.pre.truncate(np);
             p.post.truncate(nq);
             p.family.truncate(nf);
-            p.checks = oks.into_iter().map(|c| (c, stage::Kind::Error)).collect();
+            p.checks = oks;
             p.mult.clear();
             p.probe = true;
             // the branch's own slot runs its effects, after the guards that come before them

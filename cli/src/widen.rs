@@ -43,6 +43,10 @@ pub enum SiteKind {
     Value,
     /// A sequence past the widest one the generator packs, whatever the flags
     Limit,
+    /// A sequence cut short in a successor the CONSTRAINT prunes, at the capacity the
+    /// CONSTRAINT's cap gives it; only integer elements wide enough to round its words up to
+    /// room for one more move that, so `--int-bits` widens to its limit
+    Cut,
 }
 
 /// One overflow site of a generated model, as the generator's `site:` line lists it
@@ -92,6 +96,12 @@ impl Cause {
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { site, .. })) => {
                 Some(match site {
                     Some(0) => Cause::EvalError,
+                    Some(tla_gpu_host::generated::TRUNCATED_SITE) => Cause::Site(Site {
+                        id: tla_gpu_host::generated::TRUNCATED_SITE,
+                        kind: SiteKind::Cut,
+                        at: "Append".into(),
+                        detail: "the capacity its CONSTRAINT's cap gives it".into(),
+                    }),
                     Some(id) => sites
                         .iter()
                         .find(|s| s.id == *id)
@@ -147,6 +157,10 @@ impl Cause {
                 }
                 SiteKind::Limit => format!(
                     "a sequence in {} went past the widest one warpspec packs ({})",
+                    s.at, s.detail
+                ),
+                SiteKind::Cut => format!(
+                    "a sequence in {} was cut short in a successor the CONSTRAINT prunes ({})",
                     s.at, s.detail
                 ),
             },
@@ -233,19 +247,26 @@ impl Room {
                 SiteKind::Limit => Err(format!(
                     "no flag packs a sequence wider than {MAX_SEQ_WORDS} words; bound its length with `Len(s) <= k` in an invariant or CONSTRAINT"
                 )),
+                SiteKind::Cut => self.wider_ints().ok_or_else(|| {
+                    format!(
+                        "--int-bits is already {MAX_INT_BITS}, and the CONSTRAINT's cap sets the sequence's capacity; guard the action that grows it with `Len(s) < k`"
+                    )
+                }),
             },
-            Cause::Unknown | Cause::SameLevel => {
-                // either flag may be the one, so both move while they can
-                let ints = self.wider_ints().unwrap_or(self);
-                let both = ints.wider_seqs().unwrap_or(ints);
-                if both == self {
-                    Err(format!(
-                        "--int-bits is {MAX_INT_BITS} and --seq-words {MAX_SEQ_WORDS} already"
-                    ))
-                } else {
-                    Ok(both)
-                }
-            }
+            Cause::Unknown | Cause::SameLevel => self.wider_both(),
+        }
+    }
+
+    // either flag may be the one, so both move while they can
+    fn wider_both(self) -> Result<Self, String> {
+        let ints = self.wider_ints().unwrap_or(self);
+        let both = ints.wider_seqs().unwrap_or(ints);
+        if both == self {
+            Err(format!(
+                "--int-bits is {MAX_INT_BITS} and --seq-words {MAX_SEQ_WORDS} already"
+            ))
+        } else {
+            Ok(both)
         }
     }
 
@@ -374,6 +395,20 @@ mod tests {
             r = n;
         }
         assert_eq!(words, [4, 8, 16]);
+
+        // a cut sequence's capacity moves only with its integer elements
+        let mut r = start;
+        let mut cut = Vec::new();
+        while let Ok(n) = r.widen(&site(SiteKind::Cut)) {
+            cut.push((n.int_bits, n.seq_words));
+            r = n;
+        }
+        assert_eq!(cut, [(10, None), (20, None), (32, None)]);
+        assert!(
+            r.widen(&site(SiteKind::Cut))
+                .unwrap_err()
+                .contains("Len(s) < k")
+        );
 
         assert!(start.widen(&site(SiteKind::Value)).is_err());
         assert!(start.widen(&Cause::EvalError).is_err());
