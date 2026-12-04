@@ -26,6 +26,8 @@ pub struct GenFlags {
     pub libs: Vec<PathBuf>,
     pub int_bits: Option<u32>,
     pub skip_liveness: bool,
+    /// Refuse host environment and file I/O operators (`--no-io` / `WARPSPEC_NO_IO=1`)
+    pub no_io: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
     /// Evaluate the constants without writing the files their CSV and Json operators write
@@ -76,6 +78,13 @@ pub struct Generated {
     /// the same inputs to replay
     #[serde(skip)]
     pub io_record: Option<PathBuf>,
+}
+
+/// Whether `WARPSPEC_NO_IO` requests sandboxing out host environment and file I/O operators
+pub fn no_io_env() -> bool {
+    std::env::var("WARPSPEC_NO_IO")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// `$WARPSPEC_GEN`, else `tla-gpu-gen` next to this executable, else on PATH, as an
@@ -150,6 +159,7 @@ pub fn generate(
     cancel: Option<&crate::proc::Cancel>,
 ) -> Result<Generated, Failed> {
     let mut prints = Vec::new();
+    let mut effects = Vec::new();
     run(
         bin,
         spec,
@@ -161,10 +171,12 @@ pub fn generate(
         bundled,
         cancel,
         &mut prints,
+        &mut effects,
     )
     .map_err(|verdict| Failed {
         verdict: Box::new(verdict),
         prints,
+        effects,
     })
 }
 
@@ -175,6 +187,7 @@ pub struct Failed {
     // boxed, as a verdict is large and the failure is the rare path
     pub verdict: Box<Verdict>,
     pub prints: Vec<String>,
+    pub effects: Vec<String>,
 }
 
 impl From<Verdict> for Failed {
@@ -182,11 +195,12 @@ impl From<Verdict> for Failed {
         Failed {
             verdict: Box::new(verdict),
             prints: Vec::new(),
+            effects: Vec::new(),
         }
     }
 }
 
-/// [`generate`], with what the run printed collected into `prints` whether it fails or not
+/// [`generate`], with what the run printed and its effects collected whether it fails or not
 #[allow(clippy::too_many_arguments)]
 fn run(
     bin: &Path,
@@ -199,6 +213,7 @@ fn run(
     bundled: &Path,
     cancel: Option<&crate::proc::Cancel>,
     prints: &mut Vec<String>,
+    effects: &mut Vec<String>,
 ) -> Result<Generated, Verdict> {
     let dir = spec_dir(spec);
     let mut cmd = Command::new(bin);
@@ -213,6 +228,9 @@ fn run(
     }
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
+    }
+    if flags.no_io {
+        cmd.arg("--no-io");
     }
     if flags.all_init {
         cmd.arg("--all-init");
@@ -252,9 +270,15 @@ fn run(
     .map_err(|e| Stop::new(StopKind::Usage, format!("run {}: {e}", bin.display())))?;
     let seconds = start.elapsed().as_secs_f64();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    *prints = strip_ansi(&stderr)
+    let text = strip_ansi(&stderr);
+    *prints = text
         .lines()
         .filter_map(|l| l.strip_prefix("print: "))
+        .map(str::to_string)
+        .collect();
+    *effects = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("effects: "))
         .map(str::to_string)
         .collect();
     if !output.status.success() {
@@ -276,7 +300,6 @@ fn run(
         return Err(parse_generator_failure(&stderr, output.status.code()));
     }
 
-    let text = strip_ansi(&stderr);
     let notes = text
         .lines()
         .filter_map(|l| l.strip_prefix("note: "))
@@ -303,11 +326,6 @@ fn run(
             format!("read the generated model {}: {e}", out.display()),
         )
     })?;
-    let effects = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("effects: "))
-        .map(str::to_string)
-        .collect();
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
         notes,
@@ -315,7 +333,7 @@ fn run(
         gpu_blockers,
         lowered,
         prints: prints.clone(),
-        effects,
+        effects: effects.clone(),
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
@@ -359,6 +377,9 @@ pub fn eval_alias(
         .current_dir(spec_dir(spec))
         .env("RUST_BACKTRACE", "0")
         .env("RUST_LIB_BACKTRACE", "0");
+    if flags.no_io {
+        cmd.arg("--no-io");
+    }
     // an ALIAS reads files and the environment as the generation that checked the model did
     java_io_args(&mut cmd);
     for lib in lib_dirs(flags, bundled) {
@@ -472,8 +493,8 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {}",
-            flags.int_bits, flags.skip_liveness, flags.all_init
+            "{:?} {} {} {}",
+            flags.int_bits, flags.skip_liveness, flags.all_init, flags.no_io
         )
         .as_bytes(),
     );

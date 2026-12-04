@@ -100,6 +100,11 @@ struct Args {
     /// that for
     #[arg(long)]
     no_effects: bool,
+    /// Refuse host environment and file I/O operators (`IOEnv`, `JsonSerialize`,
+    /// `ndJsonSerialize`, `JsonDeserialize`, `ndJsonDeserialize`, `CSVWrite`; also
+    /// `WARPSPEC_NO_IO=1`)
+    #[arg(long)]
+    no_io: bool,
     /// After performing the file writes, record here, as a JSON object from path to text
     /// (null for a file that did not exist), what each written file held before
     #[arg(long)]
@@ -997,7 +1002,12 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module], strict: bool) -> Result
     // and write comes first; one it cannot compute is computed at its use instead
     g.builtins.set_startup(true);
     for n in &g.startup {
-        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+        if let Err(m) = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()))
+            && m.contains("is disabled by --no-io")
+        {
+            g.builtins.set_startup(false);
+            bail!("{m}");
+        }
     }
     g.builtins.set_startup(false);
     for m in modules {
@@ -1886,6 +1896,12 @@ fn front(args: &Args) -> Result<Front> {
     })
 }
 
+fn no_io_env() -> bool {
+    std::env::var("WARPSPEC_NO_IO")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 /// What the Java operators read from the command line: the seed, the I/O directory, the
 /// files a first run found and the caller's environment
 fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
@@ -1902,6 +1918,7 @@ fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
                 None => (kv.clone(), None),
             })
             .collect(),
+        no_io: args.no_io || no_io_env(),
     })
 }
 
@@ -3634,8 +3651,15 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
                 .ok_or(eyre!("a step is not [state, next state]"))
         };
         let (cur, next) = (ix(0)?, ix(1)?);
-        // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs
+        // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs;
+        // a `--no-io` policy denial is fatal so `--eval-alias --no-io` exits 1
         let out = a.step(&g, &map(cur)?, &map(next)?, &states[cur]);
+        if out["kind"] == "refused"
+            && let Some(msg) = out["message"].as_str()
+            && msg.contains("is disabled by --no-io")
+        {
+            bail!("{msg}");
+        }
         steps.push(out);
     }
     std::fs::write(
@@ -3822,6 +3846,12 @@ fn run(args: &Args) -> Result<()> {
             if let Err(w) = perform_effects(args, &io) {
                 eprintln!("note: {w}");
             }
+            for e in &io.effects {
+                eprintln!("effects: {e}");
+            }
+            if !io.printed.is_empty() && !io.effects.iter().any(|e| e == "prints") {
+                eprintln!("effects: prints");
+            }
         }
         // a refusal of an operator TLC evaluates for each state says where the spec calls it
         let msg = format!("{e}");
@@ -3838,6 +3868,12 @@ fn run(args: &Args) -> Result<()> {
     // over a runtime set that the prototype unrolls instead of lowering to a loop
     const MAX_BYTES: usize = 16 << 20;
     if src.len() > MAX_BYTES {
+        for e in &report.io.effects {
+            eprintln!("effects: {e}");
+        }
+        if !report.io.printed.is_empty() && !report.io.effects.iter().any(|e| e == "prints") {
+            eprintln!("effects: prints");
+        }
         // the liveness atoms restage the actions, so a model may fit without them
         let hint = if model.live.on() {
             " (--skip-liveness checks safety only)"
@@ -7118,5 +7154,88 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         let (out, gpu) = (dir.join("m.rs"), via_sub("gpu.json"));
         distinct_outputs(&inputs, &[("OUT", &out), ("--gpu-eligibility", &gpu)]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--no-io` blocks host environment and file I/O operators while keeping pure JSON
+    /// formatting and string-to-integer parsing working
+    #[test]
+    fn no_io_blocks_host_io_and_allows_pure_json_and_atoi() {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let blocked = [
+            (
+                "IOUtils, TLC",
+                "ASSUME PrintT(IOEnv)",
+                "IOUtils!IOEnv is disabled by --no-io",
+            ),
+            (
+                "Json",
+                "ASSUME JsonSerialize(\"blocked.json\", <<1>>)",
+                "Json!JsonSerialize is disabled by --no-io",
+            ),
+            (
+                "Json",
+                "ASSUME ndJsonSerialize(\"blocked.ndjson\", <<<<1>>>>)",
+                "Json!ndJsonSerialize is disabled by --no-io",
+            ),
+            (
+                "Json",
+                "ASSUME JsonDeserialize(\"blocked.json\") = 1",
+                "Json!JsonDeserialize is disabled by --no-io",
+            ),
+            (
+                "Json",
+                "ASSUME ndJsonDeserialize(\"blocked.ndjson\") = <<>>",
+                "Json!ndJsonDeserialize is disabled by --no-io",
+            ),
+            (
+                "CSV",
+                "ASSUME CSVWrite(\"%1$s\", <<\"a\">>, \"blocked.csv\")",
+                "CSV!CSVWrite is disabled by --no-io",
+            ),
+        ];
+        for (ext, assume, want) in blocked {
+            let body =
+                format!("EXTENDS {ext}\nVARIABLE x\n{assume}\nInit == x = 0\nNext == x' = x");
+            let err = generate_with("no-io-block", &[("Main", &body)], cfg, &["--no-io"])
+                .map(|_| ())
+                .expect_err(want)
+                .to_string();
+            assert!(err.contains(want), "{assume}: {err}");
+        }
+
+        let pure = "EXTENDS IOUtils, Json\nVARIABLE x\nASSUME ToJson(<<1, 2>>) = \"[1,2]\"\nASSUME atoi(\"42\") = 42\nInit == x = 0\nNext == x' = x";
+        generate_with("no-io-pure", &[("Main", pure)], cfg, &["--no-io"])
+            .expect("pure Json and atoi still work under --no-io");
+
+        // Unused startup definition and state-dependent invariant call are both refused with exit 1
+        let unused_startup = "EXTENDS Json\nVARIABLE x\nExport == JsonSerialize(\"unused.json\", <<1>>)\nInit == x = 0\nNext == x' = x";
+        let err = generate_with(
+            "no-io-unused-startup",
+            &[("Main", unused_startup)],
+            cfg,
+            &["--no-io"],
+        )
+        .map(|_| ())
+        .expect_err("unused startup JsonSerialize must be refused under --no-io")
+        .to_string();
+        assert!(
+            err.contains("Json!JsonSerialize is disabled by --no-io"),
+            "{err}"
+        );
+
+        let state_inv = "EXTENDS Json\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == JsonSerialize(\"state.json\", <<x>>)";
+        let err = generate_with(
+            "no-io-state-inv",
+            &[("Main", state_inv)],
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &["--no-io"],
+        )
+        .map(|_| ())
+        .expect_err("state-dependent JsonSerialize in invariant must be refused under --no-io")
+        .to_string();
+        assert!(
+            err.contains("Json!JsonSerialize is disabled by --no-io"),
+            "{err}"
+        );
     }
 }

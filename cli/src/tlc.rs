@@ -512,6 +512,7 @@ impl Invocation {
                 libs: Vec::new(),
                 int_bits: None,
                 skip_liveness: false,
+                no_io: crate::generator::no_io_env(),
                 ..GenFlags::default()
             },
             dfid: self.dfid,

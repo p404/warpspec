@@ -345,10 +345,8 @@ pub(crate) struct Ready {
     pub cuda_found: Option<crate::cuda::Found>,
     pub cache: Cache,
     /// The generation's scratch space, where a `--no-cache` check keeps the model the runner
-    /// reads, and an earlier generation whose record this one replayed: both live until the
-    /// runner is done
+    /// reads, kept alive until the runner is done
     _files: GenFiles,
-    _earlier: Option<Generation>,
 }
 
 /// Where preparing a check ends: a runner to run, or a verdict reached before one was needed
@@ -406,12 +404,17 @@ pub(crate) fn prepare(
         (b, _) => b,
     };
     if choice == BackendChoice::Auto && opts.cpu_backend.wants_lowering() {
-        let plan = plan.clone();
+        // never commit prints, file writes, or live host reads (e.g. a FIFO via
+        // JsonDeserialize) from a speculative CPU run that a GPU check may discard, or that a
+        // failing ASSUME would leave half-replayed
+        let mut spec_plan = plan.clone();
+        spec_plan.flags.no_effects = true;
+        spec_plan.flags.no_io = true;
         let cancel = crate::proc::Cancel::default();
         let stop = cancel.clone();
         speculative = Some(Speculative {
             run: Some(std::thread::spawn(move || {
-                generate_for(&plan, &Backend::Cpu, true, Some(&stop))
+                generate_for(&spec_plan, &Backend::Cpu, true, Some(&stop))
             })),
             cancel,
         });
@@ -458,48 +461,32 @@ pub(crate) fn prepare(
     // a CPU check lowers the model for the zero-rustc backend unless rustc is asked for
     let zero = matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering();
     // the CPU's generation beside the probe is this check's when the probe fell back to it
+    // and the spec had no constant-time effects suppressed by `--no-effects`
     let mut ready = None;
-    // one a GPU check stops, if it had already finished
-    let mut earlier = None;
     if let Some(s) = speculative.as_mut()
         && let Some(t) = s.run.take()
     {
         if zero {
             ready = Some(t);
         } else {
-            // a GPU check stops the CPU's generator now rather than waiting out its run
-            let finished = t.is_finished();
+            // a GPU check stops the speculative CPU generator; since it ran with
+            // `--no-effects`, it wrote and printed nothing
             s.cancel.cancel();
-            let run = t.join();
-            if finished {
-                earlier = run.ok().and_then(Result::ok);
-            }
+            let _ = t.join();
         }
     }
     drop(speculative);
-    // a finished run already printed and wrote what the constants print and write, so this
-    // check's run does neither again and reads the files as that one found them; the earlier
-    // run's scratch space, which holds that record, lives until the check ends
-    let replayed = earlier
-        .as_ref()
-        .filter(|e: &&Generation| !e.generated.effects.is_empty());
-    let earlier_prints = replayed.map(|e| e.generated.prints.clone());
-    let plan = match replayed {
-        Some(e) => GenPlan {
-            flags: GenFlags {
-                no_effects: true,
-                io_replay: e.generated.io_record.clone(),
-                ..plan.flags.clone()
-            },
-            ..plan
-        },
-        None => plan,
+    let speculative_blocked_io = |f: &generator::Failed| {
+        !plan.flags.no_io && crate::report::describe(&f.verdict).contains("is disabled by --no-io")
     };
-    let generation = match ready {
-        Some(t) => t
-            .join()
-            .unwrap_or_else(|_| generate_for(&plan, &backend, zero, None)),
-        None => generate_for(&plan, &backend, zero, None),
+    let generation = match ready.and_then(|t| t.join().ok()) {
+        Some(Ok(g)) if plan.flags.no_effects || g.generated.effects.is_empty() => Ok(g),
+        Some(Err(f))
+            if !speculative_blocked_io(&f) && (plan.flags.no_effects || f.effects.is_empty()) =>
+        {
+            Err(f)
+        }
+        _ => generate_for(&plan, &backend, zero, None),
     };
     let Generation {
         files,
@@ -510,7 +497,7 @@ pub(crate) fn prepare(
         Ok(g) => g,
         // TLC prints what came before the ASSUME it stops on
         Err(f) => {
-            report.prints = earlier_prints.unwrap_or(f.prints);
+            report.prints = f.prints;
             return Ok(Prep::Done(*f.verdict));
         }
     };
@@ -545,7 +532,7 @@ pub(crate) fn prepare(
         }
         report.notes.push(n.clone());
     }
-    report.prints = earlier_prints.unwrap_or_else(|| generated.prints.clone());
+    report.prints = generated.prints.clone();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
     // it to the CPU before anything is built for the GPU
@@ -700,7 +687,6 @@ pub(crate) fn prepare(
         cuda_found,
         cache,
         _files: files,
-        _earlier: earlier,
     })))
 }
 
