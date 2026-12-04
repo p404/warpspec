@@ -8545,8 +8545,6 @@ fn no_io_blocks_host_io_and_speculative_gen_writes_once() {
         );
     }
 }
-    }
-}
 
 /// Under SYMMETRY, `--compact` and `--spill` check invariants only on genuinely new states
 /// (after hot-set and run deduplication), so an already-visited orbit reached through another
@@ -8698,4 +8696,237 @@ fn compact_symmetry_defers_invariants_past_dedup() {
             );
         }
     }
+}
+
+/// Runtime `@@` (including `<<>> @@ m`, `V::Seq @@ (k :> v)`, and `(k :> v) @@ m` with runtime
+/// keys) and sound `VIEW` + `SYMMETRY` combinations match TLC 2.19's exact counts, while a
+/// divergent `VIEW` + `SYMMETRY` (dropping a permuted variable) is refused with the variable named
+#[test]
+fn runtime_combine_and_view_with_symmetry_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // 1. Runtime @@ and :> (TLC 2.19 oracle: 68 distinct, 214 generated, depth 6)
+    let map_tla = dir.path().join("MapCombine.tla");
+    let map_cfg = dir.path().join("MapCombine.cfg");
+    std::fs::write(
+        &map_tla,
+        r#"---- MODULE MapCombine ----
+EXTENDS Naturals, Sequences, TLC
+CONSTANT P
+VARIABLES s, m, k
+Init == s = <<>> /\ m = <<>> /\ k \in P
+Next ==
+  \/ /\ Len(s) < 2
+     /\ s' = Append(s, 1)
+     /\ m' = (k :> 2) @@ m
+     /\ k' \in P
+  \/ /\ s' = <<>>
+     /\ m' = <<>> @@ (s @@ (k :> 3))
+     /\ k' \in P
+Inv == (<<>> @@ m) = m /\ (m @@ <<>>) = m
+====
+"#,
+    )
+    .expect("write MapCombine.tla");
+    std::fs::write(
+        &map_cfg,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write MapCombine.cfg");
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            map_tla.to_str().unwrap(),
+            map_cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "MapCombine {backend}: {v}");
+        assert_eq!(v["result"], "ok", "MapCombine {backend}: {v}");
+        assert_eq!(counts(&v), (68, 214, 6), "MapCombine {backend}: {v}");
+    }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        let out = run(&[
+            "check",
+            map_tla.to_str().unwrap(),
+            map_cfg.to_str().unwrap(),
+            "--gpu",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "MapCombine metal: {v}");
+        assert_eq!(v["result"], "ok", "MapCombine metal: {v}");
+        assert_eq!(counts(&v), (68, 214, 6), "MapCombine metal: {v}");
+    }
+
+    // 2. Sound VIEW + SYMMETRY cases verified against TLC 2.19
+    let cases = [
+        (
+            "MultiInit",
+            "---- MODULE MultiInit ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT P\n\
+             VARIABLES x, hist\n\
+             Init == x \\in P /\\ hist \\in {0, 1}\n\
+             Next == x' \\in P /\\ hist' = (hist + 1) % 3\n\
+             View == x\n\
+             Sym == Permutations(P)\n\
+             Inv == x \\in P\n\
+             ====\n",
+            "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nVIEW View\nSYMMETRY Sym\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            (1, 6, 1),
+        ),
+        (
+            "TupleView",
+            "---- MODULE TupleView ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT P\n\
+             VARIABLES owner, votes, step\n\
+             Init == owner \\in P /\\ votes = [p \\in P |-> 0] /\\ step = 0\n\
+             Next == \\E q \\in P : owner' = q /\\ votes' = [votes EXCEPT ![q] = 1] /\\ step' = (step + 1) % 4\n\
+             View == <<owner, votes>>\n\
+             Sym == Permutations(P)\n\
+             ====\n",
+            "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nVIEW View\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+            (4, 15, 4),
+        ),
+        (
+            "RecView",
+            "---- MODULE RecView ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT P\n\
+             VARIABLES x, flag, step\n\
+             Init == x \\in P /\\ flag = FALSE /\\ step = 0\n\
+             Next == x' \\in P /\\ flag' = ~flag /\\ step' = (step + 1) % 5\n\
+             View == [who |-> x, parity |-> IF flag THEN 1 ELSE 0]\n\
+             Sym == Permutations(P)\n\
+             ====\n",
+            "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nVIEW View\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+            (2, 6, 2),
+        ),
+        (
+            "FixedView",
+            "---- MODULE FixedView ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT P\n\
+             VARIABLES x, y\n\
+             Init == x = 0 /\\ y \\in P\n\
+             Next == x' = (x + 1) % 3 /\\ y' \\in P\n\
+             View == x\n\
+             Sym == Permutations(P)\n\
+             ====\n",
+            "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nVIEW View\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+            (3, 8, 3),
+        ),
+    ];
+    for (name, tla, cfg, want) in cases {
+        let sp = dir.path().join(format!("{name}.tla"));
+        let cp = dir.path().join(format!("{name}.cfg"));
+        std::fs::write(&sp, tla).expect("write spec");
+        std::fs::write(&cp, cfg).expect("write cfg");
+        let out = run(&[
+            "check",
+            sp.to_str().unwrap(),
+            cp.to_str().unwrap(),
+            "--cpu",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{name}: {v}");
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+        assert_eq!(counts(&v), want, "{name}: {v}");
+    }
+
+    // 3. Divergent VIEW + SYMMETRY (omits permuted variable `a_hist`) is refused
+    let bad_tla = dir.path().join("SymDrop.tla");
+    let bad_cfg = dir.path().join("SymDrop.cfg");
+    std::fs::write(
+        &bad_tla,
+        "---- MODULE SymDrop ----\n\
+         EXTENDS Naturals, TLC\n\
+         CONSTANT P\n\
+         VARIABLES a_hist, z_x\n\
+         Init == a_hist = [p \\in P |-> 0] /\\ z_x \\in P\n\
+         Next == a_hist' \\in [P -> 0..1] /\\ z_x' \\in P\n\
+         View == z_x\n\
+         Sym == Permutations(P)\n\
+         ====\n",
+    )
+    .expect("write SymDrop.tla");
+    std::fs::write(
+        &bad_cfg,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nVIEW View\nSYMMETRY Sym\n",
+    )
+    .expect("write SymDrop.cfg");
+    let out = run(&[
+        "check",
+        bad_tla.to_str().unwrap(),
+        bad_cfg.to_str().unwrap(),
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "SymDrop: {v}");
+    assert_eq!(v["result"], "stopped", "SymDrop: {v}");
+    assert_eq!(v["error"]["kind"], "generation", "SymDrop: {v}");
+    let msg = v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("VIEW View together with SYMMETRY Sym is not supported")
+            && msg.contains("a_hist"),
+        "SymDrop: {msg}"
+    );
+
+    // 4. Key-comparability error on incompatible @@ domains and absent-key guard on @@ select
+    let clash_tla = dir.path().join("CombineClash.tla");
+    let clash_cfg = dir.path().join("CombineClash.cfg");
+    std::fs::write(
+        &clash_tla,
+        "---- MODULE CombineClash ----\nEXTENDS Naturals, TLC\nVARIABLE b\nInit == b = FALSE\nNext == b' = ~b\nInv == ((b :> 1) @@ (7 :> 2))[7] = 2\n====\n",
+    )
+    .expect("write CombineClash.tla");
+    std::fs::write(
+        &clash_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write CombineClash.cfg");
+    let out = run(&[
+        "check",
+        clash_tla.to_str().unwrap(),
+        clash_cfg.to_str().unwrap(),
+        "--cpu",
+        "--json",
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "CombineClash must raise a TLC evaluation error, not pass: {}",
+        stdout(&out)
+    );
+
+    let absent_tla = dir.path().join("CombineAbsent.tla");
+    let absent_cfg = dir.path().join("CombineAbsent.cfg");
+    std::fs::write(
+        &absent_tla,
+        "---- MODULE CombineAbsent ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLES k, q\nTypeOK == q \\in Seq({1}) /\\ Len(q) <= 1\nInit == k \\in 0..1 /\\ q = <<>>\nNext == k' \\in 0..1 /\\ q' = IF Len(q) < 1 THEN Append(q, 1) ELSE <<>>\nInv == TypeOK /\\ ((k :> q) @@ (k :> [a |-> 0]))[k] = q /\\ ((k :> q) @@ ((IF k = 0 THEN 0 ELSE 1) :> [a |-> 0]))[k] = q /\\ Len(<<>> @@ q) = Len(q)\n====\n",
+    )
+    .expect("write CombineAbsent.tla");
+    std::fs::write(
+        &absent_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write CombineAbsent.cfg");
+    let out = run(&[
+        "check",
+        absent_tla.to_str().unwrap(),
+        absent_cfg.to_str().unwrap(),
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "CombineAbsent: {v}");
+    assert_eq!(v["result"], "ok", "CombineAbsent: {v}");
 }

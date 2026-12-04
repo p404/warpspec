@@ -292,3 +292,83 @@ fn comparisons_whose_order_tlc_keeps_apart_stop_the_run() {
         "f = ((2 :> 0) :> 0): holds\nf = ((m :> 0) :> 0): holds, next stops\n"
     );
 }
+
+#[test]
+fn runtime_combine_and_singleton_maps_build_and_hold() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("maps_combine");
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("CombineRt.tla");
+    let cfg = dir.join("CombineRt.cfg");
+    // Exercises `@@` over runtime maps, variable-length sequences (including empty `<<>>`),
+    // left-operand precedence, and `:>` with runtime enum (including mixed-class enum `{1, "a"}`),
+    // boolean, and signed integer keys.
+    std::fs::write(
+        &spec,
+        r#"---- MODULE CombineRt ----
+EXTENDS Integers, Sequences, TLC
+CONSTANT P
+VARIABLES s, m, k, b, n, mix
+Init ==
+  /\ s = <<>>
+  /\ m = <<>>
+  /\ k \in P
+  /\ b = FALSE
+  /\ n = -1
+  /\ mix \in {1, "a"}
+Next ==
+  \/ /\ Len(s) < 2
+     /\ s' = Append(s, 1)
+     /\ m' = (k :> 2) @@ m
+     /\ k' \in P
+     /\ b' = ~b
+     /\ n' = IF n < 1 THEN n + 1 ELSE -1
+     /\ mix' \in {1, "a"}
+  \/ /\ s' = <<>>
+     /\ m' = <<>> @@ (s @@ (k :> 3))
+     /\ k' \in P
+     /\ b' = b
+     /\ n' = n
+     /\ mix' = mix
+Inv ==
+  /\ mix \in {1, "a"}
+  /\ (<<>> @@ m) = m
+  /\ (m @@ <<>>) = m
+  /\ Len(<<>> @@ s) = Len(s)
+  /\ Len(s @@ <<>>) = Len(s)
+  /\ ((b :> 1) @@ (TRUE :> 2))[b] = 1
+  /\ ((n :> 7) @@ (-1 :> 9))[n] = 7
+  /\ (mix :> 4)[mix] = 4
+  /\ (m @@ m) = m
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg,
+        "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let out = dir.join("model.rs");
+    let g = generate(&spec, &cfg, &out);
+    assert!(g.status.success(), "{}", String::from_utf8_lossy(&g.stderr));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let built = Command::new(rustc)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "combine_rt",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "generated model does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}

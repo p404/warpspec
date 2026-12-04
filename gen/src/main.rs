@@ -1950,13 +1950,6 @@ fn front(args: &Args) -> Result<Front> {
     }
     // after the cfg's scoped overrides, which can tell apart two definitions that were alike
     check_one_definition(&modules)?;
-    if let (Some(v), Some(s)) = (&cfg.view, &cfg.symmetry) {
-        // TLC hashes the view of the least state of each orbit in its own value order, while
-        // `canon` takes the least packed image, so the two can collapse different orbits
-        bail!(
-            "VIEW {v} together with SYMMETRY {s} is not supported: TLC fingerprints the view of each orbit's least state in its value order, which the generator's symmetry reduction does not reproduce"
-        );
-    }
 
     let levels = std::mem::take(&mut sources.levels);
     let order = tlc_order(args, &sources);
@@ -2463,7 +2456,7 @@ fn compile_staged(
         }
     };
 
-    let canon = match &cfg.symmetry {
+    let sym_group: Option<(&str, Vec<sym::Perm>)> = match &cfg.symmetry {
         None => None,
         Some(n) => {
             let d = g
@@ -2474,12 +2467,42 @@ fn compile_staged(
             g.sym_gens(&None, &d.body, &mut gens)
                 .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
             let group = sym::group(&gens).map_err(e)?;
+            Some((n.as_str(), group))
+        }
+    };
+
+    let mut view_sym_fixed = false;
+    let canon = match (&sym_group, view_def, &view) {
+        (None, _, _) => None,
+        (Some((n, group)), None, None) => {
             notes.push(format!(
                 "SYMMETRY {n}: fingerprints the least of each state's {} images",
                 group.len() + 1
             ));
-            Some(sym::canon_src(g.layout.as_ref().unwrap(), &group).map_err(e)?)
+            Some(sym::canon_src(g.layout.as_ref().unwrap(), group).map_err(e)?)
         }
+        (Some((s, group)), Some((v, body, _)), Some(vc)) => {
+            let state_lay = g.layout.as_ref().unwrap();
+            let mut moved_vars = BTreeSet::new();
+            for (var, l) in &state_lay.vars {
+                if !sym::lay_fixed(l, group, var).map_err(e)? {
+                    moved_vars.insert(var.clone());
+                }
+            }
+            view_sym_fixed = sym::lay_fixed(&vc.lay, group, VIEW_PATH).map_err(e)?;
+            check_view_symmetry(&g, v, body, vc, &moved_vars, group, view_sym_fixed, s)?;
+            let view_layout = Layout {
+                vars: vec![(VIEW_PATH.to_string(), vc.lay.clone())],
+                words: vc.words,
+                table: Vec::new(),
+            };
+            notes.push(format!(
+                "SYMMETRY {s}: fingerprints the least of each state's VIEW {v}'s {} images",
+                group.len() + 1
+            ));
+            Some(sym::canon_view_src(&view_layout, group).map_err(e)?)
+        }
+        (Some(_), _, _) => unreachable!(),
     };
 
     // the cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order TLC checks them
@@ -2650,6 +2673,18 @@ fn compile_staged(
                     let mut vw = vec![0u64; vc.words];
                     g.pack_const(&vc.lay, &v, &mut vw)
                         .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
+                    if let Some((_, group)) = &sym_group
+                        && !view_sym_fixed
+                    {
+                        for p in group {
+                            let mut pv = vec![0u64; vc.words];
+                            g.pack_const(&vc.lay, &sym::apply(&v, p), &mut pv)
+                                .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
+                            if pv < vw {
+                                vw = pv;
+                            }
+                        }
+                    }
                     if !init_views.insert(vw) {
                         continue;
                     }
@@ -4500,6 +4535,179 @@ fn above_constant(g: &Gen, a: &Ast, seen: &mut HashSet<usize>) -> bool {
     }
 }
 
+/// Whether `a` references any variable in `moved`, through definitions it names. Conservatively
+/// ignores local binder shadowing so it can never miss a read of a permuted variable
+fn reads_moved_var(g: &Gen, a: &Ast, moved: &BTreeSet<String>, seen: &mut HashSet<usize>) -> bool {
+    if warpspec_syntax::lower::children(a)
+        .into_iter()
+        .any(|c| reads_moved_var(g, c, moved, seen))
+    {
+        return true;
+    }
+    let op_name = match a {
+        Ast::Ident(n) | Ast::Apply(n, _) => Some(n.as_str()),
+        Ast::Bin(op, ..) | Ast::Prefix(op, _) => Some(*op),
+        Ast::Neg(_) => Some("-"),
+        _ => None,
+    };
+    let Some(n) = op_name else {
+        return false;
+    };
+    let r = g.subst.get(n).map_or(n, String::as_str);
+    if g.consts.contains_key(r) {
+        return false;
+    }
+    if moved.contains(r) {
+        return true;
+    }
+    match g.defs.get(r) {
+        Some(d) if seen.insert(&d.body as *const Ast as usize) => {
+            reads_moved_var(g, &d.body, moved, seen)
+        }
+        _ => false,
+    }
+}
+
+/// Checks that `a` is equivariant under `group` and records every variable in `moved` that `a`
+/// preserves verbatim (as itself or inside tuples/records/0-arg operator definitions). Any other
+/// subexpression must read no variable in `moved`, use no TLC runtime operator, and produce a
+/// value whose packed type is fixed pointwise by `group`
+fn check_view_sym_expr(
+    g: &Gen,
+    a: &Ast,
+    moved: &BTreeSet<String>,
+    group: &[sym::Perm],
+    preserved: &mut BTreeSet<String>,
+    seen: &mut HashSet<usize>,
+) -> std::result::Result<(), String> {
+    match a {
+        Ast::Tuple(xs) => {
+            for x in xs {
+                check_view_sym_expr(g, x, moved, group, preserved, seen)?;
+            }
+            return Ok(());
+        }
+        Ast::Record(fs) => {
+            for (_, x) in fs {
+                check_view_sym_expr(g, x, moved, group, preserved, seen)?;
+            }
+            return Ok(());
+        }
+        Ast::Ident(n) => {
+            let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+            if !g.consts.contains_key(r) {
+                if g.vars.iter().any(|v| v == r) {
+                    if moved.contains(r) {
+                        preserved.insert(r.to_string());
+                    }
+                    return Ok(());
+                }
+                if let Some(d) = g.defs.get(r)
+                    && d.params.is_empty()
+                    && seen.insert(&d.body as *const Ast as usize)
+                {
+                    let res = check_view_sym_expr(g, &d.body, moved, group, preserved, seen);
+                    seen.remove(&(&d.body as *const Ast as usize));
+                    return res;
+                }
+            }
+        }
+        _ => {}
+    }
+    if reads_moved_var(g, a, moved, &mut HashSet::new()) {
+        return Err(
+            "the view transforms a symmetry-permuted variable rather than keeping it verbatim"
+                .into(),
+        );
+    }
+    let (staged, used_rt) = g.rt.probe(|| {
+        let mut cx = Cx::on("s");
+        g.ev(&mut cx, &None, a)
+    });
+    if used_rt {
+        return Err("the view invokes a TLC runtime operator under SYMMETRY".into());
+    }
+    let v = staged.map_err(|m| format!("cannot verify symmetry equivariance of view part: {m}"))?;
+    let t = g
+        .view_ty(&v)
+        .ok_or_else(|| "cannot determine packed type of view part".to_string())?;
+    if !sym::ty_fixed(&t, group, VIEW_PATH)? {
+        return Err("the view contains a value moved by SYMMETRY outside a state variable".into());
+    }
+    Ok(())
+}
+
+/// Verifies that canonicalizing the packed VIEW under `group` induces the exact same orbit
+/// equivalence relation as TLC's `fp(VIEW(argmin_{p in group} p(s)))`:
+/// - Either the VIEW is completely invariant under `group` (reads no permuted state variables,
+///   uses no TLC runtime operators, and packs to a `group`-fixed layout), so `V(p(s)) = V(s)`
+///   regardless of which representative TLC picks;
+/// - Or the VIEW is equivariant (`V(p(s)) = p(V(s))`) and preserves every `group`-moved state
+///   variable verbatim (so dropped variables are all `group`-fixed and cannot break ties on TLC's
+///   orbit representative)
+#[allow(clippy::too_many_arguments)]
+fn check_view_symmetry(
+    g: &Gen,
+    view_name: &str,
+    body: &Ast,
+    vc: &ViewCode,
+    moved_vars: &BTreeSet<String>,
+    group: &[sym::Perm],
+    view_sym_fixed: bool,
+    sym_name: &str,
+) -> Result<()> {
+    let refuse = |why: &str| {
+        eyre!(
+            "VIEW {view_name} together with SYMMETRY {sym_name} is not supported: {why}; \
+             TLC fingerprints the view of each orbit's least state in its value order, \
+             which the generator's symmetry reduction reproduces only when the view is \
+             symmetry-invariant or equivariant and preserves every symmetry-permuted variable"
+        )
+    };
+    // Regime B: the view is completely invariant under `group` (reads no moved variable and its
+    // packed layout is fixed pointwise by every permutation)
+    if view_sym_fixed && !reads_moved_var(g, body, moved_vars, &mut HashSet::new()) {
+        let (_, used_rt) = g.rt.probe(|| {
+            let mut cx = Cx::on("s");
+            let _ = g.ev(&mut cx, &None, body);
+        });
+        if !used_rt {
+            return Ok(());
+        }
+        return Err(refuse("the view invokes a TLC runtime operator"));
+    }
+    if vc.ok == "false" {
+        return Err(refuse(
+            "the failing view depends on a symmetry-permuted variable",
+        ));
+    }
+    // Regime A: equivariant view preserving every symmetry-moved state variable verbatim
+    let mut preserved = BTreeSet::new();
+    check_view_sym_expr(
+        g,
+        body,
+        moved_vars,
+        group,
+        &mut preserved,
+        &mut HashSet::new(),
+    )
+    .map_err(|why| refuse(&why))?;
+    let dropped: Vec<&str> = moved_vars
+        .iter()
+        .filter(|v| !preserved.contains(*v))
+        .map(String::as_str)
+        .collect();
+    if !dropped.is_empty() {
+        return Err(refuse(&format!(
+            "variable{} {} {} permuted by SYMMETRY {sym_name} but omitted from VIEW {view_name}",
+            if dropped.len() == 1 { "" } else { "s" },
+            dropped.join(", "),
+            if dropped.len() == 1 { "is" } else { "are" }
+        )));
+    }
+    Ok(())
+}
+
 /// The view of `n` when it fails on every state, which TLC reports only once it fingerprints
 /// a state the constraints keep: such a state fails `view_ok`, and the one bit is never read
 fn failing_view(n: &str, why: &str, notes: &mut Vec<String>) -> Result<(ViewCode, String)> {
@@ -5208,30 +5416,36 @@ mod tests {
     }
 
     /// TLC checks liveness over the views' graph, and fingerprints the view of each orbit's
-    /// least state in its own order; both are refused, as is a VIEW that names no definition
+    /// least state in its own order; liveness under VIEW and unsound VIEW+SYMMETRY combinations
+    /// are refused, as is a VIEW that names no definition
     #[test]
     fn view_refusals_name_the_reason() {
         let main = "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES x, n\nInit == x = 0 /\\ n = 0\nNext == x' = 1 - x /\\ n' = (n + 1) % 3\nView == x\nViewOf(a) == a\nSpec == Init /\\ [][Next]_<<x, n>> /\\ WF_<<x, n>>(Next)\nLive == []<>(x = 1)\nSym == Permutations(P)";
+        let sym_drop = "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES z_x, a_hist\nInit == z_x \\in P /\\ a_hist = [p \\in P |-> 0]\nNext == z_x' \\in P /\\ a_hist' \\in [P -> 0..1]\nView == z_x\nSym == Permutations(P)";
         let cases = [
             (
+                main,
                 "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
                 "liveness PROPERTIES under VIEW View are not supported",
             ),
             (
+                sym_drop,
                 "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW View\nSYMMETRY Sym\n",
                 "VIEW View together with SYMMETRY Sym is not supported",
             ),
             (
+                main,
                 "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW x\n",
                 "VIEW x: the view function is not defined",
             ),
             (
+                main,
                 "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW ViewOf\n",
                 "VIEW ViewOf takes arguments",
             ),
         ];
-        for (i, (cfg, want)) in cases.into_iter().enumerate() {
-            let err = compile_main(&format!("view{i}"), &[("Main", main)], cfg)
+        for (i, (src, cfg, want)) in cases.into_iter().enumerate() {
+            let err = compile_main(&format!("view{i}"), &[("Main", src)], cfg)
                 .expect_err("must be refused");
             assert!(format!("{err:?}").contains(want), "{err:?}");
         }
@@ -5262,6 +5476,65 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let (m, _) = r.expect("safety only under the VIEW generates");
         assert!(m.view.is_some() && !m.live.on());
+    }
+
+    /// VIEW together with SYMMETRY is accepted when canonicalizing the packed view matches TLC's
+    /// `fp(VIEW(argmin_p p(s)))` (either the view is completely symmetry-invariant, or it is
+    /// equivariant and preserves every symmetry-permuted state variable verbatim), and refused
+    /// otherwise
+    #[test]
+    fn view_with_symmetry_accepts_sound_and_refuses_divergent() {
+        let ok_spec = "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES owner, votes, flag, step\n\
+            Init == owner \\in P /\\ votes = [p \\in P |-> 0] /\\ flag = FALSE /\\ step = 0\n\
+            Next == \\E q \\in P : owner' = q /\\ votes' = [votes EXCEPT ![q] = 1] /\\ flag' = ~flag /\\ step' = (step + 1) % 4\n\
+            Core == <<owner, votes>>\n\
+            TupleView == <<owner, votes>>\n\
+            AliasView == Core\n\
+            RecView == [who |-> owner, v |-> votes, parity |-> IF flag THEN 1 ELSE 0]\n\
+            FixedView == flag\n\
+            Sym == Permutations(P)";
+        for v in ["TupleView", "AliasView", "RecView", "FixedView"] {
+            let cfg =
+                format!("CONSTANT P = {{p1, p2}}\nINIT Init\nNEXT Next\nVIEW {v}\nSYMMETRY Sym\n");
+            let (m, r) = compile_model(&format!("vsym-ok-{v}"), &[("Main", ok_spec)], &cfg)
+                .unwrap_or_else(|e| panic!("{v} should be accepted: {e:?}"));
+            assert!(m.view.is_some() && m.canon.is_some(), "{v}");
+            assert_eq!(
+                m.init.len(),
+                1,
+                "{v}: Init collapses symmetric initial views"
+            );
+            let src = emit::file(&m, &r);
+            assert!(src.contains("pub const SYMMETRY: bool = true;"), "{v}");
+            assert!(src.contains("let view = canon(&view);"), "{v}");
+        }
+
+        let bad_spec = "EXTENDS Naturals, TLC\nCONSTANT P, p1\nVARIABLES x, a_hist, flag\n\
+            Init == x \\in P /\\ a_hist = [p \\in P |-> 0] /\\ flag = FALSE\n\
+            Next == x' \\in P /\\ a_hist' \\in [P -> 0..1] /\\ flag' = ~flag\n\
+            DropMoved == x\n\
+            AsymPred == <<x, a_hist, IF x = p1 THEN 1 ELSE 2>>\n\
+            AsymConst == <<x, a_hist, p1>>\n\
+            AsymChoose == <<x, a_hist, CHOOSE p \\in P : TRUE>>\n\
+            AsymBranch == IF flag THEN x ELSE a_hist\n\
+            u \\prec v == x = p1\n\
+            AsymInfix == 0 \\prec 0\n\
+            Sym == Permutations(P)";
+        for (v, want) in [
+            ("DropMoved", "a_hist"),
+            ("AsymPred", "transforms a symmetry-permuted variable"),
+            ("AsymConst", "holds p1 but not its symmetric image p2"),
+            ("AsymChoose", "holds p1 but not its symmetric image p2"),
+            ("AsymBranch", "transforms a symmetry-permuted variable"),
+            ("AsymInfix", "transforms a symmetry-permuted variable"),
+        ] {
+            let cfg = format!(
+                "CONSTANT P = {{p1, p2}}\nCONSTANT p1 = p1\nINIT Init\nNEXT Next\nVIEW {v}\nSYMMETRY Sym\n"
+            );
+            let err = compile_main(&format!("vsym-bad-{v}"), &[("Main", bad_spec)], &cfg)
+                .expect_err(&format!("{v} must be refused"));
+            assert!(format!("{err:?}").contains(want), "{v}: {err:?}");
+        }
     }
 
     /// A case name, its modules (name, body), its cfg, and what the refusal must mention
