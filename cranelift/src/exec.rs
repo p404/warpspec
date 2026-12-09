@@ -252,6 +252,22 @@ mod sys {
             JIT_WRITE_DEPTH.with(Cell::get)
         }
 
+        /// A writable-executable `MAP_JIT` mapping, or None where the system refuses one
+        pub(super) fn map_jit(len: usize) -> Option<*mut u8> {
+            // SAFETY: an anonymous private mapping has no preconditions
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                    -1,
+                    0,
+                )
+            };
+            (p != libc::MAP_FAILED).then_some(p.cast())
+        }
+
         #[cfg(test)]
         mod tests {
             use super::{JIT_WRITE_DEPTH, JitWriteGuard, write_depth};
@@ -281,22 +297,6 @@ mod sys {
                 assert!(panicked.is_err());
                 assert_eq!(depth_after, usize::MAX);
             }
-        }
-
-        /// A writable-executable `MAP_JIT` mapping, or None where the system refuses one
-        pub(super) fn map_jit(len: usize) -> Option<*mut u8> {
-            // SAFETY: an anonymous private mapping has no preconditions
-            let p = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                    -1,
-                    0,
-                )
-            };
-            (p != libc::MAP_FAILED).then_some(p.cast())
         }
     }
 }
