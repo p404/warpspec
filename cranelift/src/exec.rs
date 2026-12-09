@@ -59,6 +59,30 @@ impl Drop for ExecMem {
     }
 }
 
+/// Unmaps a fresh mapping if `sys::map` returns an error or unwinds before handing it off
+#[cfg(any(unix, windows))]
+struct UnmapGuard {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(any(unix, windows))]
+impl UnmapGuard {
+    fn into_raw(self) -> *mut u8 {
+        let ptr = self.ptr;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for UnmapGuard {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` are the fresh mapping `sys::map` owns until `into_raw`
+        unsafe { sys::unmap(self.ptr, self.len) };
+    }
+}
+
 fn page_size() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static PAGE: AtomicUsize = AtomicUsize::new(0);
@@ -89,17 +113,17 @@ mod sys {
     ) -> io::Result<*mut u8> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(p) = apple::map_jit(len) {
-            // SAFETY: `p` is a fresh writable-executable mapping of `len >= bytes.len()` bytes,
-            // which this thread may write until it restores the protection
-            unsafe {
-                libc::pthread_jit_write_protect_np(0);
-                let dst = std::slice::from_raw_parts_mut(p, bytes.len());
+            let guard = super::UnmapGuard { ptr: p, len };
+            {
+                let _wp = apple::JitWriteGuard::unlock();
+                // SAFETY: `p` is a fresh writable-executable mapping of `len >= bytes.len()` bytes,
+                // which this thread may write until `_wp` drops and restores the protection
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, bytes.len()) };
                 dst.copy_from_slice(bytes);
                 patch(dst);
-                libc::pthread_jit_write_protect_np(1);
             }
             flush_icache(p, len);
-            return Ok(p);
+            return Ok(guard.into_raw());
         }
         // SAFETY: an anonymous private mapping has no preconditions
         let p = unsafe {
@@ -115,22 +139,22 @@ mod sys {
         if p == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let p = p.cast::<u8>();
-        // SAFETY: `p` is a fresh writable mapping of `len >= bytes.len()` bytes
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(p, bytes.len());
-            dst.copy_from_slice(bytes);
-            patch(dst);
-        }
-        // SAFETY: `p` and `len` are the mapping above
-        if unsafe { libc::mprotect(p.cast(), len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+        let guard = super::UnmapGuard {
+            ptr: p.cast::<u8>(),
+            len,
+        };
+        // SAFETY: `guard.ptr` is a fresh writable mapping of `len >= bytes.len()` bytes
+        let dst = unsafe { std::slice::from_raw_parts_mut(guard.ptr, bytes.len()) };
+        dst.copy_from_slice(bytes);
+        patch(dst);
+        // SAFETY: `guard.ptr` and `len` are the mapping above
+        if unsafe { libc::mprotect(guard.ptr.cast(), len, libc::PROT_READ | libc::PROT_EXEC) } != 0
+        {
             let e = io::Error::last_os_error();
-            // SAFETY: as above, and nothing else holds it
-            unsafe { unmap(p, len) };
             return Err(e);
         }
-        flush_icache(p, len);
-        Ok(p)
+        flush_icache(guard.ptr, len);
+        Ok(guard.into_raw())
     }
 
     /// Makes the instruction side see what was written at `p`
@@ -158,6 +182,24 @@ mod sys {
     mod apple {
         unsafe extern "C" {
             pub(super) fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+        }
+
+        /// Restores this thread's Apple Silicon JIT write protection on return or unwind
+        pub(super) struct JitWriteGuard;
+
+        impl JitWriteGuard {
+            pub(super) fn unlock() -> Self {
+                // SAFETY: lifts JIT write protection for this thread until the guard drops
+                unsafe { libc::pthread_jit_write_protect_np(0) };
+                Self
+            }
+        }
+
+        impl Drop for JitWriteGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores JIT write protection for this thread
+                unsafe { libc::pthread_jit_write_protect_np(1) };
+            }
         }
 
         /// A writable-executable `MAP_JIT` mapping, or None where the system refuses one
@@ -217,25 +259,24 @@ mod sys {
         if p.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let p = p.cast::<u8>();
-        // SAFETY: `p` is a fresh writable allocation of `len >= bytes.len()` bytes
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(p, bytes.len());
-            dst.copy_from_slice(bytes);
-            patch(dst);
-        }
+        let guard = super::UnmapGuard {
+            ptr: p.cast::<u8>(),
+            len,
+        };
+        // SAFETY: `guard.ptr` is a fresh writable allocation of `len >= bytes.len()` bytes
+        let dst = unsafe { std::slice::from_raw_parts_mut(guard.ptr, bytes.len()) };
+        dst.copy_from_slice(bytes);
+        patch(dst);
         let mut old = 0;
-        // SAFETY: `p` and `len` are the allocation above
-        let ok = unsafe { VirtualProtect(p.cast(), len, PAGE_EXECUTE_READ, &mut old) };
+        // SAFETY: `guard.ptr` and `len` are the allocation above
+        let ok = unsafe { VirtualProtect(guard.ptr.cast(), len, PAGE_EXECUTE_READ, &mut old) };
         if ok == 0 {
             let e = io::Error::last_os_error();
-            // SAFETY: as above, and nothing else holds it
-            unsafe { unmap(p, len) };
             return Err(e);
         }
         // SAFETY: the range is this process's own allocation
-        unsafe { FlushInstructionCache(GetCurrentProcess(), p.cast(), len) };
-        Ok(p)
+        unsafe { FlushInstructionCache(GetCurrentProcess(), guard.ptr.cast(), len) };
+        Ok(guard.into_raw())
     }
 
     /// # Safety
@@ -325,5 +366,46 @@ mod aarch64 {
         if !call(PRIVATE_EXPEDITED_SYNC_CORE) {
             let _ = call(REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) && call(PRIVATE_EXPEDITED_SYNC_CORE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExecMem;
+
+    #[cfg(target_arch = "aarch64")]
+    const RET_42: [u8; 8] = [
+        0x40, 0x05, 0x80, 0x52, // mov w0, #42
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+
+    #[cfg(target_arch = "x86_64")]
+    const RET_42: [u8; 6] = [
+        0xb8, 42, 0, 0, 0,    // mov eax, 42
+        0xc3, // ret
+    ];
+
+    #[test]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn patch_panic_restores_executable_mode_and_unmaps() {
+        let good = ExecMem::new(&RET_42, |_| {}).expect("map executable memory");
+        // SAFETY: `RET_42` is a self-contained `extern "C" fn() -> u32` returning 42
+        let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(good.base()) };
+        assert_eq!(f(), 42);
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = ExecMem::new(&RET_42, |_| panic!("patch failed"));
+        });
+        assert!(panicked.is_err());
+
+        // On Apple Silicon, failing to restore `pthread_jit_write_protect_np(1)` leaves
+        // MAP_JIT pages writable and non-executable, faulting this call with SIGBUS
+        assert_eq!(f(), 42);
+
+        // Mapping and executing another image on the same thread must keep working
+        let after = ExecMem::new(&RET_42, |_| {}).expect("map executable memory after unwind");
+        // SAFETY: as above
+        let g: extern "C" fn() -> u32 = unsafe { std::mem::transmute(after.base()) };
+        assert_eq!(g(), 42);
     }
 }
