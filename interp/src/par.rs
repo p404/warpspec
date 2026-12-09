@@ -1307,11 +1307,83 @@ struct WorkerInit {
     interner_names: Vec<String>,
     startup_memos_buf: Vec<u8>,
     startup_memos: Vec<Option<Range<usize>>>,
-    shared_cup_memos: Vec<(usize, String)>,
+    /// For each startup memo (`op_idx`) containing any `Value::Lazy` handle registered in
+    /// `Machine::shared_cups`, records `(lazy_idx, name)` pairs in `visit_lazy_values`
+    /// traversal order so workers re-register the corresponding decoded `Rc<Lazy>` handles.
+    shared_cup_memos: Vec<(usize, Vec<(usize, String)>)>,
     made_models: Vec<String>,
     limits: Limits,
     deadline: Option<Instant>,
     has_live: bool,
+}
+
+/// Visits every `Value::Lazy` handle reachable from `v` in deterministic pre-order that
+/// matches wire encoding/decoding order, so coordinator and worker traversals assign
+/// identical indices to every nested `Rc<Lazy>`.
+fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
+        Value::Set(xs) | Value::Seq(xs, _) => {
+            for x in xs.iter() {
+                visit_lazy_values(x, f);
+            }
+        }
+        Value::Rec(fs) => {
+            for (_, x) in fs.iter() {
+                visit_lazy_values(x, f);
+            }
+        }
+        Value::Fun(kv, _) => {
+            for (k, x) in kv.iter() {
+                visit_lazy_values(k, f);
+                visit_lazy_values(x, f);
+            }
+        }
+        Value::Lazy(l) => {
+            f(l);
+            match &**l {
+                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => {}
+                Lazy::Held(xs, held) => {
+                    for x in xs.iter() {
+                        visit_lazy_values(x, f);
+                    }
+                    visit_lazy_values(held, f);
+                }
+                Lazy::Subset(s) | Lazy::Seq(s) => visit_lazy_values(s, f),
+                Lazy::FunSet(d, r) => {
+                    visit_lazy_values(d, f);
+                    visit_lazy_values(r, f);
+                }
+                Lazy::RecSet(fs) => {
+                    for (_, s) in fs {
+                        visit_lazy_values(s, f);
+                    }
+                }
+                Lazy::Product(ss) => {
+                    for s in ss {
+                        visit_lazy_values(s, f);
+                    }
+                }
+                Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
+                    visit_lazy_values(a, f);
+                    visit_lazy_values(b, f);
+                }
+                Lazy::Unreduced(xs, _, origin) => {
+                    for x in xs.iter() {
+                        visit_lazy_values(x, f);
+                    }
+                    match origin {
+                        Origin::Filter(s, _) | Origin::Union(s) => visit_lazy_values(s, f),
+                        Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                            visit_lazy_values(a, f);
+                            visit_lazy_values(b, f);
+                        }
+                        Origin::Enum => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum Job {
@@ -1421,14 +1493,25 @@ impl ParPool {
         let mut dummy_fresh = false;
         let mut startup_memos_buf = Vec::new();
         let mut shared_cup_memos = Vec::new();
+        let has_shared_cups = m.has_shared_cups();
         let startup_memos: Vec<Option<Range<usize>>> = prog
             .ops
             .iter()
             .enumerate()
             .map(|(idx, op)| {
                 op.memo.borrow().as_ref().map(|v| {
-                    if let Some(name) = m.shared_cup_name(v) {
-                        shared_cup_memos.push((idx, name));
+                    if has_shared_cups {
+                        let mut hits = Vec::new();
+                        let mut lazy_idx = 0usize;
+                        visit_lazy_values(v, &mut |l| {
+                            if let Some(name) = m.shared_cup_direct(l) {
+                                hits.push((lazy_idx, name));
+                            }
+                            lazy_idx += 1;
+                        });
+                        if !hits.is_empty() {
+                            shared_cup_memos.push((idx, hits));
+                        }
                     }
                     let s = startup_memos_buf.len();
                     encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
@@ -1671,11 +1754,22 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
             *op.memo.borrow_mut() = Some(v);
         }
     }
-    for (op_idx, name) in &init.shared_cup_memos {
+    for (op_idx, hits) in &init.shared_cup_memos {
         if let Some(op) = prog.ops.get(*op_idx)
-            && let Some(Value::Lazy(l)) = op.memo.borrow().as_ref()
+            && let Some(v) = op.memo.borrow().as_ref()
         {
-            m.push_shared_cup(Rc::clone(l), name.clone());
+            let mut lazy_idx = 0usize;
+            let mut next = 0usize;
+            visit_lazy_values(v, &mut |l| {
+                if let Some((target_idx, name)) = hits.get(next)
+                    && *target_idx == lazy_idx
+                {
+                    m.push_shared_cup(Rc::clone(l), name.clone());
+                    next += 1;
+                }
+                lazy_idx += 1;
+            });
+            debug_assert_eq!(next, hits.len());
         }
     }
     for mv in &init.made_models {
@@ -2881,5 +2975,71 @@ mod tests {
             !snap_dir.exists(),
             "snap_dir must still be removed after peer workers are joined"
         );
+    }
+
+    #[test]
+    fn visit_lazy_values_round_trips_nested_shared_cups() {
+        let interner = Interner::default();
+        let c_field = interner.atom("c");
+        let p_field = interner.atom("p");
+        let atoms = vec![c_field.clone(), p_field.clone()];
+        let base_ranked = atoms.len();
+        let budget = Budget::OUTSIDE_EVAL;
+
+        let sub = Value::Lazy(Rc::new(Lazy::Subset(
+            Value::set(vec![Value::Int(1)], budget, true).unwrap(),
+        )));
+        let cup = Rc::new(Lazy::Cup(sub.clone(), sub));
+        let cup_val = Value::Lazy(Rc::clone(&cup));
+        let prod = Value::Lazy(Rc::new(Lazy::Product(vec![
+            cup_val.clone(),
+            Value::set(vec![Value::Int(0)], budget, true).unwrap(),
+        ])));
+        let rec = Value::Rec(
+            budget
+                .items(vec![
+                    (c_field, cup_val.clone()),
+                    (
+                        p_field,
+                        Value::Seq(budget.items(vec![prod]).unwrap(), Dom::Interval),
+                    ),
+                ])
+                .unwrap(),
+        );
+
+        let mut hits = Vec::new();
+        let mut idx = 0usize;
+        visit_lazy_values(&rec, &mut |l| {
+            if Rc::ptr_eq(l, &cup) {
+                hits.push(idx);
+            }
+            idx += 1;
+        });
+        assert_eq!(
+            hits.len(),
+            2,
+            "expected both nested cup handles to be found"
+        );
+
+        let mut buf = Vec::new();
+        let mut fresh = false;
+        encode_value(&mut buf, &rec, base_ranked, &mut fresh);
+        let decoded = decode_value(&buf, &atoms, &interner, budget).unwrap();
+
+        let mut decoded_cups = Vec::new();
+        let mut dec_idx = 0usize;
+        let mut next = 0usize;
+        visit_lazy_values(&decoded, &mut |l| {
+            if hits.get(next) == Some(&dec_idx) {
+                decoded_cups.push(Rc::clone(l));
+                next += 1;
+            }
+            dec_idx += 1;
+        });
+        assert_eq!(next, hits.len());
+        assert_eq!(dec_idx, idx);
+        for l in &decoded_cups {
+            assert!(matches!(**l, Lazy::Cup(..)));
+        }
     }
 }

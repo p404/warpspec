@@ -1810,9 +1810,24 @@ impl<'p> Machine<'p> {
         Ok(false)
     }
 
+    /// Whether any constant definition with a repeated unbuilt union is registered.
+    pub(crate) fn has_shared_cups(&self) -> bool {
+        !self.shared_cups.borrow().is_empty()
+    }
+
+    /// If `lazy` itself is registered in [`Machine::shared_cups`], returns the first matching
+    /// constant definition name.
+    pub(crate) fn shared_cup_direct(&self, lazy: &Rc<Lazy>) -> Option<String> {
+        self.shared_cups
+            .borrow()
+            .iter()
+            .find(|(c, _)| Rc::ptr_eq(c, lazy))
+            .map(|(_, name)| name.clone())
+    }
+
     /// If walking `set` reaches an entry in [`Machine::shared_cups`], returns the first
     /// matching constant definition name in [`Machine::walk_shared`] traversal order.
-    pub(crate) fn shared_cup_name(&self, set: &Value) -> Option<String> {
+    fn shared_cup_name(&self, set: &Value) -> Option<String> {
         let shared = self.shared_cups.borrow();
         if shared.is_empty() {
             return None;

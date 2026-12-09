@@ -2181,4 +2181,34 @@ Next == x' = x /\ y' \in D
         }
         _ => panic!("expected matching Unsupported refusals, got w1={r1:?}, w4={r4:?}"),
     }
+
+    let record_tla = r#"---- MODULE ParSharedCupRecord ----
+EXTENDS Naturals, FiniteSets
+VARIABLES x, y
+C == (SUBSET {1}) \cup (SUBSET {1})
+R == [c |-> C]
+Init == x \in 0..39 /\ y = {} /\ Cardinality(R.c) = 2
+Next == x' = x /\ y' \in R.c
+====
+"#;
+    let r1 = check_temp(
+        "ParSharedCupRecord",
+        record_tla,
+        cfg,
+        &o1,
+        Limits::default(),
+    );
+    let r4 = check_temp(
+        "ParSharedCupRecord",
+        record_tla,
+        cfg,
+        &o4,
+        Limits::default(),
+    );
+    match (&r1, &r4) {
+        (Err(Stop::Unsupported(m1)), Err(Stop::Unsupported(m4))) => {
+            assert_eq!(m4, m1);
+        }
+        _ => panic!("expected matching Unsupported refusals, got w1={r1:?}, w4={r4:?}"),
+    }
 }
