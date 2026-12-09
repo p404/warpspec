@@ -1307,6 +1307,7 @@ struct WorkerInit {
     interner_names: Vec<String>,
     startup_memos_buf: Vec<u8>,
     startup_memos: Vec<Option<Range<usize>>>,
+    shared_cup_memos: Vec<(usize, String)>,
     made_models: Vec<String>,
     limits: Limits,
     deadline: Option<Instant>,
@@ -1419,11 +1420,16 @@ impl ParPool {
             .collect();
         let mut dummy_fresh = false;
         let mut startup_memos_buf = Vec::new();
+        let mut shared_cup_memos = Vec::new();
         let startup_memos: Vec<Option<Range<usize>>> = prog
             .ops
             .iter()
-            .map(|op| {
+            .enumerate()
+            .map(|(idx, op)| {
                 op.memo.borrow().as_ref().map(|v| {
+                    if let Some(name) = m.shared_cup_name(v) {
+                        shared_cup_memos.push((idx, name));
+                    }
                     let s = startup_memos_buf.len();
                     encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
                     s..startup_memos_buf.len()
@@ -1438,6 +1444,7 @@ impl ParPool {
             interner_names,
             startup_memos_buf,
             startup_memos,
+            shared_cup_memos,
             made_models,
             limits: limits.clone(),
             deadline,
@@ -1481,23 +1488,7 @@ impl ParPool {
             }
         }
 
-        let mut st = shared.mu.lock().expect("pool mutex");
-        while st.init_remaining > 0 {
-            st = shared.cv_done.wait(st).expect("pool mutex");
-        }
-        let failed = st.init_failed;
-        if failed {
-            st.shutdown = true;
-            shared.cv_workers.notify_all();
-        }
-        drop(st);
-        let _ = std::fs::remove_dir_all(&snap_dir);
-        if failed {
-            for h in handles {
-                let _ = h.join();
-            }
-            return None;
-        }
+        let handles = finish_init(&shared, handles, &snap_dir)?;
 
         Some(Self {
             shared,
@@ -1678,6 +1669,13 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                 return;
             };
             *op.memo.borrow_mut() = Some(v);
+        }
+    }
+    for (op_idx, name) in &init.shared_cup_memos {
+        if let Some(op) = prog.ops.get(*op_idx)
+            && let Some(Value::Lazy(l)) = op.memo.borrow().as_ref()
+        {
+            m.push_shared_cup(Rc::clone(l), name.clone());
         }
     }
     for mv in &init.made_models {
@@ -2321,10 +2319,12 @@ fn expand_one_parent(
                             *ebits = Some(bits);
                         }
                     }
+                    let stutter =
+                        Recorder::eval_step_bits(m, p, &s, &s).map_err(|f| fault_to_send(m, f));
                     if prog.interner.ranked() > base_ranked {
                         fresh = true;
                     }
-                    Some(Recorder::eval_step_bits(m, p, &s, &s).map_err(|f| fault_to_send(m, f)))
+                    Some(stutter)
                 }
             } else {
                 None
@@ -2439,7 +2439,11 @@ fn run_inv_job(m: &Machine<'_>, prog: &Program, atoms: &[Atom], base_ranked: usi
                         }
                         Err(f) => {
                             job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-                            InvResult::Fault(fault_to_send(m, f))
+                            if prog.interner.ranked() > base_ranked {
+                                InvResult::InternedFresh
+                            } else {
+                                InvResult::Fault(fault_to_send(m, f))
+                            }
                         }
                     }
                 }
@@ -2492,6 +2496,31 @@ fn run_live_states_job(
             *job.results[idx].lock().expect("live state slot") = Some(r);
         }
     }
+}
+fn finish_init(
+    shared: &Shared,
+    handles: Vec<JoinHandle<()>>,
+    snap_dir: &std::path::Path,
+) -> Option<Vec<JoinHandle<()>>> {
+    let mut st = shared.mu.lock().expect("pool mutex");
+    while st.init_remaining > 0 {
+        st = shared.cv_done.wait(st).expect("pool mutex");
+    }
+    let failed = st.init_failed;
+    if failed {
+        st.shutdown = true;
+        shared.cv_workers.notify_all();
+    }
+    drop(st);
+    if failed {
+        for h in handles {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(snap_dir);
+        return None;
+    }
+    let _ = std::fs::remove_dir_all(snap_dir);
+    Some(handles)
 }
 
 #[cfg(test)]
@@ -2779,5 +2808,78 @@ mod tests {
                 .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn finish_init_joins_peers_before_removing_snapshot_dir() {
+        let snap_dir = std::env::temp_dir().join(format!(
+            "warpspec_par_init_cleanup_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        std::fs::create_dir_all(&snap_dir).expect("create temp snap_dir");
+        let root_file = snap_dir.join("Spec.tla");
+        std::fs::write(&root_file, "---- MODULE Spec ----\n====\n").expect("write root file");
+
+        let shared = Arc::new(Shared {
+            mu: Mutex::new(PoolState {
+                epoch: 0,
+                shutdown: false,
+                worker_panicked: false,
+                job: None,
+                remaining: 0,
+                init_failed: false,
+                init_remaining: 2,
+            }),
+            cv_workers: Condvar::new(),
+            cv_done: Condvar::new(),
+        });
+
+        let peer_saw_snap = Arc::new(AtomicBool::new(false));
+        let peer_started = Arc::new(std::sync::Barrier::new(2));
+
+        let shared_panic = Arc::clone(&shared);
+        let barrier_panic = Arc::clone(&peer_started);
+        let h_panic = std::thread::spawn(move || {
+            let _guard = PanicGuard {
+                shared: &shared_panic,
+                armed: true,
+            };
+            barrier_panic.wait();
+            panic!("simulated worker init panic");
+        });
+
+        let shared_peer = Arc::clone(&shared);
+        let barrier_peer = Arc::clone(&peer_started);
+        let saw = Arc::clone(&peer_saw_snap);
+        let root_for_peer = root_file.clone();
+        let h_peer = std::thread::spawn(move || {
+            barrier_peer.wait();
+            // Wait until the panicking worker's PanicGuard has woken finish_init.
+            {
+                let mut st = shared_peer.mu.lock().expect("pool mutex");
+                while !st.init_failed {
+                    st = shared_peer.cv_workers.wait(st).expect("pool mutex");
+                }
+            }
+            // Give finish_init a chance to delete snap_dir early if it does not join first.
+            std::thread::sleep(Duration::from_millis(30));
+            if std::fs::read_to_string(&root_for_peer).is_ok() {
+                saw.store(true, Ordering::SeqCst);
+            }
+            mark_init(&shared_peer, false);
+        });
+
+        let out = finish_init(&shared, vec![h_panic, h_peer], &snap_dir);
+        assert!(out.is_none(), "init must fail when a worker panics");
+        assert!(
+            peer_saw_snap.load(Ordering::SeqCst),
+            "snap_dir was removed before peer worker finished reading it"
+        );
+        assert!(
+            !snap_dir.exists(),
+            "snap_dir must still be removed after peer workers are joined"
+        );
     }
 }
