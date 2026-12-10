@@ -311,7 +311,7 @@ impl<'a> Gen<'a> {
                 // through its tableau as it expands each state, which the liveness split
                 // refuses
                 let (_, x) = self.unfold_named(inner, &xs[0]);
-                if self.temporal(x) || !self.is_primeless(&xs[0], &None) {
+                if self.temporal(x) || !self.is_state_bounded(&xs[0], &None) {
                     return false;
                 }
                 out.push((liveness::always_name(inner, &xs[0]).to_string(), &xs[0]));
@@ -1219,7 +1219,7 @@ pub(crate) fn view_code<'a>(
         // enumerates to `{}` and passes (exit 0)
         Ok(v)
             if cx.checks.is_empty()
-                && !above_constant(g, body, &mut HashSet::new())
+                && !above_constant(g, body)
                 && let Some(c) = g.const_cv(&v) =>
         {
             let norm = if <Gen>::unnormalizable(&c) {
