@@ -18,6 +18,7 @@
 //! of that name, and every other key must name a variable of the spec so typos are rejected
 //! instead of silently turning into wildcard observations
 
+use std::borrow::Borrow;
 use std::fmt;
 
 use serde_json::Value;
@@ -345,12 +346,13 @@ fn is_tag(tag: &str, inner: &Value) -> bool {
     }
 }
 
-/// Whether the observed elements `xs`, repeats allowed, are the set `ys`: every element of
-/// one matches an element of the other. Repeats are judged by the spec's elements, not by how
-/// the log writes them, so `[[1, 2], [2, 1]]` is the set `{{1, 2}}` whose element both arrays
-/// match
+/// Whether the observed elements `xs`, repeats allowed, are the set `ys`: every observed
+/// element matches a spec element and every spec element pairs with a distinct observed one,
+/// so repeats of one spec element never stand in for another. Repeats are judged by the spec's
+/// elements, not by how the log writes them, so `[[1, 2], [2, 1]]` is the set `{{1, 2}}` whose
+/// element both arrays match
 fn covers(xs: &[Observed], ys: &[Val]) -> bool {
-    xs.len() >= ys.len() && ys.iter().all(|y| xs.iter().any(|x| x.matches(y))) && xs.iter().all(|x| ys.iter().any(|y| x.matches(y)))
+    xs.len() >= ys.len() && match_entries(xs, ys, |x, y| x.matches(y))
 }
 
 /// `xs` without repeats, the first of each kept
@@ -364,11 +366,265 @@ fn distinct(xs: Vec<Observed>) -> Vec<Observed> {
     out
 }
 
-/// Whether the observed entries `obs`, no two the same, and the spec's `spec` pair up: as
-/// many of each, every spec entry matching an observed one and every observed one a spec
-/// entry, so one observed entry never stands for two
+/// Whether the observed entries `obs` and the spec's `spec` pair up one-to-one: as many of
+/// each, with a bijection matching each spec entry to a distinct observed entry, so one
+/// observed entry never stands for two
 fn paired<A, B>(obs: &[A], spec: &[B], m: impl Fn(&A, &B) -> bool) -> bool {
-    obs.len() == spec.len() && spec.iter().all(|b| obs.iter().any(|a| m(a, b))) && obs.iter().all(|a| spec.iter().any(|b| m(a, b)))
+    obs.len() == spec.len() && match_entries(obs, spec, m)
+}
+
+const UNMATCHED: usize = usize::MAX;
+
+/// Doubly-linked index list over `0..len` preserving ascending order with `O(1)` removal
+struct FreeList {
+    head: usize,
+    prev: Vec<usize>,
+    next: Vec<usize>,
+}
+
+impl FreeList {
+    fn new(len: usize) -> Self {
+        let prev = (0..len).map(|i| if i == 0 { UNMATCHED } else { i - 1 }).collect();
+        let next = (0..len).map(|i| if i + 1 == len { UNMATCHED } else { i + 1 }).collect();
+        Self { head: if len == 0 { UNMATCHED } else { 0 }, prev, next }
+    }
+
+    fn remove(&mut self, i: usize) {
+        let p = self.prev[i];
+        let n = self.next[i];
+        if p == UNMATCHED {
+            self.head = n;
+        } else {
+            self.next[p] = n;
+        }
+        if n != UNMATCHED {
+            self.prev[n] = p;
+        }
+        self.prev[i] = UNMATCHED;
+        self.next[i] = UNMATCHED;
+    }
+}
+
+/// Whether every observed entry matches some spec entry and every spec entry pairs with a
+/// distinct observed entry under `m`. Evaluates edges implicitly on demand in `O(obs.len() +
+/// spec.len())` heap space and `O(1)` call stack using iterative Hopcroft-Karp
+fn match_entries<A, B>(obs: &[A], spec: &[B], m: impl Fn(&A, &B) -> bool) -> bool {
+    let (obs_len, spec_len) = (obs.len(), spec.len());
+    if spec_len == 0 {
+        return obs_len == 0;
+    }
+    if obs_len < spec_len {
+        return false;
+    }
+    if spec_len == 1 {
+        return obs.iter().all(|a| m(a, &spec[0]));
+    }
+
+    let mut match_spec = vec![UNMATCHED; spec_len];
+    let mut match_obs = vec![UNMATCHED; obs_len];
+    let mut free_list = FreeList::new(obs_len);
+    let mut unmatched_count = spec_len;
+
+    // Greedy pass: pair each spec entry with the first free observed entry it matches. If a
+    // spec entry matches no free observed entry and no matched observed entry either, it has
+    // degree zero and we fail fast without allocating search buffers
+    for spec_idx in 0..spec_len {
+        let mut matched_obs = UNMATCHED;
+        let mut obs_idx = free_list.head;
+        while obs_idx != UNMATCHED {
+            if m(&obs[obs_idx], &spec[spec_idx]) {
+                matched_obs = obs_idx;
+                break;
+            }
+            obs_idx = free_list.next[obs_idx];
+        }
+        if matched_obs != UNMATCHED {
+            match_spec[spec_idx] = matched_obs;
+            match_obs[matched_obs] = spec_idx;
+            free_list.remove(matched_obs);
+            unmatched_count -= 1;
+        } else {
+            let has_edge = (0..obs_len).any(|o| match_obs[o] != UNMATCHED && m(&obs[o], &spec[spec_idx]));
+            if !has_edge {
+                return false;
+            }
+        }
+    }
+
+    if unmatched_count > 0 {
+        // Iterative Hopcroft-Karp over implicit edges: BFS builds shortest-path layers across
+        // matched spec entries and an explicit-stack DFS augments a maximal vertex-disjoint
+        // set of shortest augmenting paths per round
+        let mut dist = vec![UNMATCHED; spec_len];
+        let mut next_idx = vec![0usize; spec_len];
+        let mut layer_specs = Vec::with_capacity(spec_len);
+        let mut layer_starts = Vec::with_capacity(spec_len + 2);
+        let mut unvisited_obs = Vec::with_capacity(obs_len);
+        let mut free_snapshot = Vec::with_capacity(obs_len);
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+
+        while unmatched_count > 0 {
+            dist.fill(UNMATCHED);
+            layer_specs.clear();
+            layer_starts.clear();
+            layer_starts.push(0);
+            for (spec_idx, &obs_idx) in match_spec.iter().enumerate() {
+                if obs_idx == UNMATCHED {
+                    dist[spec_idx] = 0;
+                    layer_specs.push(spec_idx);
+                }
+            }
+            layer_starts.push(layer_specs.len());
+
+            unvisited_obs.clear();
+            for (obs_idx, &spec_idx) in match_obs.iter().enumerate() {
+                if spec_idx != UNMATCHED {
+                    unvisited_obs.push(obs_idx);
+                }
+            }
+
+            let mut aug_dist = None;
+            let mut level = 0usize;
+            loop {
+                let start = layer_starts[level];
+                let end = layer_starts[level + 1];
+                if start == end {
+                    break;
+                }
+                // After the greedy pass no unmatched spec entry at level 0 matches a free
+                // observed entry, so free endpoints can only appear at level >= 1
+                if level > 0 {
+                    let mut found_free = false;
+                    'free_check: for &spec_idx in &layer_specs[start..end] {
+                        let mut obs_idx = free_list.head;
+                        while obs_idx != UNMATCHED {
+                            if m(&obs[obs_idx], &spec[spec_idx]) {
+                                found_free = true;
+                                break 'free_check;
+                            }
+                            obs_idx = free_list.next[obs_idx];
+                        }
+                    }
+                    if found_free {
+                        aug_dist = Some(level);
+                        break;
+                    }
+                }
+                if unvisited_obs.is_empty() {
+                    break;
+                }
+                for pos in start..end {
+                    let spec_idx = layer_specs[pos];
+                    let mut i = 0;
+                    while i < unvisited_obs.len() {
+                        let obs_idx = unvisited_obs[i];
+                        if m(&obs[obs_idx], &spec[spec_idx]) {
+                            let next_spec = match_obs[obs_idx];
+                            dist[next_spec] = level + 1;
+                            layer_specs.push(next_spec);
+                            unvisited_obs.swap_remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                layer_starts.push(layer_specs.len());
+                level += 1;
+            }
+
+            let Some(target_level) = aug_dist else {
+                return false;
+            };
+
+            free_snapshot.clear();
+            let mut obs_idx = free_list.head;
+            while obs_idx != UNMATCHED {
+                free_snapshot.push(obs_idx);
+                obs_idx = free_list.next[obs_idx];
+            }
+            for &spec_idx in &layer_specs {
+                next_idx[spec_idx] = 0;
+            }
+
+            let before_unmatched = unmatched_count;
+            let root_start = layer_starts[0];
+            let root_end = layer_starts[1];
+            for root_pos in root_start..root_end {
+                let start_spec = layer_specs[root_pos];
+                stack.clear();
+                stack.push((start_spec, UNMATCHED));
+                while let Some(&(spec_idx, _)) = stack.last() {
+                    let cur_level = stack.len() - 1;
+                    if cur_level == target_level {
+                        let mut found_obs = UNMATCHED;
+                        while next_idx[spec_idx] < free_snapshot.len() {
+                            let cand_obs = free_snapshot[next_idx[spec_idx]];
+                            next_idx[spec_idx] += 1;
+                            if match_obs[cand_obs] != UNMATCHED {
+                                continue;
+                            }
+                            if m(&obs[cand_obs], &spec[spec_idx]) {
+                                found_obs = cand_obs;
+                                break;
+                            }
+                        }
+                        if found_obs != UNMATCHED {
+                            stack.last_mut().expect("DFS stack is non-empty").1 = found_obs;
+                            for &(s, o) in &stack {
+                                match_spec[s] = o;
+                                match_obs[o] = s;
+                                dist[s] = UNMATCHED;
+                            }
+                            free_list.remove(found_obs);
+                            unmatched_count -= 1;
+                            stack.clear();
+                            break;
+                        }
+                        dist[spec_idx] = UNMATCHED;
+                        stack.pop();
+                    } else {
+                        let next_start = layer_starts[cur_level + 1];
+                        let next_end = layer_starts[cur_level + 2];
+                        let next_len = next_end - next_start;
+                        let mut pushed = false;
+                        while next_idx[spec_idx] < next_len {
+                            let next_spec = layer_specs[next_start + next_idx[spec_idx]];
+                            next_idx[spec_idx] += 1;
+                            if dist[next_spec] != cur_level + 1 {
+                                continue;
+                            }
+                            let edge_obs = match_spec[next_spec];
+                            if m(&obs[edge_obs], &spec[spec_idx]) {
+                                stack.last_mut().expect("DFS stack is non-empty").1 = edge_obs;
+                                stack.push((next_spec, UNMATCHED));
+                                pushed = true;
+                                break;
+                            }
+                        }
+                        if !pushed {
+                            dist[spec_idx] = UNMATCHED;
+                            stack.pop();
+                        }
+                    }
+                }
+            }
+            if unmatched_count == before_unmatched {
+                return false;
+            }
+        }
+    }
+
+    // When `obs.len() == spec.len()`, every observed entry is now matched so `free_list` is
+    // empty. When `obs.len() > spec.len()` (as in `covers`), verify each extra observed entry
+    // still matches at least one spec entry
+    let mut obs_idx = free_list.head;
+    while obs_idx != UNMATCHED {
+        if !spec.iter().any(|b| m(&obs[obs_idx], b)) {
+            return false;
+        }
+        obs_idx = free_list.next[obs_idx];
+    }
+    true
 }
 
 /// The elements of a sequence with their positions from 1
@@ -385,23 +641,23 @@ fn on_one_to_n(xs: &[Observed], kv: &[(Val, Val)]) -> bool {
         })
 }
 
-/// An array as `[key, value]` pairs, when every element is one and no key repeats
-fn as_pairs(xs: &[Observed]) -> Option<Vec<(Observed, Observed)>> {
-    let mut out: Vec<(Observed, Observed)> = Vec::with_capacity(xs.len());
+/// An array as `[key, value]` pairs, when every element is one. Repeated observed keys are
+/// allowed here because distinct TLA+ keys such as `"a"` and model value `a` share a JSON
+/// form when written by `Val::to_json`; `paired` still matches them one-to-one against the
+/// spec's distinct keys
+fn as_pairs(xs: &[Observed]) -> Option<Vec<(&Observed, &Observed)>> {
+    let mut out = Vec::with_capacity(xs.len());
     for x in xs {
         let Observed::List(kv) = x else { return None };
         let [k, v] = kv.as_slice() else { return None };
-        if out.iter().any(|(o, _)| o.same(k)) {
-            return None;
-        }
-        out.push((k.clone(), v.clone()));
+        out.push((k, v));
     }
     Some(out)
 }
 
-/// Whether the function `kv` has exactly the pairs `ps`, no key twice
-fn map_matches(ps: &[(Observed, Observed)], kv: &[(Val, Val)]) -> bool {
-    paired(ps, kv, |(pk, pv), (k, v)| pk.matches(k) && pv.matches(v))
+/// Whether the function `kv` pairs one-to-one with the observed pairs `ps`
+fn map_matches<K: Borrow<Observed>, V: Borrow<Observed>>(ps: &[(K, V)], kv: &[(Val, Val)]) -> bool {
+    paired(ps, kv, |(pk, pv), (k, v)| pk.borrow().matches(k) && pv.borrow().matches(v))
 }
 
 /// A function key as an object key prints it, as `Val::to_json` writes one
@@ -637,5 +893,285 @@ mod tests {
             .resolve(vars_with_action, SLOTS)
             .expect_err("null is not a TLA+ value for variable action");
         assert!(err.message.contains("variable action: null is no TLA+ value"), "{err}");
+    }
+
+    #[test]
+    fn paired_requires_one_to_one_bijection_for_maps_and_functions() {
+        let set12 = Val::Set(vec![Val::Int(1), Val::Int(2)]);
+        let spec = Val::Fun(vec![
+            (Val::Seq(vec![Val::Model("a"), set12.clone()]), Val::Int(0)),
+            (Val::Seq(vec![Val::Str("a"), set12.clone()]), Val::Int(0)),
+            (Val::Seq(vec![Val::Str("b"), set12]), Val::Int(0)),
+        ]);
+        // 1 `"a"` entry and 2 `"b"` entries (distinct under `Observed::same` because `[1, 2]` != `[2, 1]`)
+        let bad_map = obs(json!({"#map": [[["a", [1, 2]], 0], [["b", [1, 2]], 0], [["b", [2, 1]], 0]]}));
+        assert!(!bad_map.matches(&spec));
+        let bad_list = obs(json!([[["a", [1, 2]], 0], [["b", [1, 2]], 0], [["b", [2, 1]], 0]]));
+        assert!(!bad_list.matches(&spec));
+        // 2 `"a"` entries and 1 `"b"` entry admit a one-to-one bijection
+        let good_map = obs(json!({"#map": [[["a", [1, 2]], 0], [["a", [2, 1]], 0], [["b", [1, 2]], 0]]}));
+        assert!(good_map.matches(&spec));
+
+        // Mismatched multiplicities in a plain array of `[key, value]` pairs
+        let flat_spec = Val::Fun(vec![
+            (Val::Model("a"), Val::Int(0)),
+            (Val::Str("a"), Val::Int(0)),
+            (Val::Str("b"), Val::Int(0)),
+        ]);
+        assert!(!obs(json!([["a", 0], ["b", 0], ["b", 0]])).matches(&flat_spec));
+        assert!(obs(json!([["a", 0], ["a", 0], ["b", 0]])).matches(&flat_spec));
+
+        // Augmenting path required: `{1, 2}` matches `[1, 2]` and `[2, 1]`, while `<<1, 2>>` matches only `[1, 2]`
+        let aug_spec = Val::Fun(vec![
+            (Val::Set(vec![Val::Int(1), Val::Int(2)]), Val::Int(0)),
+            (Val::Seq(vec![Val::Int(1), Val::Int(2)]), Val::Int(0)),
+        ]);
+        assert!(obs(json!({"#map": [[[1, 2], 0], [[2, 1], 0]]})).matches(&aug_spec));
+        assert!(!obs(json!([[[2, 1], 0], [[2, 1], 0]])).matches(&aug_spec));
+    }
+
+    #[test]
+    fn mixed_key_function_round_trips_through_to_json() {
+        let mixed = Val::Fun(vec![
+            (Val::Str("a"), Val::Int(15)),
+            (Val::Int(-16), Val::Int(-15)),
+            (Val::Model("a"), Val::Int(-9)),
+        ]);
+        assert!(obs(mixed.to_json()).matches(&mixed));
+        assert!(obs(json!([["a", -9], [-16, -15], ["a", 15]])).matches(&mixed));
+        assert!(!obs(json!([["a", 15], [-16, -15], ["a", 15]])).matches(&mixed));
+
+        // Distinct keys sharing both JSON key and value
+        let twins = Val::Fun(vec![(Val::Model("a"), Val::Int(0)), (Val::Str("a"), Val::Int(0))]);
+        assert!(obs(twins.to_json()).matches(&twins));
+
+        // Distinct compound keys sharing a JSON form (`{1, 2}` and `<<1, 2>>`)
+        let compound = Val::Fun(vec![
+            (Val::Set(vec![Val::Int(1), Val::Int(2)]), Val::Int(1)),
+            (Val::Seq(vec![Val::Int(1), Val::Int(2)]), Val::Int(2)),
+        ]);
+        assert!(obs(compound.to_json()).matches(&compound));
+    }
+
+    #[test]
+    fn tagged_map_still_rejects_duplicate_keys() {
+        assert!(Observed::parse(&json!({"#map": [["a", 15], [-16, -15], ["a", -9]]})).is_err());
+        assert!(Observed::parse(&json!({"#map": [[1, 2], [1, 3]]})).is_err());
+        assert!(Observed::parse(&json!({"#map": [[{"#set": [1, 2]}, 1], [{"#set": [2, 1]}, 2]]})).is_err());
+    }
+
+    #[test]
+    fn set_matching_requires_distinct_observed_elements_for_spec_elements() {
+        let twins = Val::Set(vec![Val::Model("a"), Val::Str("a")]);
+        assert!(!obs(json!(["a", "b"])).matches(&twins));
+        assert!(!obs(json!(["a"])).matches(&twins));
+        assert!(obs(json!(["a", "a"])).matches(&twins));
+        assert!(obs(twins.to_json()).matches(&twins));
+
+        // Repeating `"b"` cannot supply the missing second `"a"`
+        let three = Val::Set(vec![Val::Model("a"), Val::Str("a"), Val::Str("b")]);
+        assert!(!obs(json!(["a", "b", "b"])).matches(&three));
+        assert!(obs(json!(["a", "a", "b"])).matches(&three));
+        assert!(obs(json!(["a", "a", "b", "b"])).matches(&three));
+
+        // Same mismatched multiplicity via `#set` with two orderings of `{1, 2}`
+        let set12 = Val::Set(vec![Val::Int(1), Val::Int(2)]);
+        let nested = Val::Set(vec![
+            Val::Seq(vec![Val::Model("a"), set12.clone()]),
+            Val::Seq(vec![Val::Str("a"), set12.clone()]),
+            Val::Seq(vec![Val::Str("b"), set12]),
+        ]);
+        assert!(!obs(json!({"#set": [["a", [1, 2]], ["b", [1, 2]], ["b", [2, 1]]]})).matches(&nested));
+        assert!(obs(json!({"#set": [["a", [1, 2]], ["a", [2, 1]], ["b", [1, 2]]]})).matches(&nested));
+
+        // Augmenting path in a set: `{1, 2}` matches `[1, 2]` or `[2, 1]`, `<<1, 2>>` matches only `[1, 2]`
+        let set_and_seq = Val::Set(vec![
+            Val::Set(vec![Val::Int(1), Val::Int(2)]),
+            Val::Seq(vec![Val::Int(1), Val::Int(2)]),
+        ]);
+        assert!(obs(json!([[1, 2], [2, 1]])).matches(&set_and_seq));
+        assert!(obs(json!([[1, 2], [2, 1], [2, 1]])).matches(&set_and_seq));
+        assert!(!obs(json!([[2, 1], [2, 1]])).matches(&set_and_seq));
+    }
+
+    #[test]
+    fn paired_bipartite_handles_long_augmenting_chains_without_blowup() {
+        use std::cell::Cell;
+
+        let n = 20usize;
+        let indices: Vec<usize> = (0..n).collect();
+
+        // Dense Hall violation (19 spec entries compete for 18 obs entries while the last spec
+        // entry matches 2 obs entries): every vertex has degree >= 1, yet no bijection exists.
+        let calls = Cell::new(0usize);
+        let ok = paired(&indices, &indices, |&obs_i, &spec_j| {
+            calls.set(calls.get() + 1);
+            if spec_j < n - 1 { obs_i < n - 2 } else { obs_i >= n - 2 }
+        });
+        assert!(!ok);
+        assert!(calls.get() <= n * n, "calls = {}", calls.get());
+
+        // Length-n augmenting chain: spec j < n-1 greedily claims obs j, forcing spec n-1
+        // (which matches only obs 0) to shift every earlier match by one.
+        let calls = Cell::new(0usize);
+        let ok = paired(&indices, &indices, |&obs_i, &spec_j| {
+            calls.set(calls.get() + 1);
+            if spec_j < n - 1 { obs_i == spec_j || obs_i == spec_j + 1 } else { obs_i == 0 }
+        });
+        assert!(ok);
+        assert!(calls.get() <= n * n, "calls = {}", calls.get());
+    }
+
+    #[test]
+    fn match_entries_rejects_large_disjoint_collections_without_dense_matrix() {
+        use std::cell::Cell;
+
+        let n = 20_000usize;
+        let obs_entries: Vec<usize> = (0..n).collect();
+        let spec_entries: Vec<usize> = (n..2 * n).collect();
+
+        // Completely disjoint 20k x 20k collection fails fast on the first spec entry in O(n)
+        // calls and O(n) memory rather than allocating a 400 MB adjacency matrix
+        let calls = Cell::new(0usize);
+        let ok = paired(&obs_entries, &spec_entries, |&a, &b| {
+            calls.set(calls.get() + 1);
+            a == b
+        });
+        assert!(!ok);
+        assert_eq!(calls.get(), n);
+
+        // Disjoint `covers`-shaped call (`obs.len() > spec.len()`) also exits on spec[0]
+        let wider_obs: Vec<usize> = (2 * n..2 * n + 25_000).collect();
+        let calls = Cell::new(0usize);
+        let ok = match_entries(&wider_obs, &spec_entries, |&a, &b| {
+            calls.set(calls.get() + 1);
+            a == b
+        });
+        assert!(!ok);
+        assert_eq!(calls.get(), wider_obs.len());
+
+        // One early match followed by a disjoint spec entry still fails fast in O(n) calls
+        let calls = Cell::new(0usize);
+        let ok = paired(&obs_entries, &obs_entries, |&obs_i, &spec_j| {
+            calls.set(calls.get() + 1);
+            obs_i == 0 && spec_j == 0
+        });
+        assert!(!ok);
+        assert_eq!(calls.get(), n + 1);
+
+        // Large 1-to-1 identity bijection succeeds in O(n) calls via the greedy pass
+        let calls = Cell::new(0usize);
+        let ok = paired(&obs_entries, &obs_entries, |&a, &b| {
+            calls.set(calls.get() + 1);
+            a == b
+        });
+        assert!(ok);
+        assert_eq!(calls.get(), n);
+    }
+
+    #[test]
+    fn paired_handles_deep_augmenting_chain_on_small_stack() {
+        // Recursive DFS overflows a 512 KiB stack around ~12k entries; iterative Hopcroft-Karp
+        // uses O(1) call stack even on a 15k-entry augmenting chain
+        let handle = std::thread::Builder::new()
+            .name("deep-augmenting-chain".to_string())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let n = 15_000usize;
+                let indices: Vec<usize> = (0..n).collect();
+
+                // Valid length-n augmenting chain: spec j < n-1 greedily claims obs j, so spec n-1
+                // (matching only obs 0) must shift all n-1 earlier pairs down by one
+                let ok = paired(&indices, &indices, |&obs_i, &spec_j| {
+                    if spec_j < n - 1 { obs_i == spec_j || obs_i == spec_j + 1 } else { obs_i == 0 }
+                });
+                assert!(ok);
+
+                // Broken tail: spec n-2 cannot reach obs n-1, so no bijection exists even though
+                // every spec vertex has degree >= 1 and BFS traverses the full n-vertex chain
+                let bad = paired(&indices, &indices, |&obs_i, &spec_j| {
+                    if spec_j < n - 2 {
+                        obs_i == spec_j || obs_i == spec_j + 1
+                    } else if spec_j == n - 2 {
+                        obs_i == spec_j
+                    } else {
+                        obs_i == 0
+                    }
+                });
+                assert!(!bad);
+            })
+            .expect("spawn 512 KiB stack thread");
+        handle.join().expect("augmenting chain completes without stack overflow");
+    }
+
+    #[test]
+    fn match_entries_matches_brute_force_oracle_on_all_small_graphs() {
+        // Brute-force oracle: checks that every obs has some matching spec and there exists an
+        // injective assignment of each spec entry to a distinct matching obs entry
+        fn oracle(obs_len: usize, spec_len: usize, bits: u32) -> bool {
+            let edge = |o: usize, s: usize| -> bool { ((bits >> (s * obs_len + o)) & 1) != 0 };
+            if spec_len == 0 {
+                return obs_len == 0;
+            }
+            if obs_len < spec_len {
+                return false;
+            }
+            if !(0..obs_len).all(|o| (0..spec_len).any(|s| edge(o, s))) {
+                return false;
+            }
+            fn search(s: usize, obs_len: usize, spec_len: usize, used: u32, edge: &impl Fn(usize, usize) -> bool) -> bool {
+                if s == spec_len {
+                    return true;
+                }
+                for o in 0..obs_len {
+                    if (used & (1 << o)) == 0 && edge(o, s) && search(s + 1, obs_len, spec_len, used | (1 << o), edge) {
+                        return true;
+                    }
+                }
+                false
+            }
+            search(0, obs_len, spec_len, 0, &edge)
+        }
+
+        let obs_buf = [0usize, 1, 2, 3];
+        let spec_buf = [0usize, 1, 2, 3];
+        let mut checked = 0usize;
+        for obs_len in 0..=4 {
+            for spec_len in 0..=4 {
+                let total = 1u32 << (obs_len * spec_len);
+                let obs_slice = &obs_buf[..obs_len];
+                let spec_slice = &spec_buf[..spec_len];
+                for bits in 0..total {
+                    let expected = oracle(obs_len, spec_len, bits);
+                    let got = match_entries(obs_slice, spec_slice, |&o, &s| ((bits >> (s * obs_len + o)) & 1) != 0);
+                    assert_eq!(got, expected, "match_entries mismatch for {obs_len}x{spec_len} bits={bits:#x}");
+                    let expected_paired = obs_len == spec_len && expected;
+                    let got_paired = paired(obs_slice, spec_slice, |&o, &s| ((bits >> (s * obs_len + o)) & 1) != 0);
+                    assert_eq!(got_paired, expected_paired, "paired mismatch for {obs_len}x{spec_len} bits={bits:#x}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 74_963);
+
+        // Multi-round Hopcroft-Karp: greedy pairs s0..s3 with o0..o3, leaving s4 and s5 unmatched
+        // and o4, o5 free. In the first round (distance 2), s4 augments via s2->o1->s1->o4,
+        // blocking s5's distance-2 path through s1; the next round (distance 3) traverses the
+        // flipped edge s2<->o1 along s5->o0==s0->o1==s2->o3==s3->o5
+        let obs_idx: Vec<usize> = (0..6).collect();
+        let spec_idx: Vec<usize> = (0..6).collect();
+        let edges: [&[usize]; 6] = [&[0, 1], &[1, 4], &[2, 1, 3], &[3, 5], &[2], &[0]];
+        assert!(paired(&obs_idx, &spec_idx, |&o, &s| edges[s].contains(&o)));
+
+        // Removing s3->o5 breaks the second round while leaving the first round's path intact
+        let broken_edges: [&[usize]; 6] = [&[0, 1], &[1, 4], &[2, 1, 3], &[3], &[2], &[0]];
+        assert!(!paired(&obs_idx, &spec_idx, |&o, &s| broken_edges[s].contains(&o)));
+
+        // `match_entries` with extra observed entries (`obs.len() > spec.len()`, as in `covers`)
+        // still checks every unmatched observed entry after Hopcroft-Karp augmentation succeeds
+        let wide_obs: Vec<usize> = (0..7).collect();
+        let covered_edges: [&[usize]; 6] = [&[0, 1, 6], &[1, 4], &[2, 1, 3], &[3, 5], &[2], &[0]];
+        assert!(match_entries(&wide_obs, &spec_idx, |&o, &s| covered_edges[s].contains(&o)));
+        assert!(!match_entries(&wide_obs, &spec_idx, |&o, &s| edges[s].contains(&o)));
     }
 }
