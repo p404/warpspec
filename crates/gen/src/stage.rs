@@ -44,7 +44,12 @@ mod repr;
 mod rtfun;
 mod sparse;
 pub use repr::{Forms, Intv, Place, Repr, Seen};
+pub mod cond;
+pub mod expr;
+mod narrow;
 pub mod temp;
+pub use cond::Cond;
+pub use expr::StageExpr;
 pub use sparse::SparseHelpers;
 pub use words::Word;
 pub use words::{
@@ -664,7 +669,97 @@ pub const WITNESS_ELEMS: u32 = 64;
 /// saves, as when S is computed from a set as wide as `PermsOf` of a runtime sequence
 pub const FAMILY_COPY_BYTES: usize = 1 << 20;
 
-/// A value an Append past its room cut short
+/// The part of a slot's build a check belongs to, in the order the build runs them
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CheckStage {
+    /// Next building the successor, and the CONSTRAINT's bounds and checks on it
+    Next,
+    /// The ACTION_CONSTRAINT, which TLC evaluates only on a successor the CONSTRAINT keeps,
+    /// so its errors come after the CONSTRAINT's pruning
+    ActionConstraint,
+    /// Fingerprinting the successor, which evaluates a lazy `\cap` or `\` it holds only on
+    /// one both constraints keep, so its errors come after all the pruning
+    Fingerprint,
+    /// Packing the values fingerprinting evaluated
+    Packing,
+}
+
+/// Where each stage's checks start in `Cx::checks`. The build enters the stages in order, so
+/// each check belongs to exactly one, and a stage it never entered holds none
+#[derive(Clone, Debug, Default)]
+pub struct CheckStages {
+    /// Each stage past `Next` the build entered, with its first check's index, in order
+    starts: Vec<(CheckStage, usize)>,
+}
+
+impl CheckStages {
+    /// Enters `stage` with its first check at `at`, past every stage entered before
+    fn enter(&mut self, stage: CheckStage, at: usize) {
+        let (last, from) = self.starts.last().copied().unwrap_or((CheckStage::Next, 0));
+        assert!(
+            stage > last && at >= from,
+            "check stage {stage:?} entered after {last:?}"
+        );
+        self.starts.push((stage, at));
+    }
+
+    /// The stage of check `i`
+    pub fn of(&self, i: usize) -> CheckStage {
+        self.starts
+            .iter()
+            .rev()
+            .find(|&&(_, at)| at <= i)
+            .map_or(CheckStage::Next, |&(s, _)| s)
+    }
+
+    /// The indices of `stage`'s checks among `n` checks
+    pub fn range(&self, stage: CheckStage, n: usize) -> std::ops::Range<usize> {
+        // a stage starts where the first stage entered at or after it does
+        let start = |s: CheckStage| {
+            if s == CheckStage::Next {
+                return 0;
+            }
+            self.starts
+                .iter()
+                .find(|&&(t, _)| t >= s)
+                .map_or(n, |&(_, at)| at.min(n))
+        };
+        let end = match stage {
+            CheckStage::Next => start(CheckStage::ActionConstraint),
+            CheckStage::ActionConstraint => start(CheckStage::Fingerprint),
+            CheckStage::Fingerprint => start(CheckStage::Packing),
+            CheckStage::Packing => n,
+        };
+        start(stage)..end
+    }
+
+    /// The indices of the checks among `n` past Next's, which TLC makes on a successor it has
+    /// already counted as generated
+    pub fn past_next(&self, n: usize) -> std::ops::Range<usize> {
+        self.range(CheckStage::ActionConstraint, n).start..n
+    }
+}
+
+/// Where a branch evaluates a guard
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardAt {
+    /// In `enabled`, before the successor is built
+    Enabled,
+    /// In `build`, after the primed reads and runtime effects before it
+    Build,
+}
+
+/// Why a value holds another than it stands for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutWhy {
+    /// An `Append` or `\o` past its carrier's room cut the sequence short
+    Short,
+    /// The value was staged past its encoding, which a check its own operator raised says
+    /// (`narrow`); a loop step's are its own, as the loop raises its checks again past it
+    Witness,
+}
+
+/// A value an Append past its room cut short, or one staged past its encoding
 #[derive(Clone, Debug)]
 pub struct Cut {
     /// The temp holding the cut-short value
@@ -677,6 +772,7 @@ pub struct Cut {
     /// the same condition that cannot merge with it, such as an ACTION_CONSTRAINT's, takes
     /// over the condition's `check_ix` entry, but this check still runs where it was raised
     pub ix: usize,
+    pub why: CutWhy,
 }
 
 /// What a failed check means for a successor
@@ -961,38 +1057,63 @@ pub fn tlc_enumerable_class(v: &V) -> TlcEnumerableClass {
 
 /// One straight-line `let` binding staged into a context: its temp name, Rust type, right-hand
 /// expression, and whether `emit::Block` may deduplicate and alias it onto an earlier identical
-/// binding
+/// binding. Its fields are private so the temps it reads always come from its expression
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Stmt {
     /// The temp it binds
-    pub name: Temp,
+    name: Temp,
     /// Rust type annotation
-    pub ty: String,
+    ty: Rc<str>,
     /// Right-hand expression, without a trailing semicolon
-    pub expr: String,
+    expr: StageExpr,
     /// Whether the expression is pure and reusable across statements in one emitted block
-    pub reusable: bool,
+    reusable: bool,
 }
 
 impl Stmt {
     /// A pure staging temp binding eligible for reuse in an emitted block
-    pub fn pure(name: Temp, ty: String, expr: String) -> Self {
+    pub fn pure(name: Temp, ty: impl Into<Rc<str>>, expr: StageExpr) -> Self {
         Self {
             name,
-            ty,
+            ty: ty.into(),
             expr,
             reusable: true,
         }
     }
 
     /// A one-shot temp binding (runtime effect, witness/recursive loop) kept as emitted
-    pub fn impure(name: Temp, ty: String, expr: String) -> Self {
+    pub fn impure(name: Temp, ty: impl Into<Rc<str>>, expr: StageExpr) -> Self {
         Self {
             name,
-            ty,
+            ty: ty.into(),
             expr,
             reusable: false,
         }
+    }
+
+    /// The temp it binds
+    pub fn name(&self) -> Temp {
+        self.name
+    }
+
+    /// Its Rust type
+    pub fn ty(&self) -> &str {
+        &self.ty
+    }
+
+    /// Its right-hand expression
+    pub fn expr(&self) -> &StageExpr {
+        &self.expr
+    }
+
+    /// The temps its expression reads
+    pub fn deps(&self) -> &[Temp] {
+        self.expr.deps()
+    }
+
+    /// Whether `emit::Block` may alias it onto an earlier binding of the same value
+    pub fn reusable(&self) -> bool {
+        self.reusable
     }
 
     /// Approximate rendered byte length for code-size heuristics
@@ -1073,13 +1194,15 @@ pub struct Cx {
     pub init: bool,
     /// Each check as `!(guard) || (ok)`: it must hold when the guard does. Raise them with
     /// `Gen::check`, which merges checks of one condition into one with the guards OR-ed
-    pub checks: Vec<(String, Kind)>,
+    pub checks: Vec<(Cond, Kind)>,
     /// Where each condition's check is in `checks`, its guard temp (None: unguarded), and
     /// for `Kind::Error` its entry in `err_at`
     pub check_ix: HashMap<(String, CheckClass), CheckIx>,
     /// Checks before this index are not merged into, so a check raised for one invariant
     /// stays apart from the invariants before it
     pub check_floor: usize,
+    /// The stage of a slot's build each check belongs to (`Cx::enter_stage`)
+    pub stages: CheckStages,
     /// The consumer the checks being raised belong to, which a memoized value staged for
     /// another owner raises again
     pub check_owner: CheckOwner,
@@ -1094,6 +1217,9 @@ pub struct Cx {
     /// Each value an Append past its room cut short, so a guard that reads the value raises
     /// its check before it
     pub cut: Vec<Cut>,
+    /// For each `Gen::ev` in progress, innermost last, the checks its own operator raised,
+    /// whose encoding checks it registers as cuts on the value it stages (`narrow`)
+    pub(crate) narrowing: Vec<Vec<narrow::Raised>>,
     /// While Some, the variables read primed since it was set, through LET definitions and
     /// operator parameters alike, so a guard that folds to a constant tells which successor
     /// values it read
@@ -1168,7 +1294,7 @@ pub struct Cx {
     /// index in `checks`: TLC raises it before evaluating the guards, domains and effects after
     /// it. Semantic/form overflows and raised sequence cuts are kept here too, with their kind,
     /// so later guards, assertions or constraints cannot hide or precede them
-    pub err_at: Vec<(String, usize, usize, usize, usize, Kind, usize)>,
+    pub err_at: Vec<(Cond, usize, usize, usize, usize, Kind, usize)>,
     /// the branch ends at a guard that is false wherever it is evaluated, after raising errors
     /// that hold under the guards before them, so it yields only those errors
     pub dead: bool,
@@ -1265,6 +1391,138 @@ pub(crate) struct BranchSetReps {
 }
 
 impl Cx {
+    /// Starts `stage` of a slot's build: the checks raised from here on are its own, and
+    /// none merges into an earlier stage's, which runs elsewhere
+    pub(crate) fn enter_stage(&mut self, stage: CheckStage) {
+        let at = self.checks.len();
+        self.stages.enter(stage, at);
+        self.check_floor = at;
+    }
+
+    /// Runs `f`, returning with its result the primed variables it read, which the reads
+    /// around it see too
+    pub(crate) fn watching_primed<T>(
+        &mut self,
+        f: impl FnOnce(&mut Cx) -> T,
+    ) -> (T, BTreeSet<String>) {
+        let outer = self.primed_seen.replace(BTreeSet::new());
+        let r = f(self);
+        let seen = std::mem::replace(&mut self.primed_seen, outer).unwrap_or_default();
+        if let Some(o) = &mut self.primed_seen {
+            o.extend(seen.iter().cloned());
+        }
+        (r, seen)
+    }
+
+    /// Adds guard `c` to the branch, which builds its successor only where it holds. A value
+    /// staged past its encoding (a `Cut`) that `c` reads stops the run here instead, where
+    /// the guards before `c` hold, as the guard would decide on a value TLC never sees. A
+    /// guard after a primed read or a runtime effect, such as TLCSet, runs in `build` after
+    /// it rather than in `enabled`, which skips the effects
+    pub(crate) fn push_guard(&mut self, c: String) {
+        let at = if self.used_prime || !self.effects.run().is_empty() {
+            GuardAt::Build
+        } else {
+            GuardAt::Enabled
+        };
+        self.push_guard_at(at, c);
+    }
+
+    /// Adds guard `c` where `at` says, raising the cuts it reads as `push_guard` does
+    pub(crate) fn push_guard_at(&mut self, at: GuardAt, c: String) {
+        self.raise_cuts_read_by(&c);
+        match at {
+            GuardAt::Enabled => self.pre.push(c),
+            GuardAt::Build => self.post.push(c),
+        }
+    }
+
+    /// Raises the check of each cut whose value `c` reads (`raise_check_here`)
+    pub(crate) fn raise_cuts_read_by(&mut self, c: &str) {
+        self.raise_cuts_matching(|_, stmts, t| crate::emit::reads(stmts, c, t));
+    }
+
+    /// Raises the check of every cut created at index `>= cut_from`, while staging a
+    /// condition that folded to a constant Boolean, or read through a primed variable in
+    /// `seen` (`raise_check_here`)
+    pub(crate) fn raise_folded_cuts_from(&mut self, seen: &BTreeSet<String>, cut_from: usize) {
+        let held: Vec<V> = seen
+            .iter()
+            .filter_map(|n| self.assigns.get(n).cloned())
+            .collect();
+        self.raise_cuts_matching(|idx, stmts, t| {
+            idx >= cut_from || held.iter().any(|v| v_reads(stmts, v, t))
+        });
+    }
+
+    fn raise_cuts_matching(&mut self, matches: impl Fn(usize, &[Stmt], &str) -> bool) {
+        let hit: Vec<(usize, String, Kind)> = self
+            .cut
+            .iter()
+            .enumerate()
+            .filter(|(idx, c)| matches(*idx, &self.stmts, &c.value))
+            .map(|(_, c)| (c.ix, c.ok.clone(), c.kind))
+            .collect();
+        for (ix, ok, kind) in hit {
+            self.raise_check_here(ix, &ok, kind);
+        }
+    }
+
+    /// Moves check `ix`, of condition `ok`, which a cut of kind `cut_kind` holds, to `err_at`
+    /// at the current guard position unless it is there already: it then stops the run
+    /// wherever the guards before that position hold, as an error does
+    pub(crate) fn raise_check_here(&mut self, ix: usize, ok: &str, cut_kind: Kind) {
+        let pos = (
+            self.pre.len(),
+            self.post.len(),
+            self.family.len(),
+            self.effects.run().len(),
+        );
+        let Some((code, kind)) = self.checks.get(ix).cloned() else {
+            return;
+        };
+        let key = (ok.to_string(), cut_kind.class());
+        // the condition's entry is this check's unless a later one took it over; then
+        // whether this one was raised shows in err_at
+        let entry = self.check_ix.get(&key).cloned().filter(|e| e.0 == ix);
+        let raised = match &entry {
+            Some((_, _, err_ix)) => err_ix.is_some(),
+            None => self
+                .err_at
+                .iter()
+                .any(|e| e.0 == code && e.5.class() == kind.class()),
+        };
+        // a merged check keeps the first site of its class, so the classes are compared
+        if kind.class() != cut_kind.class() || raised {
+            return;
+        }
+        if let Some((i, g, None)) = entry {
+            self.check_ix.insert(key, (i, g, Some(self.err_at.len())));
+        }
+        self.err_at
+            .push((code, pos.0, pos.1, pos.2, pos.3, kind, ix));
+    }
+
+    /// The kind of the first error check that fails wherever it is reached: staging met an
+    /// error TLC raises
+    pub fn always_raises(&self) -> Option<Kind> {
+        self.checks
+            .iter()
+            .find(|(c, k)| k.raises() && c.is_false())
+            .map(|(_, k)| *k)
+    }
+
+    /// Forgets everything that names a check from index `n` on, which the caller dropped
+    /// from `checks`: the cuts and witnesses of the values they checked and their merge
+    /// entries, so no check pushed later at the same index inherits them
+    pub(crate) fn forget_checks_from(&mut self, n: usize) {
+        self.cut.retain(|c| c.ix < n);
+        for frame in &mut self.narrowing {
+            frame.retain(|r| r.ix < n);
+        }
+        self.check_ix.retain(|_, (i, _, _)| *i < n);
+    }
+
     pub fn memo_get(&self, key: &str) -> Option<&Memo> {
         self.memo.as_ref().and_then(|m| m.get(key))
     }
@@ -3102,6 +3360,62 @@ pub fn v_reads(stmts: &[Stmt], v: &V, t: &str) -> bool {
         }
         // a described set is ranged over or tested rather than read whole, so assume it does
         V::X(_) => true,
+    }
+}
+
+/// Each temp the code of value `v` reads directly, once, in order, which a described set
+/// holds none of, as it is ranged over or tested rather than read whole
+pub(crate) fn v_temps(v: &V, out: &mut Vec<Temp>) {
+    let mut code = |c: &str| {
+        for (_, t) in temp::refs(c) {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    };
+    let repr_code = |repr: &Repr, code: &mut dyn FnMut(&str)| {
+        if let Repr::Mixed(m) = repr {
+            for i in [&m.0, &m.1] {
+                if let Intv::Cond(c) = i {
+                    code(c);
+                }
+            }
+        }
+    };
+    match v {
+        V::C(_) | V::X(_) => {}
+        V::I(c) | V::B(c) | V::E(_, c) | V::H(c) => code(c),
+        V::Seq(_, c, repr) => {
+            code(c);
+            repr_code(repr, &mut code);
+        }
+        V::Set(_, ws) => ws.iter().for_each(|(c, _)| code(c)),
+        V::Sparse(_, n, ks) => {
+            code(n);
+            ks.iter().for_each(|k| code(k));
+        }
+        V::Var(_, c, fs) => {
+            code(c);
+            fs.iter().for_each(|(_, x)| v_temps(x, out));
+        }
+        V::Rec(fs) => fs.iter().for_each(|(_, x)| v_temps(x, out)),
+        V::Fun(kv) => kv.iter().for_each(|(_, x)| v_temps(x, out)),
+        V::Tup(xs) | V::Elems(xs) => xs.iter().for_each(|x| v_temps(x, out)),
+        V::Map {
+            dom, vals, repr, ..
+        } => {
+            dom.iter().for_each(|(c, _)| code(c));
+            repr_code(repr, &mut code);
+            vals.iter().for_each(|x| v_temps(x, out));
+        }
+        V::RtFun(dom, es) => {
+            v_temps(dom, out);
+            for (m, held, x) in es {
+                v_temps(m, out);
+                v_temps(held, out);
+                v_temps(x, out);
+            }
+        }
     }
 }
 
@@ -5654,7 +5968,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let n = self.tmp.get();
         self.tmp.set(n + 1);
         let name = Temp(n).to_string();
-        cx.stmts.push(Stmt::pure(Temp(n), ty.to_string(), expr));
+        cx.stmts.push(Stmt::pure(Temp(n), ty, StageExpr::raw(expr)));
         cx.cse.insert(key, name.clone());
         name
     }
@@ -5809,15 +6123,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 (Some(a), Some(b)) if a == b => Some(a),
                 (Some(a), Some(b)) => Some(self.t(cx, "bool", format!("{a} | {b}"))),
             };
-            let code = render(&g);
+            let code = Cond::from(render(&g));
             cx.checks[i].0 = code.clone();
             if let Some(ei) = err_ix {
                 cx.err_at[ei].0 = code;
             }
             cx.check_ix.insert(key, (i, g, err_ix));
+            Self::witness_raised(cx, i, ok, kind);
             return;
         }
-        let code = render(&guard);
+        let code = Cond::from(render(&guard));
         let check_i = cx.checks.len();
         // where no successor is built, an Append past a CONSTRAINT cap prunes nothing, and the
         // guards after it would read the value it cut short: it stops the run wherever the
@@ -5832,6 +6147,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         cx.checks.push((code, kind));
         cx.check_ix.insert(key, (check_i, guard, err_ix));
+        Self::witness_raised(cx, check_i, ok, kind);
+    }
+
+    /// Records check `ix` as one the operator the innermost `Gen::ev` stages raised
+    fn witness_raised(cx: &mut Cx, ix: usize, ok: String, kind: Kind) {
+        if let Some(frame) = cx.narrowing.last_mut() {
+            frame.push(narrow::Raised { ix, ok, kind });
+        }
     }
 
     /// Records a check whose code already carries its guards, past the memo's log
@@ -10664,7 +10987,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 cx.checks.truncate(n);
                 cx.err_at.truncate(ne);
                 cx.cut.truncate(nc);
-                cx.check_ix.retain(|_, (i, _, _)| *i < n);
+                cx.forget_checks_from(n);
                 for (_, _, err_ix) in cx.check_ix.values_mut() {
                     if err_ix.is_some_and(|e| e >= ne) {
                         *err_ix = None;
@@ -12126,7 +12449,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // before an unreachable out-of-range error fires
             V::C(CV::Int(k)) if *k < 1 || *k > cap => {
                 if *k > cap {
-                    self.raise_cuts_read_by(cx, c);
+                    cx.raise_cuts_read_by(c);
                 }
                 self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 "0u64".to_string()
@@ -12316,6 +12639,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 ok,
                 kind,
                 ix,
+                why: CutWhy::Short,
             });
         }
         Ok(V::Seq(t.clone(), v, Repr::Tuple))
@@ -12332,56 +12656,49 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         w.and(&w.or(&w.or(&body, &elem), &next), &w.mask(full))
     }
 
-    /// Moves each Truncated check whose cut-short value guard `c` reads to `err_at`, at the
-    /// guard's position: the guard would decide the branch on a value TLC never sees, so the
-    /// cut stops the run wherever the guards before it hold, as an error does
-    pub fn raise_cuts_read_by(&self, cx: &mut Cx, c: &str) {
-        self.raise_cuts(cx, |stmts, t| crate::emit::reads(stmts, c, t));
-    }
-
-    /// Moves the check of each value cut short that `reads` says the next guard reads to
-    /// `err_at`, at that guard's position, as `raise_cuts_read_by` does
-    pub fn raise_cuts(&self, cx: &mut Cx, reads: impl Fn(&[Stmt], &str) -> bool) {
-        self.raise_cuts_matching(cx, |_, stmts, t| reads(stmts, t));
-    }
-
-    /// Raises every sequence cut created at index `>= cut_from` (while staging a condition
-    /// that folded to a constant Boolean) or read through any primed variable in `seen`
+    /// Raises every cut created at index `>= cut_from` (while staging a condition that
+    /// folded to a constant Boolean) or read through any primed variable in `seen`
     pub(crate) fn raise_folded_cuts_from(
         &self,
         cx: &mut Cx,
         seen: &BTreeSet<String>,
         cut_from: usize,
     ) {
-        let held: Vec<V> = seen
-            .iter()
-            .filter_map(|n| cx.assigns.get(n).cloned())
-            .collect();
-        self.raise_cuts_matching(cx, |idx, stmts, t| {
-            idx >= cut_from || held.iter().any(|v| v_reads(stmts, v, t))
-        });
+        cx.raise_folded_cuts_from(seen, cut_from);
     }
 
-    /// Evaluates a branch condition `c` and, if it folds to a constant Boolean, raises any
-    /// sequence cut created while evaluating it or read through primed variables
-    pub(crate) fn ev_cond_raising_cuts(&self, cx: &mut Cx, env: &Env<'a>, c: &'a Ast) -> R<V> {
+    /// Runs `stage`, which stages a condition, recording the primed variables it reads; where
+    /// `folded` says the condition folded to a constant Boolean, which short-circuiting or
+    /// simplification would let drop a cut it read, raises every cut created while staging it
+    /// or read through those variables
+    fn raising_folded_cuts<T>(
+        &self,
+        cx: &mut Cx,
+        stage: impl FnOnce(&mut Cx) -> R<T>,
+        folded: impl Fn(&T) -> bool,
+    ) -> R<T> {
         let cut_from = cx.cut.len();
-        let outer = cx.primed_seen.replace(BTreeSet::new());
-        let cv = self.ev(cx, env, c);
-        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut cx.primed_seen {
-            o.extend(seen.iter().cloned());
+        let (v, seen) = cx.watching_primed(stage);
+        let v = v?;
+        if folded(&v) {
+            cx.raise_folded_cuts_from(&seen, cut_from);
         }
-        let cv = cv?;
-        if matches!(cv, V::C(CV::Bool(_))) {
-            self.raise_folded_cuts_from(cx, &seen, cut_from);
-        }
-        Ok(cv)
+        Ok(v)
+    }
+
+    /// Evaluates a branch condition `c`, raising the cuts it read where it folds to a
+    /// constant Boolean (`raising_folded_cuts`)
+    pub(crate) fn ev_cond_raising_cuts(&self, cx: &mut Cx, env: &Env<'a>, c: &'a Ast) -> R<V> {
+        self.raising_folded_cuts(
+            cx,
+            |cx| self.ev(cx, env, c),
+            |v| matches!(v, V::C(CV::Bool(_))),
+        )
     }
 
     /// Evaluates `x` only where `c` is `want` (as `ev_reached` does), converts the result to a
-    /// Boolean while still under that guard, and if `x` folds to a constant Boolean, raises any
-    /// sequence cut created while evaluating it or read through primed variables
+    /// Boolean while still under that guard, and raises the cuts it read where it folds to a
+    /// constant Boolean (`raising_folded_cuts`)
     pub(crate) fn ev_bool_reached_raising_cuts(
         &self,
         cx: &mut Cx,
@@ -12390,26 +12707,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         want: bool,
         x: &'a Ast,
     ) -> R<Option<V>> {
-        let cut_from = cx.cut.len();
-        let outer = cx.primed_seen.replace(BTreeSet::new());
-        let v = self.reached_with(cx, c, want, |cx| {
-            let v = self.ev(cx, env, x)?;
-            self.expect_bool(cx, v)
-        });
-        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut cx.primed_seen {
-            o.extend(seen.iter().cloned());
-        }
-        let v = v?;
-        if matches!(v, Some(V::C(CV::Bool(_)))) {
-            self.raise_folded_cuts_from(cx, &seen, cut_from);
-        }
-        Ok(v)
+        self.raising_folded_cuts(
+            cx,
+            |cx| {
+                self.reached_with(cx, c, want, |cx| {
+                    let v = self.ev(cx, env, x)?;
+                    self.expect_bool(cx, v)
+                })
+            },
+            |v| matches!(v, Some(V::C(CV::Bool(_)))),
+        )
     }
 
-    /// Evaluates `x` only where `c` is `want` (as `ev_reached` does) and, if `x` folds to a
-    /// constant Boolean, raises any sequence cut created while evaluating it or read through
-    /// primed variables before short-circuiting or simplification can drop the cut
+    /// Evaluates `x` only where `c` is `want` (as `ev_reached` does), raising the cuts it read
+    /// where it folds to a constant Boolean (`raising_folded_cuts`)
     pub(crate) fn ev_reached_raising_cuts(
         &self,
         cx: &mut Cx,
@@ -12418,52 +12729,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         want: bool,
         x: &'a Ast,
     ) -> R<Option<V>> {
-        let cut_from = cx.cut.len();
-        let outer = cx.primed_seen.replace(BTreeSet::new());
-        let v = self.ev_reached(cx, env, c, want, x);
-        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut cx.primed_seen {
-            o.extend(seen.iter().cloned());
-        }
-        let v = v?;
-        if matches!(v, Some(V::C(CV::Bool(_)))) {
-            self.raise_folded_cuts_from(cx, &seen, cut_from);
-        }
-        Ok(v)
-    }
-
-    fn raise_cuts_matching(&self, cx: &mut Cx, matches: impl Fn(usize, &[Stmt], &str) -> bool) {
-        let pos = (
-            cx.pre.len(),
-            cx.post.len(),
-            cx.family.len(),
-            cx.effects.run().len(),
-        );
-        for (idx, c) in cx.cut.iter().enumerate() {
-            let Some((code, kind)) = cx.checks.get(c.ix).cloned() else {
-                continue;
-            };
-            let key = (c.ok.clone(), c.kind.class());
-            // the condition's entry is this check's unless a later one took it over; then
-            // whether this one was raised shows in err_at
-            let entry = cx.check_ix.get(&key).cloned().filter(|e| e.0 == c.ix);
-            let raised = match &entry {
-                Some((_, _, err_ix)) => err_ix.is_some(),
-                None => cx
-                    .err_at
-                    .iter()
-                    .any(|e| e.0 == code && e.5.class() == kind.class()),
-            };
-            // a merged check keeps the first site of its class, so the classes are compared
-            if kind.class() != c.kind.class() || raised || !matches(idx, &cx.stmts, &c.value) {
-                continue;
-            }
-            if let Some((i, g, None)) = entry {
-                cx.check_ix.insert(key, (i, g, Some(cx.err_at.len())));
-            }
-            cx.err_at
-                .push((code, pos.0, pos.1, pos.2, pos.3, kind, c.ix));
-        }
+        self.raising_folded_cuts(
+            cx,
+            |cx| self.ev_reached(cx, env, c, want, x),
+            |v| matches!(v, Some(V::C(CV::Bool(_)))),
+        )
     }
 
     /// A packed sequence type's element type
@@ -16286,10 +16556,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let was = std::mem::replace(&mut cx.no_merge, true);
         let r = f(cx);
         cx.no_merge = was;
-        let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
+        let added: Vec<(Cond, Kind)> = cx.checks.drain(n..).collect();
         let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
         let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
-        cx.check_ix.retain(|_, (i, _, _)| *i < n);
+        cx.forget_checks_from(n);
         for (_, _, err_ix) in cx.check_ix.values_mut() {
             if err_ix.is_some_and(|e| e >= ne) {
                 *err_ix = None;
@@ -16316,7 +16586,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             } else if matches!(kind, Kind::Overflow(_)) {
                 ambigs.push(V::B(self.t(cx, "bool", format!("!({code})"))));
             } else {
-                let new_ix = self.push_check_ix(cx, code, kind);
+                let new_ix = self.push_check_ix(cx, code.to_string(), kind);
                 remap.insert(n + offset, new_ix);
             }
         }
@@ -16420,10 +16690,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let was = std::mem::replace(&mut cx.no_merge, true);
         let r = f(cx);
         cx.no_merge = was;
-        let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
+        let added: Vec<(Cond, Kind)> = cx.checks.drain(n..).collect();
         let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
         let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
-        cx.check_ix.retain(|_, (i, _, _)| *i < n);
+        cx.forget_checks_from(n);
         for (_, _, err_ix) in cx.check_ix.values_mut() {
             if err_ix.is_some_and(|e| e >= ne) {
                 *err_ix = None;
@@ -16451,7 +16721,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if kind.raises() {
                 fails.push(V::B(self.t(cx, "bool", format!("!({code})"))));
             } else {
-                let new_ix = self.push_check_ix(cx, code, kind);
+                let new_ix = self.push_check_ix(cx, code.to_string(), kind);
                 remap.insert(n + offset, new_ix);
             }
         }
@@ -19481,9 +19751,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     Some(Ok(c)) => Ok(V::C(c)),
                     Some(Err(_))
-                        if n == "TLCSet"
-                            && cx.when.runs()
-                            && cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) =>
+                        if n == "TLCSet" && cx.when.runs() && cx.always_raises().is_some() =>
                     {
                         // an argument already emitted an unconditional Assert/Error check, which
                         // TLC hits before validating TLCSet's key
@@ -21103,6 +21371,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 ok,
                 kind: k,
                 ix,
+                why: CutWhy::Short,
             });
         }
         Ok(V::Seq(t, v, Repr::Tuple))
@@ -21322,6 +21591,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Some(why) => {
                         b.checks.truncate(mark.0);
                         b.err_at.truncate(mark.1);
+                        b.forget_checks_from(mark.0);
                         return Ok(Some(why.to_string()));
                     }
                     None => return Err(m),
@@ -22740,6 +23010,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // what `e` stages reads its value, but where `passing` says otherwise
         let at = STORED.with(|s| s.replace(false));
         let up = HERE.with(|h| h.replace(at));
+        // the checks `e`'s own operator raises, apart from those of the nodes inside it
+        cx.narrowing.push(Vec::new());
         let r = if HAS_STORE_UNIV.with(Cell::get) {
             let at_u = STORE_UNIV.with(|s| s.replace(None));
             let up_u = AT_STORE_UNIV.with(|a| a.replace(at_u.clone()));
@@ -22752,7 +23024,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         HERE.with(|h| h.set(up));
         STORED.with(|s| s.set(at));
-        r
+        let raised = cx.narrowing.pop().unwrap_or_default();
+        let v = r?;
+        self.witness_value(cx, &v, raised);
+        Ok(v)
     }
 
     /// The value [`Gen::with_known`] holds for node `e`, taken so a second evaluation of
@@ -23491,6 +23766,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut sub = cx.clone();
         sub.stmts = Vec::new();
         sub.checks = Vec::new();
+        sub.narrowing = Vec::new();
         sub.check_ix = HashMap::new();
         sub.check_floor = 0;
         sub.err_at = Vec::new();
@@ -23522,10 +23798,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         cx.vars_read.extend(sub.vars_read);
         cx.used_prime |= sub.used_prime;
-        let sub_checks: Vec<(String, Kind)> = sub
+        let sub_checks: Vec<(Cond, Kind)> = sub
             .checks
             .into_iter()
-            .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
+            .filter(|(ok, k)| *k != Kind::Constrained && !ok.is_true())
             .collect();
         let init_r = if forall { 1u64 } else { 0u64 };
         let mut loop_body = format!(
@@ -27186,7 +27462,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn witness_checks(&self, out: &mut Cx, b: &Cx, gd: &V, open: &V) -> R<Vec<(String, Kind)>> {
         let mut oks = Vec::new();
         for (ok, np, nq, _, _, k, _) in &b.err_at {
-            if ok == "true" {
+            if ok.is_true() {
                 continue;
             }
             let mut pg = V::C(CV::Bool(true));
@@ -27207,7 +27483,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         for (ok, k) in &b.checks {
             if matches!(k, Kind::Overflow(_))
-                && ok != "true"
+                && !ok.is_true()
                 && !b
                     .err_at
                     .iter()

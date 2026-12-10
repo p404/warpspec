@@ -1115,10 +1115,10 @@ fn compile_staged(
         // state came before it, since an earlier one's failed invariant would be reported first
         if let Some((c, _)) = b.checks.first() {
             let raised = b.checks.iter().find_map(|(c, k)| match k {
-                stage::Kind::Assert if c == "false" => {
+                stage::Kind::Assert if c.is_false() => {
                     Some("the first argument of Assert evaluated to FALSE")
                 }
-                stage::Kind::Error(_) if c == "false" => Some(b.failed.as_deref().unwrap_or(
+                stage::Kind::Error(_) if c.is_false() => Some(b.failed.as_deref().unwrap_or(
                     "an evaluation error, such as a function applied outside its domain",
                 )),
                 _ => None,
@@ -1196,7 +1196,7 @@ fn compile_staged(
                     Ok(v) => bail!("constraint {c} on an initial state is not constant: {v:?}"),
                 }
                 // the state is constant, so a check left is a false one, raised where it raises
-                if let Some((_, k)) = cx.checks.iter().find(|(c, k)| c == "false" && k.raises()) {
+                if let Some(k) = cx.always_raises() {
                     raised = Some(
                         match k {
                             stage::Kind::Assert => {
@@ -1343,7 +1343,7 @@ fn compile_staged(
                     }
                     // the state's values are constants, so a check that is simply false, such
                     // as a failed Assert's, is one TLC raises evaluating it
-                    let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
+                    let raised = cx.always_raises().is_some();
                     match held {
                         _ if raised => Ok(Some(true)),
                         Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok((!x).then_some(false)),
@@ -1428,7 +1428,7 @@ fn compile_staged(
                 // such as a false Assert
                 let reads = g.rt.reads();
                 let ev = match g.ev(&mut cx, &None, body) {
-                    _ if vc.ok == "false" => Err(cv::eval_error("it fails on every state".into())),
+                    _ if vc.ok.is_false() => Err(cv::eval_error("it fails on every state".into())),
                     Ok(ref v) if g.const_cv(v).is_some() && !cx.checks.is_empty() => {
                         Err(cv::eval_error(format!("a check fails: {}", cx.checks[0].0)))
                     }
@@ -1751,8 +1751,6 @@ fn compile_staged(
             b.family.len(),
             b.effects.run().len(),
         );
-        // each error with whether it is raised inside an action composition and its check index
-        type Errs = Vec<(String, stage::Kind, bool, usize)>;
         let mut at: BTreeMap<(usize, usize, usize, usize), Errs> = BTreeMap::new();
         for (ok, np, nq, nf, ne, k, check_ix) in &b.err_at {
             if b.dead || (*np, *nq, *nf, *ne) != full {
@@ -1774,6 +1772,7 @@ fn compile_staged(
         let mut min_pre = b.pre.len();
         for ((np, nq, nf, ne), mut oks) in at {
             oks.sort_by_key(|(_, _, composed, check_ix)| (*composed, *check_ix));
+            let oks = with_witnesses(&b, oks);
             // for a live family slot, an error inside a loop level (nf > 0) stays inline on
             // the slot rather than splitting into a separate probe slot that would scan the
             // whole domain before earlier members' successors are built and checked
@@ -1809,7 +1808,19 @@ fn compile_staged(
             p.family.truncate(nf);
             // errors raised inside the composition are ordered after pre-composition checks
             p.composed_from = oks.iter().position(|(_, _, composed, _)| *composed);
+            // the cuts name the probe's own checks
+            p.cut = b
+                .cut
+                .iter()
+                .filter_map(|c| {
+                    let ix = oks.iter().position(|o| o.3 == c.ix)?;
+                    Some(stage::Cut { ix, ..c.clone() })
+                })
+                .collect();
+            p.check_ix.clear();
             p.checks = oks.into_iter().map(|(c, k, _, _)| (c, k)).collect();
+            // its checks are all Next's
+            p.stages = stage::CheckStages::default();
             p.mult.clear();
             p.probe = true;
             // keep only the effects evaluated before this error, so later ones do not run
@@ -1824,7 +1835,6 @@ fn compile_staged(
                 p.pre = pre;
                 p.post.splice(0..0, dep);
             }
-            let ac_from = p.checks.len();
             slots.push(Slot {
                 label: format!("{} (error before a later guard)", b.label.join(" ")),
                 cx: p,
@@ -1833,9 +1843,6 @@ fn compile_staged(
                 pruned: None,
                 shown: None,
                 constraint: None,
-                ac_from,
-                fp_from: ac_from,
-                fp_to: ac_from,
             });
         }
         if b.dead {
@@ -1846,7 +1853,6 @@ fn compile_staged(
                 p.checks.clear();
                 p.mult.clear();
                 p.probe = true;
-                let ac_from = p.checks.len();
                 slots.push(Slot {
                     label: format!("{} (effects before a false guard)", p.label.join(" ")),
                     cx: p,
@@ -1855,9 +1861,6 @@ fn compile_staged(
                     pruned: None,
                     shown: None,
                     constraint: None,
-                    ac_from,
-                    fp_from: ac_from,
-                    fp_to: ac_from,
                 });
             }
             continue;
@@ -1869,9 +1872,6 @@ fn compile_staged(
         let mut pruned = None;
         let mut shown = None;
         let mut constraint = None;
-        let mut ac_from = None;
-        let mut fp_from = None;
-        let mut fp_to = None;
         let mut missing = Vec::new();
         // packs the values of the successor's variables `pack` picks into `writes`, naming each
         // variable left unassigned
@@ -1941,19 +1941,40 @@ fn compile_staged(
             // ahead of Incomplete so an unreachable incomplete branch cannot shadow them
             incomplete.push(format!("{label} ({})", missing.join(", ")));
             b.checks.truncate(action_checks);
-            let keep: BTreeSet<usize> = b
+            b.forget_checks_from(action_checks);
+            // a value staged past its encoding that nothing read is no fault TLC meets before
+            // the missing variable, but one a check kept here reads is
+            let mut keep: BTreeSet<usize> = b
                 .cut
                 .iter()
-                .filter(|c| c.kind.overflows())
+                .filter(|c| c.kind.overflows() && c.why == stage::CutWhy::Short)
                 .map(|c| c.ix)
                 .chain(b.err_at.iter().map(|e| e.6))
+                .chain(b.checks.iter().enumerate().filter_map(|(i, (_, k))| {
+                    (k.raises() || *k == stage::Kind::Incomplete || k.early_overflow()).then_some(i)
+                }))
                 .collect();
-            for (i, (c, k)) in b.checks.iter_mut().enumerate() {
-                let stops = k.raises()
-                    || *k == stage::Kind::Incomplete
-                    || k.early_overflow()
-                    || keep.contains(&i);
-                if !stops {
+            loop {
+                let read: Vec<usize> = b
+                    .cut
+                    .iter()
+                    .filter(|c| c.kind.overflows() && !keep.contains(&c.ix))
+                    .filter(|c| {
+                        keep.iter().any(|&i| {
+                            b.checks
+                                .get(i)
+                                .is_some_and(|(ok, _)| emit::reads(&b.stmts, ok.code(), &c.value))
+                        })
+                    })
+                    .map(|c| c.ix)
+                    .collect();
+                if read.is_empty() {
+                    break;
+                }
+                keep.extend(read);
+            }
+            for (i, (c, _)) in b.checks.iter_mut().enumerate() {
+                if !keep.contains(&i) {
                     *c = "true".into();
                 }
             }
@@ -1973,8 +1994,7 @@ fn compile_staged(
                     .map_err(|m| eyre!("{label}: CONSTRAINT: {m}"))?;
             }
             // the ACTION_CONSTRAINT's checks stay apart from Next's, as they run later
-            ac_from = Some(b.checks.len());
-            b.check_floor = b.checks.len();
+            b.enter_stage(stage::CheckStage::ActionConstraint);
             // TLC evaluates the ACTION_CONSTRAINTs in order and stops at the first that is false
             // or fails, so each one's checks hold only where the ones before it do
             let conds = b.conds.len();
@@ -2008,7 +2028,7 @@ fn compile_staged(
             // stage checks on pruned successors before fingerprinting materializes any lazy
             // \cap or \, so a pruned state keeps its lazy sets unevaluated as TLC does
             let prunable = rt_checks
-                || constraint.as_ref().is_some_and(|c| c.holds != "true")
+                || constraint.as_ref().is_some_and(|c| !c.holds.is_true())
                 || b.checks.iter().any(|(_, k)| k.prunes());
             let checks = inv_rt.iter().any(|&rt| !rt) || !live.actions.is_empty();
             if prunable && checks {
@@ -2024,7 +2044,9 @@ fn compile_staged(
                 || constraint
                     .as_ref()
                     .is_some_and(|c: &SlotConstraint| c.checks.iter().any(|(_, k)| k.raises()))
-                || ac_from.is_some_and(|ac| b.checks[ac..].iter().any(|(_, k)| k.raises()));
+                || b.checks[b.stages.past_next(b.checks.len())]
+                    .iter()
+                    .any(|(_, k)| k.raises());
             if pruned.is_some() || raises {
                 let after = pruned.as_ref().map_or(&b.stmts, |p: &Pruned| &p.stmts);
                 shown = Some(stage_shown(&g, &b, after));
@@ -2034,8 +2056,8 @@ fn compile_staged(
             // static constraints, or a CONSTRAINT bound a packed variable crosses, already prune
             // never reaches fingerprinting
             let statically_pruned = !rt_checks
-                && (constraint.as_ref().is_some_and(|c| c.holds == "false")
-                    || b.checks.iter().any(|(c, k)| c == "false" && k.prunes()));
+                && (constraint.as_ref().is_some_and(|c| c.holds.is_false())
+                    || b.checks.iter().any(|(c, k)| c.is_false() && k.prunes()));
             if lazy && !statically_pruned {
                 let lazy_vars: Vec<String> = lay
                     .vars
@@ -2043,24 +2065,26 @@ fn compile_staged(
                     .filter(|(n, _)| b.assigns.get(n).is_some_and(|v| g.has_deferred_set(v)))
                     .map(|(n, _)| n.clone())
                     .collect();
-                let mat_from = b.checks.len();
+                b.enter_stage(stage::CheckStage::Fingerprint);
                 match g
                     .materialize_assigned(&mut b)
                     .map_err(|m| eyre!("{label}: {m}"))?
                 {
                     None => {
-                        fp_from = Some(mat_from);
-                        fp_to = Some(b.checks.len());
-                        if rt_checks && b.checks.len() > mat_from {
+                        let fp = b
+                            .stages
+                            .range(stage::CheckStage::Fingerprint, b.checks.len());
+                        b.enter_stage(stage::CheckStage::Packing);
+                        if rt_checks && !fp.is_empty() {
                             rt_lazy_checked.extend(lazy_vars.iter().cloned());
                         }
                         write_vars(&mut b, &mut writes, &mut missing, &|n, _| {
                             lazy_vars.iter().any(|l| l == n)
                         })?;
-                        // the slot reads only the checks before `fp_to` as pruning, and TLC
-                        // prunes before it fingerprints, so a CONSTRAINT bound inside a value
-                        // that held a lazy set cannot be checked in TLC's order
-                        if b.checks[fp_to.unwrap_or(b.checks.len())..]
+                        // the slot reads no packing check as pruning, and TLC prunes before
+                        // it fingerprints, so a CONSTRAINT bound inside a value that held a
+                        // lazy set cannot be checked in TLC's order
+                        if b.checks[b.stages.range(stage::CheckStage::Packing, b.checks.len())]
                             .iter()
                             .any(|(_, k)| k.prunes())
                         {
@@ -2076,7 +2100,6 @@ fn compile_staged(
                         if rt_checks {
                             rt_lazy_unpacked.extend(lazy_vars);
                         }
-                        fp_from = Some(b.checks.len());
                         let k = stage::overflow(
                             stage::Why::EvalUncertain,
                             "Next",
@@ -2085,17 +2108,16 @@ fn compile_staged(
                             ),
                         );
                         b.checks.push(("false".into(), k));
-                        fp_to = Some(b.checks.len());
+                        b.enter_stage(stage::CheckStage::Packing);
                     }
                     Some(why) => {
                         if rt_checks {
                             rt_lazy_unpacked.extend(lazy_vars);
                         }
-                        fp_from = Some(b.checks.len());
                         failing.push(format!("{label} ({why})"));
                         b.checks
                             .push(("false".into(), stage::Kind::Error(Raise::Core)));
-                        fp_to = Some(b.checks.len());
+                        b.enter_stage(stage::CheckStage::Packing);
                     }
                 }
             }
@@ -2133,20 +2155,14 @@ fn compile_staged(
                 *ck = k.stopping();
             }
         }
-        let ac_from = ac_from.unwrap_or(b.checks.len());
-        let fp_from = fp_from.unwrap_or(b.checks.len());
-        let fp_to = fp_to.unwrap_or(fp_from);
         slots.push(Slot {
             label,
             cx: b,
             writes,
             early_probes,
-            fp_from,
-            fp_to,
             pruned,
             shown,
             constraint,
-            ac_from,
         });
     }
     if !incomplete.is_empty() {
@@ -2272,7 +2288,7 @@ fn compile_staged(
         invariant_effects.push(cx.effects.run()[effects_from..].to_vec());
         each.push(Invariant {
             name: n,
-            holds,
+            holds: holds.into(),
             errors,
             overflows,
         });
@@ -2345,7 +2361,7 @@ fn compile_staged(
     // one that runs them and may fail is refused
     if (!residual.is_empty() || !action_constraints.is_empty())
         && let Some(i) = each.iter().zip(&inv_rt).find_map(|(i, &rt)| {
-            let may_fail = i.holds != "true" || !i.errors.is_empty() || !i.overflows.is_empty();
+            let may_fail = !i.holds.is_true() || !i.errors.is_empty() || !i.overflows.is_empty();
             (rt && may_fail).then_some(i)
         })
     {
@@ -2661,6 +2677,36 @@ fn refuse_spec_constants(
 /// it computes, which need not fit the layout: TLC evaluates the CONSTRAINT on the successor
 /// before the ACTION_CONSTRAINT and needs no encoding for a value it prunes. Its statements join
 /// the branch's; None when the conjuncts hold on every such successor and raise no check
+/// Each error a probe checks, with whether it is raised inside an action composition and its
+/// check index
+type Errs = Vec<(stage::Cond, stage::Kind, bool, usize)>;
+
+/// A probe's errors `oks`, in the order TLC raises them, each after the checks of the values
+/// staged past their encoding that it reads and no error before it does: the probe checks only
+/// its errors, so without them one would read the value the encoding holds in place of TLC's
+fn with_witnesses(b: &Cx, oks: Errs) -> Errs {
+    let mut placed: BTreeSet<usize> = oks.iter().map(|o| o.3).collect();
+    let mut out = Vec::with_capacity(oks.len());
+    for ok in oks {
+        for c in &b.cut {
+            let Some((cond, k)) = b.checks.get(c.ix) else {
+                continue;
+            };
+            if c.kind.overflows()
+                && k.overflows()
+                && !placed.contains(&c.ix)
+                && emit::reads(&b.stmts, ok.0.code(), &c.value)
+            {
+                placed.insert(c.ix);
+                let composed = b.composed_from.is_some_and(|f| f <= c.ix);
+                out.push((cond.clone(), k.stopping(), composed, c.ix));
+            }
+        }
+        out.push(ok);
+    }
+    out
+}
+
 fn stage_constraint<'a>(
     g: &Gen<'a>,
     b: &mut Cx,
@@ -2705,11 +2751,7 @@ fn stage_constraint<'a>(
             Err(m) => return Err(m),
         }
     }
-    let checks: Vec<(String, stage::Kind)> = cx
-        .checks
-        .iter()
-        .map(|(c, k)| (format!("({c})"), *k))
-        .collect();
+    let checks = cx.checks;
     if parts.is_empty() && checks.is_empty() {
         return Ok(None);
     }
@@ -2717,9 +2759,9 @@ fn stage_constraint<'a>(
     Ok(Some(SlotConstraint {
         checks,
         holds: if parts.is_empty() {
-            "true".to_string()
+            stage::Cond::Const(true)
         } else {
-            parts.join(" && ")
+            parts.join(" && ").into()
         },
     }))
 }
@@ -2831,7 +2873,7 @@ fn stage_pruned<'a>(
         let (errors, overflows) = invariant_checks(&cx.checks[first..]);
         each.push(Invariant {
             name: n.clone(),
-            holds,
+            holds: holds.into(),
             errors,
             overflows,
         });
@@ -2853,7 +2895,11 @@ fn stage_pruned<'a>(
         let a = liveness::implied_step(g, &live.step[*k], base, &mut cx, &mut seen).map_err(
             |m| eyre!("PROPERTY {n} on a transition CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: {m}"),
         )?;
-        actions.push(a);
+        let (holds, oks) = a;
+        actions.push((
+            holds.into(),
+            oks.into_iter().map(|(c, k)| (c.into(), k)).collect(),
+        ));
     }
     Ok(Pruned {
         stmts: cx.stmts,

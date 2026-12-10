@@ -290,7 +290,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 );
                 for (i, (code, kind)) in br.checks.iter().enumerate() {
                     if kind.early_overflow()
-                        && code != "true"
+                        && !code.is_true()
                         && !br
                             .err_at
                             .iter()
@@ -304,14 +304,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 Some(br)
             }
             V::B(c) => {
-                self.raise_cuts_read_by(&mut br, &c);
-                // a guard after a runtime effect (e.g. TLCSet) must run in `build` after the
-                // effect, not in `enabled`, which skips `effects.run()`
-                if br.used_prime || !br.effects.run().is_empty() {
-                    br.post.push(c);
-                } else {
-                    br.pre.push(c);
-                }
+                br.push_guard(c);
                 Some(br)
             }
             // a guard read from the arena is TLC's error where it is no Boolean
@@ -387,12 +380,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         env: &Env<'a>,
         e: &'a Ast,
     ) -> R<(Option<V>, BTreeSet<String>)> {
-        let outer = br.primed_seen.replace(BTreeSet::new());
-        let r = self.ev_branch(br, env, e);
-        let seen = std::mem::replace(&mut br.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut br.primed_seen {
-            o.extend(seen.iter().cloned());
-        }
+        let (r, seen) = br.watching_primed(|br| self.ev_branch(br, env, e));
         Ok((r?, seen))
     }
 
@@ -447,7 +435,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         );
         for i in mark.0..br.checks.len() {
             let (code, kind) = br.checks[i].clone();
-            if kind.overflows() && code != "true" {
+            if kind.overflows() && !code.is_true() {
                 if !br
                     .err_at
                     .iter()
@@ -1804,9 +1792,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Err(m) => {
                 let raised = b.checks[..n]
                     .iter()
-                    .any(|(ok, k)| k.raises() && ok == "false");
+                    .any(|(ok, k)| k.raises() && ok.is_false());
                 b.checks.truncate(n);
                 b.err_at.truncate(ne);
+                b.forget_checks_from(n);
                 if !raised {
                     // an error that is no TLA+ one is a gap in the staging
                     let Some(e) = crate::cv::eval_message(&m) else {
@@ -2139,7 +2128,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             {
                 return Ok(None);
             }
-            if b.stmts[base.stmts.len()..].iter().any(|s| !s.reusable) {
+            if b.stmts[base.stmts.len()..].iter().any(|s| !s.reusable()) {
                 return Ok(None);
             }
             let b_full = (
@@ -2165,10 +2154,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         merged.memo_clear();
         merged.cache.clear();
         let mut seen_temps: HashSet<crate::stage::temp::Temp> =
-            merged.stmts.iter().map(|s| s.name).collect();
+            merged.stmts.iter().map(|s| s.name()).collect();
         for b in &live {
             for s in &b.stmts[base.stmts.len()..] {
-                if seen_temps.insert(s.name) {
+                if seen_temps.insert(s.name()) {
                     merged.stmts.push(s.clone());
                 }
             }
@@ -2211,7 +2200,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             && g != "true"
         {
             let g_tmp = self.t(&mut merged, "bool", g);
-            merged.post.push(g_tmp);
+            merged.push_guard_at(crate::stage::GuardAt::Build, g_tmp);
         }
 
         let full_after = (
@@ -2223,11 +2212,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         for (i, b) in live.iter().enumerate() {
             for (idx, (c, kind)) in b.checks.iter().enumerate() {
                 let is_new = idx >= base.checks.len() || b.checks[idx] != base.checks[idx];
-                if !is_new || c == "true" {
+                if !is_new || c.is_true() {
                     continue;
                 }
                 let guarded = self.t(&mut merged, "bool", format!("({arm} != {i}i64) || ({c})"));
                 let check_ix = merged.checks.len();
+                let guarded = crate::stage::Cond::from(guarded);
                 merged.checks.push((guarded.clone(), *kind));
                 if kind.raises() {
                     merged.err_at.push((

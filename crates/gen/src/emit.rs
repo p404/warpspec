@@ -7,36 +7,43 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{Kind, Raise, SparseHelpers, Stmt, TlcOrder, V};
+use crate::stage::{CheckStage, Kind, Raise, SparseHelpers, StageExpr, Stmt, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
-/// The statements of `stmts` that `roots` depend on, in order: those whose temps the roots
-/// read, and those the read statements' own expressions read, by the temps staged into them
-pub fn needed(stmts: &[Stmt], roots: &[&str]) -> Vec<Stmt> {
+/// The indices in `stmts` of the statements `roots` depend on, in order: those whose temps
+/// the roots read, and those the read statements' own expressions read
+fn needed_ix(stmts: &[Stmt], roots: impl IntoIterator<Item = Temp>) -> Vec<usize> {
     let mut def: HashMap<Temp, usize> = HashMap::new();
     for (i, s) in stmts.iter().enumerate() {
-        def.entry(s.name).or_insert(i);
+        def.entry(s.name()).or_insert(i);
     }
     let mut want: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<Temp> = roots
-        .iter()
-        .flat_map(|r| temp::refs(r).map(|(_, t)| t))
-        .collect();
+    let mut stack: Vec<Temp> = roots.into_iter().collect();
     while let Some(t) = stack.pop() {
         if let Some(&i) = def.get(&t)
             && want.insert(i)
         {
-            stack.extend(temp::refs(&stmts[i].expr).map(|(_, t)| t));
+            stack.extend(stmts[i].deps().iter().copied());
         }
     }
     let mut idx: Vec<usize> = want.into_iter().collect();
     idx.sort();
-    idx.into_iter().map(|i| stmts[i].clone()).collect()
+    idx
+}
+
+/// The statements of `stmts` that `roots` depend on, in order: those whose temps the roots
+/// read, and those the read statements' own expressions read, by the temps staged into them
+pub fn needed(stmts: &[Stmt], roots: &[&str]) -> Vec<Stmt> {
+    let roots = roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t));
+    needed_ix(stmts, roots)
+        .into_iter()
+        .map(|i| stmts[i].clone())
+        .collect()
 }
 
 /// The lets one scope of `enabled` holds before the next slot opens a new one
@@ -54,29 +61,30 @@ pub struct Block {
     ren: HashMap<Temp, Temp>,
     defined: HashSet<Temp>,
     /// each `(type, value)` written, and its temp
-    values: HashMap<(String, String), Temp>,
+    values: HashMap<(Rc<str>, StageExpr), Temp>,
 }
 
 impl Block {
     /// `stmt` with the dropped temps it reads renamed, or None where it is not written
     pub fn push(&mut self, stmt: &Stmt) -> Option<String> {
-        if !self.defined.insert(stmt.name) {
+        let name = stmt.name();
+        if !self.defined.insert(name) {
             return None;
         }
-        let expr = self.rename(&stmt.expr);
+        let expr = stmt.expr().renamed(|t| self.ren.get(&t).copied());
         // runtime effects and local loops are marked non-reusable when staged (`Stmt::impure`)
-        if !stmt.reusable {
-            return Some(format!("let {}: {} = {};", stmt.name, stmt.ty, expr));
+        if !stmt.reusable() {
+            return Some(format!("let {name}: {} = {expr};", stmt.ty()));
         }
-        let key = (stmt.ty.clone(), expr);
+        let key = (Rc::from(stmt.ty()), expr);
         match self.values.get(&key) {
             Some(&t) => {
-                self.ren.insert(stmt.name, t);
+                self.ren.insert(name, t);
                 None
             }
             None => {
-                let rendered = format!("let {}: {} = {};", stmt.name, key.0, key.1);
-                self.values.insert(key, stmt.name);
+                let rendered = format!("let {name}: {} = {};", key.0, key.1);
+                self.values.insert(key, name);
                 Some(rendered)
             }
         }
@@ -96,7 +104,11 @@ pub fn reads(stmts: &[Stmt], root: &str, t: &str) -> bool {
     let Some(t) = Temp::of(t) else {
         return false;
     };
-    temp::refs(root).any(|(_, r)| r == t) || needed(stmts, &[root]).iter().any(|s| s.name == t)
+    let roots: Vec<Temp> = temp::refs(root).map(|(_, r)| r).collect();
+    roots.contains(&t)
+        || needed_ix(stmts, roots)
+            .into_iter()
+            .any(|i| stmts[i].name() == t)
 }
 
 fn conj(xs: &[String]) -> String {
@@ -137,36 +149,160 @@ fn fault_code(kind: Kind) -> &'static str {
 /// counted
 fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
     match k.stopping() {
-        Kind::Error(_) if sl.cx.composed_from.is_some_and(|c| c <= i) && i < sl.ac_from => {
+        Kind::Error(_)
+            if sl.cx.composed_from.is_some_and(|c| c <= i)
+                && sl.cx.stages.of(i) == CheckStage::Next =>
+        {
             crate::stage::COMPOSED_SITE
         }
         // TLC counts the successor before it checks the ACTION_CONSTRAINTs and fingerprints it
-        k if i >= sl.ac_from => crate::stage::generated_site_of(k),
+        k if sl.cx.stages.of(i) != CheckStage::Next => crate::stage::generated_site_of(k),
         k => crate::stage::site_of(k),
     }
 }
+
+/// The checks of the values a slot staged past their encoding (its overflow cuts, see
+/// `stage::Cut`) that no other rule places, each with the temps holding such a value, so
+/// `slot_body` can run each right before the first check or pruning that reads one
+struct Lossy<'s> {
+    stmts: &'s [Stmt],
+    left: BTreeMap<usize, Vec<Temp>>,
+    taken: Vec<usize>,
+}
+
+impl<'s> Lossy<'s> {
+    /// The overflow cuts of slot `sl` whose checks `free` says no other rule places
+    fn of(sl: &'s Slot, free: &dyn Fn(usize) -> bool) -> Self {
+        let mut left: BTreeMap<usize, Vec<Temp>> = BTreeMap::new();
+        for c in &sl.cx.cut {
+            let overflows = sl.cx.checks.get(c.ix).is_some_and(|(_, k)| k.overflows());
+            if !c.kind.overflows() || !overflows || !free(c.ix) {
+                continue;
+            }
+            if let Some(t) = Temp::of(&c.value) {
+                let ts = left.entry(c.ix).or_default();
+                if !ts.contains(&t) {
+                    ts.push(t);
+                }
+            }
+        }
+        Self {
+            stmts: &sl.cx.stmts,
+            left,
+            taken: Vec::new(),
+        }
+    }
+
+    /// Every temp `roots` read, directly or through the statements that define them; none
+    /// once no check is left to place
+    fn reach(&self, roots: &[&str]) -> HashSet<Temp> {
+        if self.left.is_empty() {
+            return HashSet::new();
+        }
+        reached(
+            self.stmts,
+            roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t)),
+        )
+    }
+
+    /// The temps the checks TLC makes on slot `sl`'s pruned successor, and the trace that
+    /// prints that successor, read
+    fn pruned_reach(&self, sl: &Slot) -> HashSet<Temp> {
+        let mut out = HashSet::new();
+        if self.left.is_empty() {
+            return out;
+        }
+        if let Some(p) = &sl.pruned {
+            let mut roots: Vec<&str> = Vec::new();
+            for i in &p.invs {
+                roots.push(i.holds.code());
+                roots.extend(i.errors.iter().map(String::as_str));
+                roots.extend(i.overflows.iter().map(String::as_str));
+            }
+            for (h, oks) in &p.actions {
+                roots.push(h.code());
+                roots.extend(oks.iter().map(|(c, _)| c.code()));
+            }
+            let refs = roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t));
+            out.extend(reached(&p.stmts, refs));
+        }
+        out.extend(self.shown_reach(sl));
+        out
+    }
+
+    /// The temps the trace that prints slot `sl`'s successor, unpacked, reads: TLC prints it
+    /// where a constraint prunes it with a check that fails or raises an error on it
+    fn shown_reach(&self, sl: &Slot) -> HashSet<Temp> {
+        let Some(sh) = sl.shown.as_ref().filter(|_| !self.left.is_empty()) else {
+            return HashSet::new();
+        };
+        let mut temps = Vec::new();
+        for v in sh.vars.values().flatten() {
+            crate::stage::v_temps(v, &mut temps);
+        }
+        reached(&sh.stmts, temps)
+    }
+
+    /// Takes the checks with an index in `range` that hold a value `reads` holds, in order
+    fn take(&mut self, range: std::ops::Range<usize>, reads: &HashSet<Temp>) -> Vec<usize> {
+        if reads.is_empty() {
+            return Vec::new();
+        }
+        let hit: Vec<usize> = self
+            .left
+            .range(range)
+            .filter(|(_, ts)| ts.iter().any(|t| reads.contains(t)))
+            .map(|(&i, _)| i)
+            .collect();
+        for i in &hit {
+            self.left.remove(i);
+        }
+        self.taken.extend(hit.iter().copied());
+        hit
+    }
+
+    /// The checks taken so far
+    fn taken(&self) -> impl Iterator<Item = usize> + '_ {
+        self.taken.iter().copied()
+    }
+}
+
+/// Every temp `roots` read, directly or through the statements of `stmts` that define them
+fn reached(stmts: &[Stmt], roots: impl IntoIterator<Item = Temp>) -> HashSet<Temp> {
+    let roots: Vec<Temp> = roots.into_iter().collect();
+    let mut out: HashSet<Temp> = roots.iter().copied().collect();
+    out.extend(needed_ix(stmts, roots).into_iter().map(|i| stmts[i].name()));
+    out
+}
+
+/// Where a check that stops the run runs: Next before building the successor, state
+/// CONSTRAINT on the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`;
+/// fingerprinting's checks are Next's, as TLC fingerprints a successor again rebuilding a
+/// trace, where it evaluates neither constraint
+#[derive(Clone, Copy)]
+enum FaultStage {
+    Next,
+    Constraint,
+    ActionConstraint,
+}
+
+/// A check that stops the run where it fails: its condition, kind, the site it leaves in
+/// `t[0]`, and where it runs
+type Stop = (String, Kind, u64, FaultStage);
 
 /// The body of one slot's builder, a labeled block yielding what `body` says; `t` starts as a
 /// copy of `s`
 fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let sl = &m.slots[k];
     // Next's checks, then the ACTION_CONSTRAINT's, which TLC evaluates only on a successor the
-    // CONSTRAINT keeps, then fingerprinting's (`fp_from..fp_to`), which TLC evaluates only on
-    // one both keep, then packing checks (`fp_to..`)
+    // CONSTRAINT keeps, then fingerprinting's, which TLC evaluates only on one both keep, then
+    // packing checks
     let n_checks = sl.cx.checks.len();
-    let ac_from = sl.ac_from.min(n_checks);
-    let fp_from = sl.fp_from.clamp(ac_from, n_checks);
-    let fp_to = sl.fp_to.clamp(fp_from, n_checks);
-    // a value an Append cut short is one warpspec cannot hold, so an error that reading it
-    // raises is the cut's, not one TLC would meet
-    let cut_at: BTreeSet<usize> = sl
-        .cx
-        .cut
-        .iter()
-        .filter(|c| c.kind.overflows())
-        .map(|c| c.ix)
-        .filter(|&i| sl.cx.checks.get(i).is_some_and(|(_, k)| k.overflows()))
-        .collect();
+    let next = sl.cx.stages.range(CheckStage::Next, n_checks);
+    let action = sl.cx.stages.range(CheckStage::ActionConstraint, n_checks);
+    let fp = sl.cx.stages.range(CheckStage::Fingerprint, n_checks);
+    // the checks a pruning of Next or the ACTION_CONSTRAINT can read the values of
+    let to_action = 0..action.end;
     let err_at_ix: BTreeSet<usize> = sl
         .cx
         .err_at
@@ -179,42 +315,68 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
                 .is_some_and(|(_, k)| k.overflows() || *k == Kind::Truncated)
         })
         .collect();
-    // each error check, each successor left incomplete, each check of a value cut short, and
-    // each early-stop overflow, in the order the conjunction evaluates them, so the first that
+    // each error check, each successor left incomplete, each check a guard raised, and each
+    // early-stop overflow, in the order the conjunction evaluates them, so the first that
     // fails names both the fault and the site, and a later error or pruning cannot precede a
     // value warpspec could not represent
     let stops_at = |i: usize| {
         let k = sl.cx.checks[i].1;
-        k.raises()
-            || k == Kind::Incomplete
-            || k.early_overflow()
-            || cut_at.contains(&i)
-            || err_at_ix.contains(&i)
+        k.raises() || k == Kind::Incomplete || k.early_overflow() || err_at_ix.contains(&i)
     };
     let early_ix: BTreeSet<usize> = sl
         .early_probes
         .iter()
         .flat_map(|ep| ep.checks.iter().map(|(_, _, ix)| *ix))
         .collect();
-    let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind, u64)> {
+    // a check of Next, fingerprinting's among them, or of the ACTION_CONSTRAINT, by its index
+    let stop_of = |i: usize| -> Stop {
+        let (c, k) = &sl.cx.checks[i];
+        let stage = match sl.cx.stages.of(i) {
+            CheckStage::ActionConstraint => FaultStage::ActionConstraint,
+            CheckStage::Next | CheckStage::Fingerprint | CheckStage::Packing => FaultStage::Next,
+        };
+        (format!("({c})"), *k, check_site(sl, i, *k), stage)
+    };
+    let pick_stops = |range: std::ops::Range<usize>| -> Vec<usize> {
         range
             .filter(|&i| stops_at(i) && !early_ix.contains(&i))
-            .map(|i| {
-                let (c, k) = &sl.cx.checks[i];
-                (format!("({c})"), *k, check_site(sl, i, *k))
-            })
             .collect()
     };
-    let stops_next = pick_stops(0..ac_from);
-    let stops_action = pick_stops(ac_from..fp_from);
+    // a value staged past its encoding holds another value, so each check that says so stops
+    // the run right before the first check or pruning that reads the value, including the
+    // checks TLC makes on a pruned successor and the trace that prints it; one only the
+    // packing reads is checked with the rest of the packing
+    let mut lossy = Lossy::of(sl, &|i| {
+        !stops_at(i) && !early_ix.contains(&i) && !fp.contains(&i)
+    });
+    let pruned_roots: HashSet<Temp> = lossy.pruned_reach(sl);
+    let shown_roots: HashSet<Temp> = lossy.shown_reach(sl);
+    // TLC evaluates the guards and errors of Next in order, so a value a check reads is
+    // checked right before it; with `shown`, an error the check raises ends the trace at the
+    // successor, which prints the values `shown` holds
+    let in_order = |lossy: &mut Lossy,
+                    from: std::ops::Range<usize>,
+                    stops: Vec<usize>,
+                    shown: Option<&HashSet<Temp>>| {
+        let mut out = Vec::new();
+        for i in stops {
+            let mut reads = lossy.reach(&[&stop_of(i).0]);
+            if let Some(shown) = shown.filter(|_| sl.cx.checks[i].1.raises()) {
+                reads.extend(shown.iter().copied());
+            }
+            out.extend(lossy.take(from.clone(), &reads).into_iter().map(stop_of));
+            out.push(stop_of(i));
+        }
+        out
+    };
+    // an error Next raises ends the trace at the state it was built from
+    let mut stops_next = in_order(&mut lossy, next.clone(), pick_stops(next.clone()), None);
     // fingerprint checks include overflow stops (such as an unevaluated lazy set under a VIEW)
     // so they run after every constraint, including runtime `constraint_status(t)`
-    let stops_fp: Vec<(String, Kind, u64)> = (fp_from..fp_to)
+    let stops_fp: Vec<Stop> = fp
+        .clone()
         .filter(|&i| sl.cx.checks[i].1.raises() || sl.cx.checks[i].1.overflows())
-        .map(|i| {
-            let (c, k) = &sl.cx.checks[i];
-            (format!("({c})"), *k, check_site(sl, i, *k))
-        })
+        .map(stop_of)
         .collect();
     let pick_prunes = |range: std::ops::Range<usize>| -> Vec<String> {
         range
@@ -222,31 +384,100 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             .map(|i| format!("({})", sl.cx.checks[i].0))
             .collect()
     };
-    let cons = pick_prunes(0..ac_from);
-    let action_cons = pick_prunes(ac_from..fp_from);
-    let fp_cons = pick_prunes(fp_from..fp_to);
+    let cons = pick_prunes(next.clone());
+    let action_cons = pick_prunes(action.clone());
+    let fp_cons = pick_prunes(fp.clone());
+    // the values a pruning reads, on the first that may prune those the checks on the pruned
+    // successor read, and where it may raise an error, which ends the trace at the successor,
+    // those the trace prints
+    let mut pruning_pending = true;
+    let mut before_prune = |lossy: &mut Lossy,
+                            from: std::ops::Range<usize>,
+                            roots: &[&str],
+                            prunes: bool,
+                            raises: bool| {
+        let mut reads = lossy.reach(roots);
+        if prunes && std::mem::take(&mut pruning_pending) {
+            reads.extend(pruned_roots.iter().copied());
+        }
+        if raises {
+            reads.extend(shown_roots.iter().copied());
+        }
+        lossy.take(from, &reads)
+    };
+    let cons_refs: Vec<&str> = cons.iter().map(String::as_str).collect();
+    let pre_cons = before_prune(
+        &mut lossy,
+        next.clone(),
+        &cons_refs,
+        !cons.is_empty(),
+        false,
+    );
+    stops_next.extend(pre_cons.into_iter().map(stop_of));
+    let pre_constraint: Vec<Stop> = match &sl.constraint {
+        Some(c) => {
+            let mut roots: Vec<&str> = c.checks.iter().map(|(s, _)| s.code()).collect();
+            roots.push(c.holds.code());
+            let raises = c.checks.iter().any(|(_, k)| k.raises());
+            before_prune(&mut lossy, next.clone(), &roots, !c.holds.is_true(), raises)
+                .into_iter()
+                .map(stop_of)
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let mut stops_action = in_order(
+        &mut lossy,
+        to_action.clone(),
+        pick_stops(action),
+        Some(&shown_roots),
+    );
+    let action_refs: Vec<&str> = action_cons.iter().map(String::as_str).collect();
+    let pre_action = before_prune(
+        &mut lossy,
+        to_action.clone(),
+        &action_refs,
+        !action_cons.is_empty(),
+        false,
+    );
+    stops_action.extend(pre_action.into_iter().map(stop_of));
+    // a runtime CONSTRAINT reads the packed successor before fingerprinting does, so the
+    // encoding checks all run before it, with the packing
+    let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
+    let pre_fp: Vec<usize> = if rt_constraint {
+        Vec::new()
+    } else {
+        let fp_refs: Vec<&str> = fp_cons.iter().map(String::as_str).collect();
+        let raises = fp.clone().any(|i| sl.cx.checks[i].1.raises());
+        before_prune(&mut lossy, to_action, &fp_refs, !fp_cons.is_empty(), raises)
+    };
+    let stops_fp: Vec<Stop> = pre_fp.into_iter().map(stop_of).chain(stops_fp).collect();
+    let placed: BTreeSet<usize> = lossy.taken().collect();
     // any other encoding check only fails to pack a successor, which a pruned one never needs
-    let ovf: Vec<(String, Kind, u64)> = sl
+    let ovf: Vec<Stop> = sl
         .cx
         .checks
         .iter()
         .enumerate()
-        .filter(|&(i, (_, k))| k.overflows() && !stops_at(i) && !(fp_from..fp_to).contains(&i))
-        .map(|(i, (c, k))| (format!("({c})"), *k, check_site(sl, i, *k)))
+        .filter(|&(i, (_, k))| {
+            k.overflows() && !stops_at(i) && !placed.contains(&i) && !fp.contains(&i)
+        })
+        .map(|(i, _)| stop_of(i))
         .collect();
     let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
     let mut roots: Vec<&str> = Vec::new();
     roots.extend(post.iter().map(|s| s.as_str()));
-    roots.extend(stops_next.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(stops_next.iter().map(|(s, _, _, _)| s.as_str()));
     roots.extend(cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_action.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(stops_action.iter().map(|(s, _, _, _)| s.as_str()));
     roots.extend(action_cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_fp.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(stops_fp.iter().map(|(s, _, _, _)| s.as_str()));
     roots.extend(fp_cons.iter().map(|s| s.as_str()));
-    roots.extend(ovf.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(ovf.iter().map(|(s, _, _, _)| s.as_str()));
+    roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
-        roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
-        roots.push(&c.holds);
+        roots.extend(c.checks.iter().map(|(s, _)| s.code()));
+        roots.push(c.holds.code());
     }
     roots.extend(sl.writes.iter().map(|w| w.3.as_str()));
     // the result is (branch count << 2) | outcome; the count is how many times TLC
@@ -277,7 +508,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     roots.extend(fam.iter().map(|s| s.as_str()));
     for ep in &sl.early_probes {
         roots.extend(ep.guards.iter().map(|s| s.as_str()));
-        roots.extend(ep.checks.iter().map(|(c, _, _)| c.as_str()));
+        roots.extend(ep.checks.iter().map(|(c, _, _)| c.code()));
     }
     let fault = body == Body::Fault;
     // what a block that builds no successor and stops no run yields
@@ -394,24 +625,14 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // hot path tells errors TLC raises apart only by their site, 0, COMPOSED_SITE or
     // GENERATED_SITE, so a run of them with one site is one branch, and each encoding check is
     // one of its own
-    // `stage`: where the checks run: Next before building the successor, state CONSTRAINT on
-    // the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`; fingerprinting's
-    // checks are Next's, as TLC fingerprints a successor again rebuilding a trace, where it
-    // evaluates neither constraint
-    #[derive(Clone, Copy)]
-    enum FaultStage {
-        Next,
-        Constraint,
-        ActionConstraint,
-    }
-    let stop = |o: &mut String, xs: &[(String, Kind, u64)], stage: FaultStage| {
+    let stop = |o: &mut String, xs: &[Stop]| {
         if fault {
-            let flag = match stage {
-                FaultStage::Next => "",
-                FaultStage::Constraint => " | FAULT_CONSTRAINT",
-                FaultStage::ActionConstraint => " | FAULT_ACTION_CONSTRAINT",
-            };
-            for (c, k, _) in xs {
+            for (c, k, _, stage) in xs {
+                let flag = match stage {
+                    FaultStage::Next => "",
+                    FaultStage::Constraint => " | FAULT_CONSTRAINT",
+                    FaultStage::ActionConstraint => " | FAULT_ACTION_CONSTRAINT",
+                };
                 writeln!(
                     o,
                     "{ind}    if !{c} {{ break 'b {}{flag}; }}",
@@ -422,12 +643,13 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             return;
         }
         let raised = |k: Kind| k.stopping().raises();
-        for run in xs.chunk_by(|(_, a, sa), (_, b, sb)| sa == sb && raised(*a) && raised(*b)) {
+        for run in xs.chunk_by(|(_, a, sa, _), (_, b, sb, _)| sa == sb && raised(*a) && raised(*b))
+        {
             let site = run[0].2;
             let c = if raised(run[0].1) {
                 format!(
                     "({})",
-                    conj(&run.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>())
+                    conj(&run.iter().map(|(c, _, _, _)| c.clone()).collect::<Vec<_>>())
                 )
             } else {
                 run[0].0.clone()
@@ -451,30 +673,34 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
         }
     };
-    let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
-    stop(&mut o, &stops_next, FaultStage::Next);
+    stop(&mut o, &stops_next);
     prune(&mut o, &cons);
+    // a value Next staged past its encoding that the CONSTRAINT reads
+    stop(&mut o, &pre_constraint);
     if let Some(c) = &sl.constraint {
         // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
         // names it
         let checks: Vec<_> = c
             .checks
             .iter()
-            .map(|(c, k)| (c.clone(), *k, crate::stage::generated_site_of(k.stopping())))
+            .map(|(c, k)| {
+                let site = crate::stage::generated_site_of(k.stopping());
+                (format!("({c})"), *k, site, FaultStage::Constraint)
+            })
             .collect();
-        stop(&mut o, &checks, FaultStage::Constraint);
-        if c.holds != "true" {
+        stop(&mut o, &checks);
+        if !c.holds.is_true() {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
     }
-    stop(&mut o, &stops_action, FaultStage::ActionConstraint);
+    stop(&mut o, &stops_action);
     prune(&mut o, &action_cons);
     if !rt_constraint {
-        stop(&mut o, &stops_fp, FaultStage::Next);
+        stop(&mut o, &stops_fp);
         prune(&mut o, &fp_cons);
     }
     if fault {
-        stop(&mut o, &ovf, FaultStage::Next);
+        stop(&mut o, &ovf);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
         // encoding check that passed lets them; deferred fingerprint checks run only after the
         // runtime CONSTRAINT keeps the successor
@@ -492,19 +718,19 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
                 "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_CONSTRAINT; }}"
             )
             .unwrap();
-            stop(&mut o, &stops_fp, FaultStage::Next);
+            stop(&mut o, &stops_fp);
             prune(&mut o, &fp_cons);
         }
         // an error the VIEW raises is told apart from an overflow only by the run that stops
         // on it, so it stays an overflow, as does a CONSTRAINT check that holds again here
-        if rt_constraint || m.view.as_ref().is_some_and(|v| v.ok != "true") {
+        if rt_constraint || m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
             write!(o, "{ind}    FAULT_OVERFLOW\n{ind}}}").unwrap();
         } else {
             write!(o, "{ind}    0\n{ind}}}").unwrap();
         }
         return o;
     }
-    stop(&mut o, &ovf, FaultStage::Next);
+    stop(&mut o, &ovf);
     for (w, off, width, raw) in &sl.writes {
         let mask = crate::stage::mask(*width) << off;
         writeln!(
@@ -530,13 +756,13 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         )
         .unwrap();
         // TLC fingerprints a successor only after the runtime CONSTRAINT keeps it
-        stop(&mut o, &stops_fp, FaultStage::Next);
+        stop(&mut o, &stops_fp);
         prune(&mut o, &fp_cons);
     }
     // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
     // the view's checks name no site
     let shift = warpspec_abi::COUNT_SHIFT;
-    if m.view.as_ref().is_some_and(|v| v.ok != "true") {
+    if m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
         writeln!(
             o,
             "{ind}    if !view_ok(t) {{ t[0] = NO_SITE; break 'b ({kc} << {shift}) | OVERFLOW; }}"
@@ -563,13 +789,13 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
         .collect();
     let mut roots: Vec<String> = trunc.clone();
     for i in &p.invs {
-        roots.push(i.holds.clone());
+        roots.push(i.holds.to_string());
         roots.extend(i.errors.iter().cloned());
         roots.extend(i.overflows.iter().cloned());
     }
     for (h, oks) in &p.actions {
-        roots.push(h.clone());
-        roots.extend(oks.iter().map(|(c, _)| c.clone()));
+        roots.push(h.to_string());
+        roots.extend(oks.iter().map(|(c, _)| c.to_string()));
     }
     let roots: Vec<&str> = roots.iter().map(|s| s.as_str()).collect();
     let mut o = String::new();
@@ -612,7 +838,7 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
             )
             .unwrap();
         }
-        if inv.holds != "true" {
+        if !inv.holds.is_true() {
             writeln!(o, "    if !({}) {{\n        return {i};\n    }}", inv.holds).unwrap();
         }
     }
@@ -633,7 +859,7 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
             )
             .unwrap();
         }
-        if h != "true" {
+        if !h.is_true() {
             writeln!(
                 o,
                 "    if !({h}) {{\n        return PRUNED_PROPERTY | {a};\n    }}"
@@ -1231,10 +1457,10 @@ pub trait Sink {
     }
 
     if let Some(v) = &m.view
-        && v.ok != "true"
+        && !v.ok.is_true()
     {
         writeln!(o, "/// Whether evaluating the cfg's VIEW on `s` raises no error TLC reports and gives a value its\n/// encoding holds\n#[inline(always)]\nfn view_ok(s: &State) -> bool {{").unwrap();
-        for st in needed(&v.stmts, &[v.ok.as_str()]) {
+        for st in needed(&v.stmts, &[v.ok.code()]) {
             writeln!(o, "    {st}").unwrap();
         }
         writeln!(o, "    {}\n}}\n", v.ok).unwrap();
@@ -1307,7 +1533,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 "#,
     );
     fn roots_of(i: &crate::Invariant) -> Vec<&str> {
-        let mut roots: Vec<&str> = vec![&i.holds];
+        let mut roots: Vec<&str> = vec![i.holds.code()];
         roots.extend(i.errors.iter().map(|c| c.as_str()));
         roots.extend(i.overflows.iter().map(|c| c.as_str()));
         roots
@@ -1327,7 +1553,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
             let mut roots = roots_of(i);
             roots.extend(r.invariants[k].iter().map(String::as_str));
             for s in needed(&inv.stmts, &roots) {
-                if emitted.insert(s.name) {
+                if emitted.insert(s.name()) {
                     writeln!(o, "    {s}").unwrap();
                 }
             }
@@ -1349,7 +1575,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
             )
             .unwrap();
         }
-        if i.holds != "true" {
+        if !i.holds.is_true() {
             writeln!(o, "    if !({}) {{\n        return {k};\n    }}", i.holds).unwrap();
         }
     }
@@ -1389,7 +1615,7 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
                 )
                 .unwrap();
             }
-            if i.holds != "true" {
+            if !i.holds.is_true() {
                 writeln!(
                     body,
                     "        if !({}) {{\n            return {k1};\n        }}",
@@ -1426,7 +1652,7 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
                 )
                 .unwrap();
             }
-            if i.holds != "true" {
+            if !i.holds.is_true() {
                 writeln!(
                     body,
                     "        if !({}) {{\n            return {k};\n        }}",
@@ -3537,8 +3763,8 @@ fn fmix_hi(mut x: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{Block, needed, reads};
-    use crate::stage::Stmt;
     use crate::stage::temp::{Temp, spell};
+    use crate::stage::{StageExpr, Stmt};
     use crate::text;
 
     #[test]
@@ -3547,12 +3773,13 @@ mod tests {
         // a spec string that spells the names of dropped temps
         let lit = text::str_lit("v1 v3");
         let mut block = Block::default();
-        let a = Stmt::pure(t[0], "i64".into(), "s[0] as i64".into());
-        let b = Stmt::pure(t[1], "i64".into(), "s[0] as i64".into());
-        let c = Stmt::pure(t[2], "i64".into(), format!("{}.wrapping_add(1)", t[1]));
-        let d = Stmt::impure(t[3], "u64".into(), "rt::pr_begin(true, 1u64)".into());
-        let e = Stmt::impure(t[4], "u64".into(), "rt::pr_begin(true, 1u64)".into());
-        let f = Stmt::impure(t[5], "u64".into(), format!("rt::put({lit}, {})", t[2]));
+        let raw = |c: String| StageExpr::raw(c);
+        let a = Stmt::pure(t[0], "i64", raw("s[0] as i64".into()));
+        let b = Stmt::pure(t[1], "i64", raw("s[0] as i64".into()));
+        let c = Stmt::pure(t[2], "i64", raw(format!("{}.wrapping_add(1)", t[1])));
+        let d = Stmt::impure(t[3], "u64", raw("rt::pr_begin(true, 1u64)".into()));
+        let e = Stmt::impure(t[4], "u64", raw("rt::pr_begin(true, 1u64)".into()));
+        let f = Stmt::impure(t[5], "u64", raw(format!("rt::put({lit}, {})", t[2])));
         let pushed = |b: &mut Block, s: &Stmt| b.push(s).map(|x| spell(&x));
 
         assert_eq!(
@@ -3584,11 +3811,11 @@ mod tests {
 
         let stmts = vec![a, b, c, d, e, f];
         let keep = needed(&stmts, &[&t[2].to_string()]);
-        let names: Vec<Temp> = keep.iter().map(|s| s.name).collect();
+        let names: Vec<Temp> = keep.iter().map(|s| s.name()).collect();
         assert_eq!(names, [t[1], t[2]]);
         // the literal in v5 reads neither v1 nor v3
         let keep = needed(&stmts, &[&t[5].to_string()]);
-        let names: Vec<Temp> = keep.iter().map(|s| s.name).collect();
+        let names: Vec<Temp> = keep.iter().map(|s| s.name()).collect();
         assert_eq!(names, [t[1], t[2], t[5]]);
         assert!(reads(&stmts, &t[2].to_string(), &t[1].to_string()));
         assert!(!reads(&stmts, &t[2].to_string(), &t[0].to_string()));

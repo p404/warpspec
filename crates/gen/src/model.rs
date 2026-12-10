@@ -31,7 +31,7 @@ pub struct EarlyProbe {
     /// Guards evaluated before this error (from `pre[..np]` and `post[..nq]`)
     pub guards: Vec<String>,
     /// Checks `(cond, kind, check_ix)` that stop the run at this point
-    pub checks: Vec<(String, stage::Kind, usize)>,
+    pub checks: Vec<(stage::Cond, stage::Kind, usize)>,
 }
 
 /// One unrolled action instance
@@ -52,14 +52,6 @@ pub struct Slot {
     /// The CONSTRAINT conjuncts not compiled into bounds, staged over the successor's values
     /// before they are packed; None where they hold on every successor the slot builds
     pub constraint: Option<SlotConstraint>,
-    /// Where the ACTION_CONSTRAINT's checks start in `cx.checks`: TLC evaluates it only on a
-    /// successor the CONSTRAINT keeps, so its errors come after the CONSTRAINT's pruning
-    pub ac_from: usize,
-    /// Where the checks of fingerprinting the successor start and end in `cx.checks`, at or
-    /// after `ac_from`: TLC evaluates a lazy `\cap` or `\` a successor holds only when it
-    /// fingerprints a successor both constraints keep, so their errors come after all pruning
-    pub fp_from: usize,
-    pub fp_to: usize,
 }
 
 /// What one bound did to the type it bounds
@@ -79,9 +71,9 @@ pub(crate) enum Applied {
 pub struct SlotConstraint {
     /// The checks evaluating the constraint raised, in order, each of which stops the run when
     /// it fails, as TLC's error would, with the kind of error it raises
-    pub checks: Vec<(String, stage::Kind)>,
+    pub checks: Vec<(stage::Cond, stage::Kind)>,
     /// The constraint itself
-    pub holds: String,
+    pub holds: stage::Cond,
 }
 
 /// The checks TLC makes on a successor that CONSTRAINT or ACTION_CONSTRAINT prunes, which it
@@ -96,7 +88,7 @@ pub struct Pruned {
     pub invs: Vec<Invariant>,
     /// Each `[][A]_v` conjunct, in `live::ACTION` order: its value and the checks that must
     /// hold for it to be defined, each with the kind of error its failure raises
-    pub actions: Vec<(String, Vec<(String, stage::Kind)>)>,
+    pub actions: Vec<(stage::Cond, Vec<(stage::Cond, stage::Kind)>)>,
 }
 
 /// A successor a slot builds as a trace prints it, from the values the slot computes rather
@@ -121,11 +113,11 @@ impl Pruned {
             || self
                 .invs
                 .iter()
-                .any(|i| i.holds != "true" || !i.errors.is_empty() || !i.overflows.is_empty())
+                .any(|i| !i.holds.is_true() || !i.errors.is_empty() || !i.overflows.is_empty())
             || self
                 .actions
                 .iter()
-                .any(|(h, oks)| h != "true" || !oks.is_empty())
+                .any(|(h, oks)| !h.is_true() || !oks.is_empty())
     }
 }
 
@@ -221,7 +213,7 @@ pub struct ViewCode {
     /// The definition the cfg's VIEW names, after substitution
     pub name: String,
     pub stmts: Vec<stage::Stmt>,
-    pub ok: String,
+    pub ok: stage::Cond,
     pub writes: Vec<(usize, u32, u32, String)>,
     pub words: usize,
     /// whether the view packs into one word whose top bit is free, so `fmix` over it is a
@@ -244,7 +236,7 @@ pub struct Invariants {
 /// One invariant's code: its name in the cfg, its value, and the checks evaluating it raised
 pub struct Invariant {
     pub name: String,
-    pub holds: String,
+    pub holds: stage::Cond,
     /// errors TLC raises too, such as a failed Assert
     pub errors: Vec<String>,
     /// values outside the state encoding, which TLC would have evaluated
@@ -255,7 +247,9 @@ pub struct Invariant {
 /// evaluates it. `invariants_hold` tests every overflow before any error, so an overflow
 /// raised after errors fails only where those errors hold, and a check after one that stops
 /// TLC wherever it is reached, which TLC never makes, is left out
-pub(crate) fn invariant_checks(checks: &[(String, stage::Kind)]) -> (Vec<String>, Vec<String>) {
+pub(crate) fn invariant_checks(
+    checks: &[(stage::Cond, stage::Kind)],
+) -> (Vec<String>, Vec<String>) {
     let (mut errors, mut overflows) = (Vec::<String>::new(), Vec::new());
     for (c, k) in checks {
         match k {
@@ -263,7 +257,7 @@ pub(crate) fn invariant_checks(checks: &[(String, stage::Kind)]) -> (Vec<String>
             _ if errors.is_empty() => overflows.push(format!("({c})")),
             _ => overflows.push(format!("(!({}) || ({c}))", errors.join(" && "))),
         }
-        if c == "false" && matches!(k, stage::Kind::Error(_)) {
+        if c.is_false() && matches!(k, stage::Kind::Error(_)) {
             break;
         }
     }
@@ -1312,9 +1306,9 @@ pub(crate) fn view_code<'a>(
             name: n.to_string(),
             stmts: cx.stmts,
             ok: if ok.is_empty() {
-                "true".into()
+                stage::Cond::Const(true)
             } else {
-                ok.join(" && ")
+                ok.join(" && ").into()
             },
             writes,
             words,
