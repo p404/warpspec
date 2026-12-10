@@ -950,7 +950,12 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         };
         // SAFETY: the caller's contract
         let codes = unsafe { items(p.init_codes.ptr, p.init_codes.len, "pruned.init_codes")? };
-        ensure!(codes.iter().all(|&c| c != 0), "pruned.init_codes holds a 0, which is no failure");
+        // each code is parsed here, once, so the walks that read it later cannot meet one
+        // the ABI does not define
+        ensure!(
+            codes.iter().all(|&c| warpspec_abi::check_order::PrunedCheck::from_code(c).is_some()),
+            "pruned.init_codes holds a code the ABI does not define (0 or an undefined flag set)"
+        );
         (Some(fns), &*Vec::leak(codes.to_vec()))
     };
     let intern = if vt.intern.is_null() {
@@ -992,15 +997,10 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         init_error: InitStop::of(extras.init_error, init_error, init_constraint_error),
         view: m.has_view,
         invariant_names,
-        inv_eval_error: INV_EVAL_ERROR,
-        inv_overflow: INV_OVERFLOW,
         inv_one_code: extras.inv_one_code,
         dense_key_bits: extras.dense_key_bits,
         var_names,
         slot_names,
-        // a library without the pruned table reports no pruned state's failure
-        pruned_property: if pruned.is_some() { PRUNED_PROPERTY } else { 0 },
-        pruned_truncated: if pruned.is_some() { PRUNED_TRUNCATED } else { 0 },
         init_pruned,
         init_replay,
         pruned_checks: pruned.is_some(),
@@ -1332,7 +1332,7 @@ impl Events {
                     None
                 }
                 Some(warpspec_abi::StepEvent::Pruned) if !self.pruned => Some("a pruned successor's failure from a model without the pruned table".into()),
-                Some(warpspec_abi::StepEvent::Pruned) if code == 0 || code & PRUNED_TAG != 0 => Some(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define")),
+                Some(warpspec_abi::StepEvent::Pruned) if code & PRUNED_TAG != 0 || warpspec_abi::check_order::PrunedCheck::from_code(code).is_none() => Some(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define")),
                 Some(warpspec_abi::StepEvent::Pruned) => {
                     self.tags.push(PRUNED_TAG | code);
                     None
@@ -1387,7 +1387,7 @@ fn pruned_code(pruned: bool, state: *const u64) -> std::result::Result<u32, Stri
     }
     // SAFETY: the ABI's emit contract: the event's state is one readable word
     let code = unsafe { state.read() } as u32;
-    if code == 0 || code & PRUNED_TAG != 0 {
+    if code & PRUNED_TAG != 0 || warpspec_abi::check_order::PrunedCheck::from_code(code).is_none() {
         return Err(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define"));
     }
     Ok(code)
@@ -2306,35 +2306,19 @@ mod tests {
             }
         }
 
-        /// The model's invariant code with its flags moved to the ABI's
+        /// The model's invariant code, whose flags are the ABI's
         unsafe extern "C" fn invariants(_: *mut c_void, s: *const u64) -> u32 {
             enter();
-            let m = P::meta();
-            let c = P::invariants_hold(&Self::state(s));
-            let mut out = c & !(m.inv_eval_error | m.inv_overflow);
-            if c & m.inv_eval_error != 0 {
-                out |= INV_EVAL_ERROR;
-            }
-            if c & m.inv_overflow != 0 {
-                out |= INV_OVERFLOW;
-            }
-            out
+            P::invariants_hold(&Self::state(s))
         }
 
-        /// The code `invariant_failures` gives invariant `k`, its flags moved to the ABI's
+        /// The code `invariant_failures` gives invariant `k`
         unsafe extern "C" fn invariant_failed(_: *mut c_void, s: *const u64, k: u32) -> u32 {
             enter();
-            let m = P::meta();
             let mut out = 0;
             P::invariant_failures(&Self::state(s), &mut |c| {
-                if c & !(m.inv_eval_error | m.inv_overflow) == k {
-                    out = c & !(m.inv_eval_error | m.inv_overflow);
-                    if c & m.inv_eval_error != 0 {
-                        out |= INV_EVAL_ERROR;
-                    }
-                    if c & m.inv_overflow != 0 {
-                        out |= INV_OVERFLOW;
-                    }
+                if c & warpspec_abi::INV_CODE_MASK == k {
+                    out = c;
                 }
             });
             out
@@ -2843,6 +2827,19 @@ mod tests {
     }
 
     /// A table the runner must refuse, by what it gets wrong
+    /// A `SUCC_PRUNED` event's code is parsed where the model emits it, so a code the ABI
+    /// does not define is refused there, with the library named, rather than met later
+    #[test]
+    fn a_pruned_event_carries_only_a_code_the_abi_defines() {
+        let read = |code: u32| pruned_code(true, &u64::from(code));
+        assert_eq!(read(warpspec_abi::INV_EVAL_ERROR | 1), Ok(warpspec_abi::INV_EVAL_ERROR | 1));
+        assert_eq!(read(warpspec_abi::PRUNED_TRUNCATED), Ok(warpspec_abi::PRUNED_TRUNCATED));
+        for bad in [0, warpspec_abi::INV_EVAL_ERROR, warpspec_abi::PRUNED_PROPERTY, PRUNED_TAG | 1] {
+            let err = read(bad).expect_err("refused");
+            assert!(err.contains("which the model ABI does not define"), "{bad:#x}: {err}");
+        }
+    }
+
     #[test]
     fn bad_tables_are_refused() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2903,6 +2900,19 @@ mod tests {
         assert!(matches!(loaded.meta.init_replay, InitReplay::Indexed(_)));
         let many: &'static [u32] = Vec::leak(vec![0u32; 99]);
         refuse(&|v, _| v.init_at = U32Slice { ptr: many.as_ptr(), len: many.len() }, "init_at holds 99 places");
+
+        // a pruned initial state's code is parsed once, here: 0 is no failure, and an error
+        // flag with no invariant index is no code the ABI defines
+        for bad in [0, warpspec_abi::INV_EVAL_ERROR] {
+            let codes: &'static [u32] = Vec::leak(vec![bad]);
+            let pruned = &raw const *Box::leak(Box::new(ModelPruned {
+                init_codes: U32Slice { ptr: codes.as_ptr(), len: codes.len() },
+                traced: Some(Bridge::<P>::traced_pruned),
+                decode_var: Some(Bridge::<P>::decode_pruned),
+                decode_init_var: Some(Bridge::<P>::decode_init_pruned),
+            }));
+            refuse(&|v, _| v.pruned = pruned, "pruned.init_codes holds a code the ABI does not define");
+        }
 
         // version 11's runtime table ends before `prints`, so a non-writing runtime library is
         // conservatively treated as printing; version 12 reads `prints` directly

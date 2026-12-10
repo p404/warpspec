@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value as Json, json};
+use warpspec_abi::check_order::{CheckMode, InvariantScan};
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
@@ -139,6 +140,14 @@ pub enum Verdict {
     LivenessViolated {
         property: String,
         lasso: Lasso,
+    },
+    /// Evaluating a `[][A]_v` conjunct of a PROPERTY on a simulated step raised an error,
+    /// which TLC's simulator reports as that property's failure (exit 13); `assert` when a
+    /// false Assert raised it
+    ActionPropertyError {
+        property: String,
+        message: String,
+        assert: bool,
     },
     /// TLC rejected the temporal formula before checking states (exit 255)
     TemporalError {
@@ -1035,6 +1044,18 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     if prog.continue_search && !prog.temporal.is_empty() {
         return Err(Stop::Unsupported(
             "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
+                .into(),
+        ));
+    }
+    // TLC's -continue reports a false [][A]_v on a successor and searches on
+    // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
+    // initial PROPERTY predicate, where this search would stop at the property and drop
+    // them, so it refuses any PROPERTY as the compiled engines do rather than answer
+    // otherwise than TLC
+    if prog.continue_search && !(prog.action_props.is_empty() && prog.init_props.is_empty()) {
+        return Err(Stop::Unsupported(
+            "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
+             --skip-liveness"
                 .into(),
         ));
     }
@@ -3793,7 +3814,9 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC checks a new initial state's invariants, then the PROPERTY's state predicates;
         // a worker evaluated the invariants of a parallel Init's state as this would
         if self.cont.is_some() {
-            // Under --continue, check every invariant on an initial state and keep going.
+            // Under --continue, TLC checks every invariant of an initial state past a false
+            // one (`CheckMode::Continue.invariant_scan`) and keeps going
+            let scan = CheckMode::Continue.invariant_scan(true);
             for (k, (name, inv)) in self.prog.invariants.iter().enumerate() {
                 self.m.level.set(1);
                 match self.m.eval(inv, &None, &Ctx::succ(None, St::Full(&t))) {
@@ -3810,6 +3833,9 @@ impl<'m, 'p> Search<'m, 'p> {
                                 None,
                                 || Some(trace),
                             );
+                        }
+                        if scan == InvariantScan::FirstFailure {
+                            break;
                         }
                     }
                     Ok(v) => {
@@ -4012,9 +4038,9 @@ impl<'m, 'p> Search<'m, 'p> {
             // [][A]_v on every step it generates, at the level of the state the step leaves
             if !matches!(went, Went::Seen(_)) {
                 if self.cont.is_some() {
-                    // Under --continue, TLC stops at the first failing invariant on a successor
-                    // state (matching `InvariantScan::for_continue` in the compiled engine) and
-                    // keeps exploring.
+                    // Under --continue, TLC stops at the first false invariant of a successor
+                    // (`CheckMode::Continue.invariant_scan`) and keeps exploring
+                    let scan = CheckMode::Continue.invariant_scan(false);
                     for (k, (name, inv)) in self.prog.invariants.iter().enumerate() {
                         self.m.level.set(depth);
                         match self.m.eval(inv, &None, &Ctx::succ(None, t.st())) {
@@ -4037,7 +4063,9 @@ impl<'m, 'p> Search<'m, 'p> {
                                         || Some(trace),
                                     );
                                 }
-                                break;
+                                if scan == InvariantScan::FirstFailure {
+                                    break;
+                                }
                             }
                             Ok(v) => {
                                 let breach = Breach::Error {
