@@ -3904,3 +3904,83 @@ Next ==
         (r4.stats.distinct, r4.stats.generated, r4.stats.depth)
     );
 }
+
+#[test]
+fn constant_views_are_refused_unless_they_read_checker_state() {
+    // TLC: "Error: The view function V cannot be a constant." PrintT is a constant-level
+    // operator whose effect does not lift the view to state level
+    let r = check_temp(
+        "ViewPrint",
+        r#"---- MODULE ViewPrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+V == PrintT(1)
+====
+"#,
+        "INIT Init\nNEXT Next\nVIEW V\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    match r {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("the VIEW V, a constant"), "{m}"),
+        other => panic!("expected the constant VIEW refused, got {other:?}"),
+    }
+
+    // TLC checks a view reading TLCGet("level"): 3 generated, 3 distinct, depth 3
+    let r = check_temp(
+        "ViewLevel",
+        r#"---- MODULE ViewLevel ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+V == TLCGet("level")
+====
+"#,
+        "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("a view reading the level checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (3, 3, 3)
+    );
+}
+
+#[test]
+fn is_injective_over_a_long_tuple_stops_at_the_deadline() {
+    let run = |inv: &str| {
+        let start = std::time::Instant::now();
+        let r = check_temp(
+            "IsInjLong",
+            &format!(
+                "---- MODULE IsInjLong ----\nEXTENDS Naturals, Functions\nVARIABLE x\n\
+                 Init == x = [i \\in 1..100000 |-> i]\nNext == x' = x\nInv == {inv}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &Options::default(),
+            Limits {
+                max_elapsed: Some(Duration::from_secs(3)),
+                ..Limits::default()
+            },
+        );
+        (r, start.elapsed())
+    };
+    // the same search with a trivial invariant fits inside the deadline, so the deadline
+    // below can only fall inside IsInjective's own loop
+    let (r, _) = run("TRUE");
+    let r = r.expect("the tuple builds in time");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    // every pair of 100000 values is 5e9 comparisons, far past the deadline without it
+    let (r, elapsed) = run("IsInjective(x)");
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "a 3 s budget stopped after {elapsed:?}"
+    );
+}
