@@ -628,6 +628,9 @@ fn compile_staged(
         g.conjuncts(&d.body, &None, &mut inv_conj).map_err(e)?;
     }
     let mut types: Vec<(String, Ty)> = Vec::new();
+    // invariant sets constraining interned (`Ty::Dyn`) variables, checked for TLC comparability
+    // when a SYMMETRY canonicalizes states without inspecting arena values
+    let mut dyn_type_sets: HashMap<String, Vec<CV>> = HashMap::new();
     // the types inferred from Init's values, which a stored value of another shape widens
     let mut inferred: HashMap<String, Ty> = HashMap::new();
     // Init's constant values, for variables TypeOK does not describe
@@ -645,6 +648,14 @@ fn compile_staged(
             notes.push(format!(
                 "{v}: held as handles into the model's interned arena, so the model runs on the CPU only: {why}"
             ));
+            let sets: Vec<CV> = inv_conj
+                .iter()
+                .filter(|(a, _)| !matches!(a, Ast::Bin("=", ..)))
+                .filter_map(|(a, env)| type_set(&g, env, v, a))
+                .collect();
+            if !sets.is_empty() {
+                dyn_type_sets.insert(v.clone(), sets);
+            }
             types.push((v.clone(), Ty::Dyn));
             continue;
         }
@@ -976,7 +987,20 @@ fn compile_staged(
                 let mut gens = Vec::new();
                 g.sym_gens(&None, &d.body, &mut gens)
                     .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
-                let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
+                let lay = g.layout.as_ref().unwrap();
+                for (v, l) in &lay.vars {
+                    if l.holds_dyn()
+                        && !dyn_type_sets.get(v).is_some_and(|sets| {
+                            sets.iter()
+                                .any(|s| sym::set_values_comparable(s, &gens, &g.order))
+                        })
+                    {
+                        return Err(eyre!(
+                            "{v}: SYMMETRY over an interned variable whose values are not bounded by a comparable invariant set is not supported"
+                        ));
+                    }
+                }
+                let c = sym::canon(lay, &gens, &g.order).map_err(e)?;
                 notes.push(match c.walk {
                     sym::Walk::Whole { order } => format!(
                         "SYMMETRY {n}: fingerprints the least of each state's {order} images"

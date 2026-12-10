@@ -1439,15 +1439,16 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             Ok(Ordering::Equal)
         }
         _ if a.is_fcn() && b.is_fcn() => {
-            mixed(a, b)?;
+            mixed_left_record(a, b)?;
+            match fcn_len(a).cmp(&fcn_len(b)) {
+                Ordering::Equal => {}
+                o => return Ok(o),
+            }
             let (g, h) = (
                 a.graph(budget)?.unwrap_or_default(),
                 b.graph(budget)?.unwrap_or_default(),
             );
-            match g.len().cmp(&h.len()) {
-                Ordering::Equal => {}
-                o => return Ok(o),
-            }
+            mixed_equal_len(a, b, &g, &h)?;
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 match cmp(p, q, budget)? {
                     Ordering::Equal => {}
@@ -1466,40 +1467,32 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     }
 }
 
-/// Refuses to compare a tuple, a record and a function with each other: TLC compares them
-/// through the form its representation of each has, a tuple's indices tested against keys
-/// that may be no integer, so the answer, an error or not, depends on how TLC built them
-fn mixed(a: &Value, b: &Value) -> R<()> {
-    // TLC finds <<>> unequal to, and before, any other function, whatever it is built as
-    let empty = |v: &Value| matches!(v, Value::Seq(xs, _) if xs.is_empty());
-    // a record tests the other side as a record, which a function built on an interval is
-    // not even when empty, while `<<>>` is the empty record, and the two are held alike
-    if matches!(a, Value::Rec(_)) && matches!(b, Value::Seq(xs, Dom::Interval) if xs.is_empty()) {
+/// Number of domain entries of a function, tuple or record
+fn fcn_len(v: &Value) -> usize {
+    match v {
+        Value::Seq(xs, _) => xs.len(),
+        Value::Rec(fs) => fs.len(),
+        Value::Fun(kv, _) => kv.len(),
+        _ => unreachable!("not a function"),
+    }
+}
+
+/// Refuses when the left side is a [`Value::Rec`] and the right side is a non-record function
+/// (other than a non-interval empty function): TLC's `RecordValue.compareTo` and `equals` call
+/// `other.toRcd()` before comparing cardinalities, stopping even on different sizes and on an
+/// empty interval-domain function, whereas a string-domain `FcnRcdValue` (also stored as
+/// `Value::Rec`) compares cardinalities first
+fn mixed_left_record(a: &Value, b: &Value) -> R<()> {
+    if !matches!(a, Value::Rec(_)) {
+        return Ok(());
+    }
+    if matches!(b, Value::Seq(xs, Dom::Interval) if xs.is_empty()) {
         return Err(Fault::unsupported(format!(
             "comparing record {a} with {b}, which TLC fails to compare when it built {b} on an \
              interval"
         )));
     }
-    if empty(a) || empty(b) {
-        return Ok(());
-    }
-    if let (Value::Fun(f, _), Value::Fun(g, _)) = (a, b) {
-        // a function on consecutive integers may be one TLC built on an interval, which
-        // tests each key of the other an integer, where one built on a set of them does not
-        let interval = |kv: &[(Value, Value)]| {
-            kv.iter()
-                .enumerate()
-                .all(|(i, (k, _))| matches!((k, &kv[0].0), (Value::Int(n), Value::Int(lo)) if *n == lo + i as i64))
-        };
-        let ints = |kv: &[(Value, Value)]| kv.iter().all(|(k, _)| matches!(k, Value::Int(_)));
-        if (interval(f) && !ints(g)) || (interval(g) && !ints(f)) {
-            return Err(Fault::unsupported(format!(
-                "comparing function {a} with function {b}, which TLC decides by how it built them"
-            )));
-        }
-        return Ok(());
-    }
-    if std::mem::discriminant(a) == std::mem::discriminant(b) {
+    if matches!(b, Value::Seq(xs, _) if xs.is_empty()) {
         return Ok(());
     }
     Err(Fault::unsupported(format!(
@@ -1507,6 +1500,33 @@ fn mixed(a: &Value, b: &Value) -> R<()> {
         a.describe(),
         b.describe()
     )))
+}
+
+/// Refuses equal-cardinality non-record function comparisons where TLC's answer depends on
+/// whether a consecutive-integer domain was built as an interval (`IntervalValue`) or as a
+/// listed domain: an interval-domain `FcnRcdValue` or `TupleValue` rejects an untyped model
+/// value key with an error, whereas a listed-domain `FcnRcdValue` orders it before integers
+fn mixed_equal_len(a: &Value, b: &Value, g: &[(Value, Value)], h: &[(Value, Value)]) -> R<()> {
+    let consecutive_ints = |kv: &[(Value, Value)]| {
+        !kv.is_empty()
+            && kv.iter().enumerate().all(|(i, (k, _))| {
+                matches!((k, &kv[0].0), (Value::Int(n), Value::Int(lo)) if *n == lo + i as i64)
+            })
+    };
+    let has_untyped_model = |kv: &[(Value, Value)]| {
+        kv.iter()
+            .any(|(k, _)| matches!(k, Value::Model(m) if model_type(m).is_none()))
+    };
+    if (consecutive_ints(g) && has_untyped_model(h))
+        || (consecutive_ints(h) && has_untyped_model(g))
+    {
+        return Err(Fault::unsupported(format!(
+            "comparing {} {a} with {} {b}, which TLC decides by how it built them",
+            a.describe(),
+            b.describe()
+        )));
+    }
+    Ok(())
 }
 
 fn cmp_list(a: &[Value], b: &[Value], budget: Budget<'_>) -> R<Ordering> {
@@ -1584,14 +1604,15 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(true)
         }
         _ if a.is_fcn() && b.is_fcn() => {
-            mixed(a, b)?;
+            mixed_left_record(a, b)?;
+            if fcn_len(a) != fcn_len(b) {
+                return Ok(false);
+            }
             let (g, h) = (
                 a.graph(budget)?.unwrap_or_default(),
                 b.graph(budget)?.unwrap_or_default(),
             );
-            if g.len() != h.len() {
-                return Ok(false);
-            }
+            mixed_equal_len(a, b, &g, &h)?;
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 budget.tick()?;
                 if !eq(p, q, budget)? {
@@ -3399,5 +3420,63 @@ mod tests {
                 .is_err(),
             "overflowing layout must return Fault, not panic"
         );
+    }
+
+    #[test]
+    fn function_cmp_and_eq_check_cardinality_before_domain_keys() {
+        let i = Interner::default();
+        let u = Value::Model(i.atom("u"));
+        let a = i.atom("a");
+        let b = i.atom("b");
+
+        let f_bool = Value::fun(vec![(Value::Bool(false), Value::Int(1))], Dom::Listed, B).unwrap();
+        let f_int1 = Value::fun(vec![(Value::Int(0), Value::Int(1))], Dom::Listed, B).unwrap();
+        let f_int2 = Value::fun(
+            vec![
+                (Value::Int(0), Value::Int(1)),
+                (Value::Int(1), Value::Int(1)),
+            ],
+            Dom::Listed,
+            B,
+        )
+        .unwrap();
+        let f_untyped = Value::fun(vec![(u, Value::Int(1))], Dom::Listed, B).unwrap();
+        let tup2 = Value::seq(vec![Value::Int(1), Value::Int(2)], B).unwrap();
+        let rec1 = Value::rec(vec![(a.clone(), Value::Int(1))], B).unwrap();
+        let rec2 = Value::rec(vec![(a, Value::Int(1)), (b, Value::Int(2))], B).unwrap();
+
+        // Different cardinalities on non-record LHS compare sizes first (FcnRcdValue.compareTo /
+        // TupleValue.compareTo) without inspecting domain keys.
+        assert_eq!(cmp(&f_bool, &f_int2, B).unwrap(), Ordering::Less);
+        assert_eq!(cmp(&f_int2, &f_bool, B).unwrap(), Ordering::Greater);
+        assert!(!eq(&f_bool, &f_int2, B).unwrap());
+        assert!(!eq(&f_int2, &f_bool, B).unwrap());
+        assert_eq!(cmp(&tup2, &f_bool, B).unwrap(), Ordering::Greater);
+        assert_eq!(cmp(&f_bool, &tup2, B).unwrap(), Ordering::Less);
+        assert!(!eq(&tup2, &f_bool, B).unwrap());
+        assert_eq!(cmp(&tup2, &rec1, B).unwrap(), Ordering::Greater);
+        assert!(!eq(&tup2, &rec1, B).unwrap());
+
+        // Equal cardinalities with incompatible non-model domains raise TLC's Eval error.
+        assert!(matches!(cmp(&f_bool, &f_int1, B), Err(Fault::Eval(_))));
+        assert!(matches!(cmp(&f_int1, &f_bool, B), Err(Fault::Eval(_))));
+        assert!(matches!(eq(&f_bool, &f_int1, B), Err(Fault::Eval(_))));
+
+        // Equal cardinalities with a consecutive-int domain vs an untyped model key stay
+        // Unsupported because TLC's IntervalValue vs DomainFcn forms diverge there.
+        assert!(matches!(
+            cmp(&f_int1, &f_untyped, B),
+            Err(Fault::Unsupported(_))
+        ));
+        assert!(matches!(
+            cmp(&f_untyped, &f_int1, B),
+            Err(Fault::Unsupported(_))
+        ));
+
+        // Record LHS vs non-record function still refuses even with different cardinalities
+        // because RecordValue.compareTo calls toRcd() first while string-domain FcnRcdValue
+        // compares sizes first.
+        assert!(matches!(cmp(&rec2, &f_bool, B), Err(Fault::Unsupported(_))));
+        assert!(matches!(cmp(&rec1, &tup2, B), Err(Fault::Unsupported(_))));
     }
 }

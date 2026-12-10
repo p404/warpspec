@@ -22,7 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::action::{Label, Sink, Succ, enumerate_named};
-use crate::check::{Limits, NextCause, Pruner, permutations_of, permute_value};
+use crate::check::{Limits, NextCause, Pruner, permutations_of, symmetry_key};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
@@ -31,9 +31,7 @@ use crate::java::Reach;
 use crate::list::List;
 use crate::live::{Plan, Recorder};
 use crate::load::{Program, WorkerSnapshot, load_for_worker};
-use crate::value::{
-    self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, Listed, Origin, Value, Walk,
-};
+use crate::value::{self, Atom, Budget, Cutoff, Dom, Interner, Lazy, Listed, Origin, Value, Walk};
 
 /// Minimum number of parents on a BFS level before spawning the parallel worker pool.
 pub(crate) const PAR_THRESHOLD: usize = 32;
@@ -2075,14 +2073,7 @@ fn worker_derived_key(
         return Ok((None, t.hash64()));
     }
     let built = t.to_list();
-    let plain = Value::tuple(Items::small_shared(built));
-    let mut best = plain.clone();
-    for p in perms {
-        let q = permute_value(&plain, p, m.budget())?;
-        if q < best {
-            best = q;
-        }
-    }
+    let best = symmetry_key(&built, perms, m.budget())?;
     let h = best.hash64();
     Ok((Some(best), h))
 }

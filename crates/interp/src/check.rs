@@ -4,6 +4,7 @@
 //! a deadlock before a failed invariant before an error computing a successor
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -998,9 +999,34 @@ pub(crate) fn permutations_of(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, 
     permutations(m, e)
 }
 
-/// `v` with each model value replaced as `p` maps it (exported for parallel BFS workers)
-pub(crate) fn permute_value(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> {
-    permute(v, p, budget)
+/// The least permutation of state `built` under `perms` in TLC's `compareTo` order
+/// (`TLCStateMut.fingerPrint`), or a refusal when TLC's comparison cannot order two
+/// permutations
+pub(crate) fn symmetry_key(
+    built: &List<Value>,
+    perms: &[HashMap<Atom, Value>],
+    budget: Budget<'_>,
+) -> R<Value> {
+    // one entry a variable
+    let plain = Value::tuple(Items::small_shared(built.clone()));
+    let mut best = plain.clone();
+    for p in perms {
+        let q = permute(&plain, p, budget)?;
+        let ord = value::cmp(&q, &best, budget).map_err(|f| match f {
+            Fault::Eval(why)
+            | Fault::Sourced(why)
+            | Fault::Module(why)
+            | Fault::Overflow(why)
+            | Fault::Assert(why) => {
+                Fault::maybe_eval(format!("comparing permuted states under SYMMETRY: {why}"))
+            }
+            u => u,
+        })?;
+        if ord == Ordering::Less {
+            best = q;
+        }
+    }
+    Ok(best)
 }
 
 fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
@@ -1078,23 +1104,28 @@ fn group(
             })
             .collect()
     };
-    let gens: Vec<Moves> = ps.iter().map(moves).filter(|m| !m.is_empty()).collect();
-    let mut seen: HashSet<Moves> = gens.iter().cloned().collect();
-    if seen.len() > MAX_GROUP {
-        return Err(Fault::unsupported(format!(
-            "a SYMMETRY whose group has more than {MAX_GROUP} permutations"
-        )));
+    let mut seen: HashSet<Moves> = HashSet::with_capacity(ps.len());
+    let mut all: Vec<Moves> = Vec::with_capacity(ps.len());
+    for m in ps.iter().map(moves).filter(|m| !m.is_empty()) {
+        if seen.insert(m.clone()) {
+            if seen.len() > MAX_GROUP {
+                return Err(Fault::unsupported(format!(
+                    "a SYMMETRY whose group has more than {MAX_GROUP} permutations"
+                )));
+            }
+            all.push(m);
+        }
     }
     let to = |m: Moves| m.into_iter().map(|(a, b)| (a, Value::Model(b))).collect();
     // every permutation of the atoms they move, as `Permutations(S)` gives, is a group
     // already, whose closure would compose each pair for nothing
-    let moved: BTreeSet<&Atom> = seen.iter().flat_map(|m| m.keys()).collect();
+    let moved: BTreeSet<&Atom> = all.iter().flat_map(|m| m.keys()).collect();
     let whole = (1..=moved.len()).try_fold(1usize, |n, k| n.checked_mul(k));
-    if whole == Some(seen.len() + 1) {
-        return Ok(seen.into_iter().map(to).collect());
+    if whole == Some(all.len() + 1) {
+        return Ok(all.into_iter().map(to).collect());
     }
-    let mut all = gens.clone();
-    let mut frontier = gens.clone();
+    let gens = all.clone();
+    let mut frontier = all.clone();
     while !frontier.is_empty() {
         let mut next = Vec::new();
         for p in &frontier {
@@ -1275,15 +1306,7 @@ impl<'m, 'p> Search<'m, 'p> {
             return Ok(None);
         }
         let built = t.to_list();
-        // one entry a variable
-        let plain = Value::tuple(Items::small_shared(built.clone()));
-        let mut best = plain.clone();
-        for p in &self.perms {
-            let q = permute(&plain, p, self.m.budget())?;
-            if q < best {
-                best = q;
-            }
-        }
+        let best = symmetry_key(&built, &self.perms, self.m.budget())?;
         Ok(Some((best, Some(built))))
     }
 
@@ -4017,5 +4040,205 @@ mod tests {
             Value::seq(vec![Value::Model(b), Value::Int(1)], budget).unwrap()
         );
         let _ = crate::value::eq(&q, &s, budget).unwrap();
+    }
+
+    #[test]
+    fn symmetry_key_picks_tlc_least_representative_and_refuses_incomparable() {
+        let i = crate::value::Interner::default();
+        let (b1, u) = (i.atom("b_1"), i.atom("u"));
+        let (a1, a2, a3) = (i.atom("a_1"), i.atom("a_2"), i.atom("a_3"));
+        let (p1, p2, p3) = (i.atom("p1"), i.atom("p2"), i.atom("p3"));
+        let (fk, fp) = (i.atom("k"), i.atom("peer"));
+        let budget = Budget::OUTSIDE_EVAL;
+
+        let perm = |x: &Atom, y: &Atom, z: &Atom| -> HashMap<Atom, Value> {
+            [
+                (p1.clone(), Value::Model(x.clone())),
+                (p2.clone(), Value::Model(y.clone())),
+                (p3.clone(), Value::Model(z.clone())),
+            ]
+            .into_iter()
+            .collect()
+        };
+        let perms = group(
+            vec![
+                perm(&p1, &p2, &p3),
+                perm(&p1, &p3, &p2),
+                perm(&p2, &p1, &p3),
+                perm(&p2, &p3, &p1),
+                perm(&p3, &p1, &p2),
+                perm(&p3, &p2, &p1),
+            ],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(perms.len(), 5);
+
+        let fun3 = |v1: Value, v2: Value, v3: Value| -> List<Value> {
+            let f = Value::fun(
+                vec![
+                    (Value::Model(p1.clone()), v1),
+                    (Value::Model(p2.clone()), v2),
+                    (Value::Model(p3.clone()), v3),
+                ],
+                crate::value::Dom::Listed,
+                budget,
+            )
+            .unwrap();
+            List::try_from_slice(&[f]).unwrap()
+        };
+
+        // Comparable integers: every orbit member picks (p1 :> 1 @@ p2 :> 2 @@ p3 :> 3)
+        let int_min = fun3(Value::Int(1), Value::Int(2), Value::Int(3));
+        let int_expected = Value::tuple(Items::small_shared(int_min.clone()));
+        for state in [
+            int_min,
+            fun3(Value::Int(2), Value::Int(3), Value::Int(1)),
+            fun3(Value::Int(3), Value::Int(1), Value::Int(2)),
+        ] {
+            assert_eq!(symmetry_key(&state, &perms, budget).unwrap(), int_expected);
+        }
+
+        // Comparable same-type model values: every orbit member picks (p1 :> a_1 @@ p2 :> a_2 @@ p3 :> a_3)
+        let mod_min = fun3(
+            Value::Model(a1.clone()),
+            Value::Model(a2.clone()),
+            Value::Model(a3.clone()),
+        );
+        let mod_expected = Value::tuple(Items::small_shared(mod_min.clone()));
+        for state in [
+            mod_min,
+            fun3(
+                Value::Model(a2.clone()),
+                Value::Model(a3.clone()),
+                Value::Model(a1.clone()),
+            ),
+            fun3(Value::Model(a3), Value::Model(a1), Value::Model(a2)),
+        ] {
+            assert_eq!(symmetry_key(&state, &perms, budget).unwrap(), mod_expected);
+        }
+
+        // Comparable records: every cyclic ring permutation picks the same TLC least representative
+        let rec = |k: i64, peer: &Atom| {
+            Value::rec(
+                vec![
+                    (fk.clone(), Value::Int(k)),
+                    (fp.clone(), Value::Model(peer.clone())),
+                ],
+                budget,
+            )
+            .unwrap()
+        };
+        let rec_min = fun3(rec(1, &p2), rec(2, &p3), rec(3, &p1));
+        let rec_expected = Value::tuple(Items::small_shared(rec_min.clone()));
+        for state in [
+            rec_min,
+            fun3(rec(3, &p2), rec(1, &p3), rec(2, &p1)),
+            fun3(rec(2, &p2), rec(3, &p3), rec(1, &p1)),
+        ] {
+            assert_eq!(symmetry_key(&state, &perms, budget).unwrap(), rec_expected);
+        }
+
+        // Different-size functions compare cardinality before domain keys (FcnRcdValue.compareTo):
+        // |F1| = 1 < |F3| = |F2| = 2, and F3's least key -1 < 0 in F2.
+        let f1 = Value::fun(
+            vec![(Value::Bool(false), Value::Int(1))],
+            crate::value::Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        let f2 = Value::fun(
+            vec![
+                (Value::Int(0), Value::Int(1)),
+                (Value::Int(1), Value::Int(1)),
+            ],
+            crate::value::Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        let f3 = Value::fun(
+            vec![
+                (Value::Int(-1), Value::Int(1)),
+                (Value::Int(2), Value::Int(1)),
+            ],
+            crate::value::Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        let fun_min = fun3(f1.clone(), f3.clone(), f2.clone());
+        let fun_expected = Value::tuple(Items::small_shared(fun_min.clone()));
+        for state in [
+            fun3(f1.clone(), f2.clone(), f3.clone()),
+            fun3(f2.clone(), f3.clone(), f1.clone()),
+            fun3(f3, f1.clone(), f2),
+        ] {
+            assert_eq!(symmetry_key(&state, &perms, budget).unwrap(), fun_expected);
+        }
+
+        // Incomparable scalar cycle (u, FALSE, b_1) refuses with Fault::MaybeEval
+        let bad_scalar = fun3(
+            Value::Model(u.clone()),
+            Value::Bool(false),
+            Value::Model(b1),
+        );
+        assert!(
+            matches!(
+                symmetry_key(&bad_scalar, &perms, budget),
+                Err(Fault::MaybeEval(ref m)) if m.contains("SYMMETRY") && m.contains("compare")
+            ),
+            "expected MaybeEval refusal for incomparable scalar cycle"
+        );
+
+        // Equal-sized incomparable-domain functions (FALSE :> 1) vs (0 :> 1) refuse with MaybeEval
+        let f_zero = Value::fun(
+            vec![(Value::Int(0), Value::Int(1))],
+            crate::value::Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        let f_untyped = Value::fun(
+            vec![(Value::Model(u), Value::Int(1))],
+            crate::value::Dom::Listed,
+            budget,
+        )
+        .unwrap();
+        let swap12: Vec<HashMap<Atom, Value>> = vec![
+            [
+                (p1.clone(), Value::Model(p2.clone())),
+                (p2.clone(), Value::Model(p1.clone())),
+            ]
+            .into_iter()
+            .collect(),
+        ];
+        let fun2 = |v1: Value, v2: Value| -> List<Value> {
+            let f = Value::fun(
+                vec![
+                    (Value::Model(p1.clone()), v1),
+                    (Value::Model(p2.clone()), v2),
+                ],
+                crate::value::Dom::Listed,
+                budget,
+            )
+            .unwrap();
+            List::try_from_slice(&[f]).unwrap()
+        };
+        let bad_eq_fun = fun2(f1, f_zero.clone());
+        assert!(
+            matches!(
+                symmetry_key(&bad_eq_fun, &swap12, budget),
+                Err(Fault::MaybeEval(ref m)) if m.contains("SYMMETRY") && m.contains("compare")
+            ),
+            "expected MaybeEval refusal for equal-sized incomparable function domains"
+        );
+
+        // Equal-sized consecutive-int domain vs untyped-model domain stays Unsupported
+        let ambig_fun = fun2(f_zero, f_untyped);
+        assert!(
+            matches!(
+                symmetry_key(&ambig_fun, &swap12, budget),
+                Err(Fault::Unsupported(ref m)) if m.contains("comparing function")
+            ),
+            "expected Unsupported refusal when interval vs listed domain form decides TLC"
+        );
     }
 }

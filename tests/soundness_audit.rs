@@ -312,3 +312,6 @@ mod trace_validation;
 
 #[path = "soundness_audit/filtered_init.rs"]
 mod filtered_init;
+
+#[path = "soundness_audit/symmetry_compare.rs"]
+mod symmetry_compare;

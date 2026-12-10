@@ -2213,3 +2213,308 @@ Next == x' = x /\ y' \in R.c
         _ => panic!("expected matching Unsupported refusals, got w1={r1:?}, w4={r4:?}"),
     }
 }
+
+#[test]
+fn symmetry_incomparable_scalar_cycle_init_refuses() {
+    // Verified on TLC 2.20: exits 75 ("Attempted to compare the typed model value b_1 and
+    // non-model value FALSE").
+    let init_tla = r#"---- MODULE SymScalarCycleInit ----
+EXTENDS TLC
+CONSTANTS b_1, u, p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> u) @@ (p2 :> FALSE) @@ (p3 :> b_1)
+    \/ x = (p1 :> b_1) @@ (p2 :> u) @@ (p3 :> FALSE)
+    \/ x = (p1 :> FALSE) @@ (p2 :> b_1) @@ (p3 :> u)
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS b_1 = b_1\n          u = u\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymScalarCycleInit", init_tla, cfg, &o1, Limits::default());
+    let r4 = check_temp("SymScalarCycleInit", init_tla, cfg, &o4, Limits::default());
+    assert!(
+        matches!(&r1, Err(Stop::MaybeEval(m)) if m.contains("SYMMETRY") && m.contains("compare")),
+        "expected MaybeEval comparison refusal on scalar cycle (w1), got {r1:?}"
+    );
+    assert_eq!(r1.unwrap_err().message(), r4.unwrap_err().message());
+}
+
+#[test]
+fn symmetry_incomparable_scalar_cycle_parallel_refuses() {
+    // >32 initial states so `workers = 4` enters `ParPool` and runs `worker_derived_key`
+    let par_tla = r#"---- MODULE SymScalarCyclePar ----
+EXTENDS Naturals, TLC
+CONSTANTS b_1, u, p1, p2, p3
+VARIABLES id, x
+Sym == Permutations({p1, p2, p3})
+Init == id \in 0..39 /\ x = 0
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> u) @@ (p2 :> FALSE) @@ (p3 :> b_1)
+       \/ x' = (p1 :> b_1) @@ (p2 :> u) @@ (p3 :> FALSE)
+       \/ x' = (p1 :> FALSE) @@ (p2 :> b_1) @@ (p3 :> u)
+====
+"#;
+    let cfg = "CONSTANTS b_1 = b_1\n          u = u\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymScalarCyclePar", par_tla, cfg, &o1, Limits::default());
+    let r4 = check_temp("SymScalarCyclePar", par_tla, cfg, &o4, Limits::default());
+    assert!(
+        matches!(&r1, Err(Stop::MaybeEval(m)) if m.contains("SYMMETRY") && m.contains("compare"))
+            && matches!(&r4, Err(Stop::MaybeEval(m)) if m.contains("SYMMETRY") && m.contains("compare")),
+        "expected MaybeEval comparison refusal on parallel scalar cycle, got w1={r1:?}, w4={r4:?}"
+    );
+    assert_eq!(r1.unwrap_err().message(), r4.unwrap_err().message());
+}
+
+#[test]
+fn symmetry_different_size_function_orbit_matches_tlc() {
+    // TLC's `FcnRcdValue.compareTo` compares domain cardinality before keys, so F1 (size 1)
+    // compares cleanly against F2 and F3 (size 2). Verified on TLC 2.20: exit 0, 1 distinct,
+    // 4 generated, depth 1.
+    let init_tla = r#"---- MODULE SymFunCycleInit ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1 @@ 1 :> 1)
+F3 == (-1 :> 1 @@ 2 :> 1)
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> F1) @@ (p2 :> F2) @@ (p3 :> F3)
+    \/ x = (p1 :> F2) @@ (p2 :> F3) @@ (p3 :> F1)
+    \/ x = (p1 :> F3) @@ (p2 :> F1) @@ (p3 :> F2)
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymFunCycleInit", init_tla, cfg, &o1, Limits::default())
+        .expect("different-size function orbit passes (w1)");
+    let r4 = check_temp("SymFunCycleInit", init_tla, cfg, &o4, Limits::default())
+        .expect("different-size function orbit passes (w4)");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated, r1.stats.depth),
+        (1, 4, 1)
+    );
+    assert_eq!(
+        (r4.stats.distinct, r4.stats.generated, r4.stats.depth),
+        (1, 4, 1)
+    );
+
+    // >32 initial states so `workers = 4` enters `ParPool` and runs `worker_derived_key`
+    let par_tla = r#"---- MODULE SymFunCyclePar ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLES id, x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1 @@ 1 :> 1)
+F3 == (-1 :> 1 @@ 2 :> 1)
+Sym == Permutations({p1, p2, p3})
+Init == id \in 0..39 /\ x = 0
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> F1) @@ (p2 :> F2) @@ (p3 :> F3)
+       \/ x' = (p1 :> F2) @@ (p2 :> F3) @@ (p3 :> F1)
+       \/ x' = (p1 :> F3) @@ (p2 :> F1) @@ (p3 :> F2)
+====
+"#;
+    let r1 = check_temp("SymFunCyclePar", par_tla, cfg, &o1, Limits::default())
+        .expect("parallel different-size function orbit passes (w1)");
+    let r4 = check_temp("SymFunCyclePar", par_tla, cfg, &o4, Limits::default())
+        .expect("parallel different-size function orbit passes (w4)");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!(r1.stats.distinct, 80);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated, r1.stats.depth),
+        (r4.stats.distinct, r4.stats.generated, r4.stats.depth)
+    );
+}
+
+#[test]
+fn symmetry_incomparable_equal_size_function_domains_refuse() {
+    // Equal-sized functions with incomparable domains `(FALSE :> 1)` vs `(0 :> 1)` stop TLC
+    // (verified on TLC 2.20: exit 75, "Attempted to compare integer 0 with non-integer: FALSE").
+    let init_tla = r#"---- MODULE SymFunEqLenInit ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLE x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1)
+Sym == Permutations({p1, p2})
+Init ==
+    \/ x = (p1 :> F1) @@ (p2 :> F2)
+    \/ x = (p1 :> F2) @@ (p2 :> F1)
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS p1 = p1\n          p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymFunEqLenInit", init_tla, cfg, &o1, Limits::default());
+    let r4 = check_temp("SymFunEqLenInit", init_tla, cfg, &o4, Limits::default());
+    assert!(
+        matches!(&r1, Err(Stop::MaybeEval(m)) if m.contains("SYMMETRY") && m.contains("compare")),
+        "expected MaybeEval comparison refusal on equal-sized function domains (w1), got {r1:?}"
+    );
+    assert_eq!(r1.unwrap_err().message(), r4.unwrap_err().message());
+
+    // >32 initial states so `workers = 4` enters `ParPool` and runs `worker_derived_key`
+    let par_tla = r#"---- MODULE SymFunEqLenPar ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLES id, x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1)
+Sym == Permutations({p1, p2})
+Init == id \in 0..39 /\ x = 0
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> F1) @@ (p2 :> F2)
+       \/ x' = (p1 :> F2) @@ (p2 :> F1)
+====
+"#;
+    let r1 = check_temp("SymFunEqLenPar", par_tla, cfg, &o1, Limits::default());
+    let r4 = check_temp("SymFunEqLenPar", par_tla, cfg, &o4, Limits::default());
+    assert!(
+        matches!(&r1, Err(Stop::MaybeEval(m)) if m.contains("SYMMETRY") && m.contains("compare"))
+            && matches!(&r4, Err(Stop::MaybeEval(m)) if m.contains("SYMMETRY") && m.contains("compare")),
+        "expected MaybeEval comparison refusal on parallel equal-sized function domains, got w1={r1:?}, w4={r4:?}"
+    );
+    assert_eq!(r1.unwrap_err().message(), r4.unwrap_err().message());
+}
+
+#[test]
+fn symmetry_comparable_orbits_preserve_counts_and_representative() {
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    // 1. Integers, same-type model values, and records all collapse to 1 distinct state in Init
+    let int_tla = r#"---- MODULE SymCtrlInt ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> 1) @@ (p2 :> 2) @@ (p3 :> 3)
+    \/ x = (p1 :> 2) @@ (p2 :> 3) @@ (p3 :> 1)
+    \/ x = (p1 :> 3) @@ (p2 :> 1) @@ (p3 :> 2)
+Next == UNCHANGED x
+====
+"#;
+    let base_cfg = "CONSTANTS p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let r1 = check_temp("SymCtrlInt", int_tla, base_cfg, &o1, Limits::default()).expect("int w1");
+    let r4 = check_temp("SymCtrlInt", int_tla, base_cfg, &o4, Limits::default()).expect("int w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 4));
+
+    let model_tla = r#"---- MODULE SymCtrlModel ----
+EXTENDS TLC
+CONSTANTS a_1, a_2, a_3, p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> a_1) @@ (p2 :> a_2) @@ (p3 :> a_3)
+    \/ x = (p1 :> a_2) @@ (p2 :> a_3) @@ (p3 :> a_1)
+    \/ x = (p1 :> a_3) @@ (p2 :> a_1) @@ (p3 :> a_2)
+Next == UNCHANGED x
+====
+"#;
+    let model_cfg = "CONSTANTS a_1 = a_1\n          a_2 = a_2\n          a_3 = a_3\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let r1 =
+        check_temp("SymCtrlModel", model_tla, model_cfg, &o1, Limits::default()).expect("model w1");
+    let r4 =
+        check_temp("SymCtrlModel", model_tla, model_cfg, &o4, Limits::default()).expect("model w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 4));
+
+    // Records under a cyclic ring permutation p1 -> p2 -> p3 -> p1
+    let rec_tla = r#"---- MODULE SymCtrlRec ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> [k |-> 1, peer |-> p2]) @@ (p2 :> [k |-> 2, peer |-> p3]) @@ (p3 :> [k |-> 3, peer |-> p1])
+    \/ x = (p1 :> [k |-> 3, peer |-> p2]) @@ (p2 :> [k |-> 1, peer |-> p3]) @@ (p3 :> [k |-> 2, peer |-> p1])
+    \/ x = (p1 :> [k |-> 2, peer |-> p2]) @@ (p2 :> [k |-> 3, peer |-> p3]) @@ (p3 :> [k |-> 1, peer |-> p1])
+Next == UNCHANGED x
+====
+"#;
+    let r1 = check_temp("SymCtrlRec", rec_tla, base_cfg, &o1, Limits::default()).expect("rec w1");
+    let r4 = check_temp("SymCtrlRec", rec_tla, base_cfg, &o4, Limits::default()).expect("rec w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 4));
+
+    // 2. Wide parallel (>32 states) control: 40 initial states each stepping to a 3-state orbit
+    // collapses to 40 + 40 = 80 distinct states on both 1 and 4 workers.
+    let par_ctrl_tla = r#"---- MODULE SymCtrlPar ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3
+VARIABLES id, x
+Sym == Permutations({p1, p2, p3})
+Init == id \in 0..39 /\ x = [k |-> 0, peer |-> p1]
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> [k |-> 1, peer |-> p2]) @@ (p2 :> [k |-> 2, peer |-> p3]) @@ (p3 :> [k |-> 3, peer |-> p1])
+       \/ x' = (p1 :> [k |-> 3, peer |-> p2]) @@ (p2 :> [k |-> 1, peer |-> p3]) @@ (p3 :> [k |-> 2, peer |-> p1])
+       \/ x' = (p1 :> [k |-> 2, peer |-> p2]) @@ (p2 :> [k |-> 3, peer |-> p3]) @@ (p3 :> [k |-> 1, peer |-> p1])
+====
+"#;
+    let r1 =
+        check_temp("SymCtrlPar", par_ctrl_tla, base_cfg, &o1, Limits::default()).expect("par w1");
+    let r4 =
+        check_temp("SymCtrlPar", par_ctrl_tla, base_cfg, &o4, Limits::default()).expect("par w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!(r1.stats.distinct, 80);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated, r1.stats.depth),
+        (r4.stats.distinct, r4.stats.generated, r4.stats.depth)
+    );
+}

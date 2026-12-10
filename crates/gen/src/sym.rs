@@ -14,6 +14,7 @@
 //! other remaps, keeps the whole group's images
 
 use crate::cv::{CV, R, Sym, Univ};
+use crate::stage::TlcOrder;
 use crate::ty::{Edge, KeySeg, Lay, Layout, Pos, Ty, clog2};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -1006,14 +1007,468 @@ fn table_const(name: &str, ty: &str, items: Vec<String>, zero: &str) -> String {
     )
 }
 
+/// Whether TLC's `compareTo` can stop (or depend on built form) when comparing two distinct
+/// values from `xs`
+fn values_incomparable(xs: &[CV], ord: &TlcOrder) -> bool {
+    if xs.len() < 2 {
+        return false;
+    }
+    if crate::stage::sort_stops(xs, ord) {
+        return true;
+    }
+    form_ambiguous(xs)
+}
+
+/// Whether `xs` contains two values whose `CV` form erases a TLC representation distinction
+/// that decides whether `compareTo` stops:
+/// - a non-empty record vs `<<>>` (which may have been built as an empty interval function
+///   whose `toRcd()` stops TLC), or
+/// - an equal-length consecutive-integer function vs a function with an untyped model key
+///   (where an `IntervalValue` domain stops TLC while a listed domain succeeds).
+fn form_ambiguous(xs: &[CV]) -> bool {
+    if xs.len() < 2 {
+        return false;
+    }
+    // Fast path: scalar values have no erased function/record/set form.
+    if xs
+        .iter()
+        .all(|v| matches!(v, CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_)))
+    {
+        return false;
+    }
+    let mut has_rec = false;
+    let mut has_empty_tup = false;
+    let mut intv_lens: BTreeSet<usize> = BTreeSet::new();
+    let mut untyped_lens: BTreeSet<usize> = BTreeSet::new();
+    type RecGroups<'a> = BTreeMap<Vec<&'a str>, Vec<&'a [(String, CV)]>>;
+    type FunGroups<'a> = BTreeMap<Vec<&'a CV>, Vec<&'a [(CV, CV)]>>;
+    let mut recs_by_fields: RecGroups<'_> = BTreeMap::new();
+    let mut funs_by_dom: FunGroups<'_> = BTreeMap::new();
+    let mut tups_by_len: BTreeMap<usize, Vec<&[CV]>> = BTreeMap::new();
+    let mut sets_by_len: BTreeMap<usize, Vec<CV>> = BTreeMap::new();
+
+    for v in xs {
+        match v {
+            CV::Rec(fs) if !fs.is_empty() => {
+                has_rec = true;
+                let keys: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                recs_by_fields.entry(keys).or_default().push(fs);
+            }
+            CV::Tup(ts) if ts.is_empty() => {
+                has_empty_tup = true;
+            }
+            CV::Tup(ts) => {
+                intv_lens.insert(ts.len());
+                tups_by_len.entry(ts.len()).or_default().push(ts);
+            }
+            CV::Fun(kv) if !kv.is_empty() => {
+                let consecutive = kv.iter().enumerate().all(|(i, (k, _))| {
+                    matches!((k, &kv[0].0), (CV::Int(n), CV::Int(lo)) if *n == lo + i as i64)
+                });
+                if consecutive {
+                    intv_lens.insert(kv.len());
+                }
+                if kv
+                    .iter()
+                    .any(|(k, _)| matches!(k, CV::Model(m) if crate::cv::model_type(m).is_none()))
+                {
+                    untyped_lens.insert(kv.len());
+                }
+                let dom: Vec<&CV> = kv.iter().map(|(k, _)| k).collect();
+                funs_by_dom.entry(dom).or_default().push(kv);
+            }
+            CV::Set(es) => {
+                sets_by_len
+                    .entry(es.len())
+                    .or_default()
+                    .extend(es.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    if (has_rec && has_empty_tup) || intv_lens.iter().any(|n| untyped_lens.contains(n)) {
+        return true;
+    }
+    for group in recs_by_fields.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for i in 0..group[0].len() {
+            let col: Vec<CV> = group.iter().map(|fs| fs[i].1.clone()).collect();
+            if form_ambiguous(&col) {
+                return true;
+            }
+        }
+    }
+    for group in funs_by_dom.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for i in 0..group[0].len() {
+            let col: Vec<CV> = group.iter().map(|kv| kv[i].1.clone()).collect();
+            if form_ambiguous(&col) {
+                return true;
+            }
+        }
+    }
+    for group in tups_by_len.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for i in 0..group[0].len() {
+            let col: Vec<CV> = group.iter().map(|ts| ts[i].clone()).collect();
+            if form_ambiguous(&col) {
+                return true;
+            }
+        }
+    }
+    for es in sets_by_len.values() {
+        if form_ambiguous(es) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_univ_comparable(u: &Univ, ord: &TlcOrder, path: &str) -> R<()> {
+    if values_incomparable(&u.list, ord) {
+        return Err(format!(
+            "{path}: SYMMETRY compares values of incomparable types under TLC's order, which the compiled canonicalizer does not reproduce"
+        ));
+    }
+    Ok(())
+}
+
+fn check_pair_comparable(a: &CV, b: &CV, ord: &TlcOrder, path: &str) -> R<()> {
+    if a != b && values_incomparable(&[a.clone(), b.clone()], ord) {
+        return Err(format!(
+            "{path}: SYMMETRY compares {a} with its incomparable image {b} under TLC's order, which the compiled canonicalizer does not reproduce"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that all subsets of a `Ty::Map` key universe `keys` form mutually comparable function
+/// domains under TLC's `compareTo`. In addition to key-vs-key comparability, mixing strings with
+/// non-strings risks `RecordValue.toRcd()` failing against a non-record function, and mixing
+/// integers with untyped model values risks an `IntervalValue` domain rejecting the model key.
+fn check_map_keys_comparable(keys: &Univ, ord: &TlcOrder, path: &str) -> R<()> {
+    check_univ_comparable(keys, ord, path)?;
+    let has_str = keys.list.iter().any(|k| matches!(k, CV::Str(_)));
+    let has_non_str = keys.list.iter().any(|k| !matches!(k, CV::Str(_)));
+    if has_str && has_non_str {
+        return Err(format!(
+            "{path}: SYMMETRY compares variable-domain functions mixing string and non-string keys, which TLC may stop on"
+        ));
+    }
+    let has_int = keys.list.iter().any(|k| matches!(k, CV::Int(_)));
+    let has_untyped_model = keys
+        .list
+        .iter()
+        .any(|k| matches!(k, CV::Model(m) if crate::cv::model_type(m).is_none()));
+    if has_int && has_untyped_model {
+        return Err(format!(
+            "{path}: SYMMETRY compares variable-domain functions mixing integer and untyped model keys, where TLC's interval and listed forms diverge"
+        ));
+    }
+    Ok(())
+}
+
+fn check_var_shapes_comparable(shapes: &Univ, ord: &TlcOrder, path: &str) -> R<()> {
+    let has_rec = shapes.list.iter().any(|s| matches!(s, CV::Set(_)));
+    let atoms: Vec<CV> = shapes
+        .list
+        .iter()
+        .filter(|s| !matches!(s, CV::Set(_)))
+        .cloned()
+        .collect();
+    if has_rec
+        && atoms
+            .iter()
+            .any(|a| !matches!(a, CV::Model(m) if crate::cv::model_type(m).is_none()))
+    {
+        return Err(format!(
+            "{path}: SYMMETRY compares variant records with an incomparable value, which TLC stops on"
+        ));
+    }
+    if values_incomparable(&atoms, ord) {
+        return Err(format!(
+            "{path}: SYMMETRY compares incomparable variant values under TLC's order, which the compiled canonicalizer does not reproduce"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `p` fixes every value of `t`, without touching layout positions
+fn ty_fixed(t: &Ty, p: &Perm, path: &str) -> R<bool> {
+    Ok(match t {
+        Ty::Dyn => false,
+        Ty::Int { .. } | Ty::Bool => true,
+        Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, p, path)?),
+        Ty::Var { shapes, fields } => {
+            let mut all = is_id(&remap(shapes, p, path)?);
+            for (n, ft) in fields {
+                all &= ty_fixed(ft, p, &format!("{path}.{n}"))?;
+            }
+            all
+        }
+        Ty::Rec(fs) => {
+            let mut all = true;
+            for (n, ft) in fs {
+                all &= ty_fixed(ft, p, &format!("{path}.{n}"))?;
+            }
+            all
+        }
+        Ty::Fun(kv) => {
+            let mut all = true;
+            for (k, ft) in kv {
+                all &= apply(k, p) == *k;
+                all &= ty_fixed(ft, p, &format!("{path}[{k}]"))?;
+            }
+            all
+        }
+        Ty::Map { keys, val } => is_id(&remap(keys, p, path)?) && ty_fixed(val, p, path)?,
+        Ty::Seq { cap: Some(0), .. } => true,
+        Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => ty_fixed(elem, p, path)?,
+    })
+}
+
+/// Verifies that comparing a state with its image under `p` never requires TLC's `compareTo` to
+/// compare incomparable values at `path`. When `moved` is true, an enclosing function or map
+/// moves a different slot into this position so any two values of `t` may be compared; when
+/// `moved` is false, a value is compared only with its own image under `p` (except inside sets
+/// and maps whose domains re-sort across orbits).
+fn check_ty(t: &Ty, p: &Perm, ord: &TlcOrder, moved: bool, path: &str) -> R<()> {
+    match t {
+        Ty::Int { .. } | Ty::Bool => Ok(()),
+        Ty::Dyn => {
+            if moved {
+                Err(format!(
+                    "{path}: SYMMETRY moves an interned value across slots, where TLC's comparison order is not checked statically"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Ty::Enum(u) => {
+            if moved {
+                check_univ_comparable(u, ord, path)
+            } else {
+                for x in &u.list {
+                    let y = apply(x, p);
+                    if y != *x {
+                        check_pair_comparable(x, &y, ord, path)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        Ty::Set(u) => {
+            if moved || !is_id(&remap(u, p, path)?) {
+                check_univ_comparable(u, ord, path)
+            } else {
+                Ok(())
+            }
+        }
+        Ty::Rec(fs) => {
+            for (n, ft) in fs {
+                check_ty(ft, p, ord, moved, &format!("{path}.{n}"))?;
+            }
+            Ok(())
+        }
+        Ty::Fun(kv) => {
+            if moved || kv.iter().any(|(k, _)| apply(k, p) != *k) {
+                let ks: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
+                if values_incomparable(&ks, ord) {
+                    return Err(format!(
+                        "{path}: SYMMETRY compares functions with incomparable domain keys under TLC's order, which the compiled canonicalizer does not reproduce"
+                    ));
+                }
+            }
+            for (k, ft) in kv {
+                let child_moved = moved || apply(k, p) != *k;
+                check_ty(ft, p, ord, child_moved, &format!("{path}[{k}]"))?;
+            }
+            Ok(())
+        }
+        Ty::Seq { cap: Some(0), .. } => Ok(()),
+        Ty::Seq { elem, .. } => check_ty(elem, p, ord, moved, path),
+        Ty::Sparse { elem, .. } => {
+            if moved || !ty_fixed(elem, p, path)? {
+                check_ty(elem, p, ord, true, path)
+            } else {
+                Ok(())
+            }
+        }
+        Ty::Map { keys, val } => {
+            let keys_moved = moved || !is_id(&remap(keys, p, path)?);
+            if keys_moved {
+                check_map_keys_comparable(keys, ord, path)?;
+            }
+            check_ty(val, p, ord, keys_moved, path)
+        }
+        Ty::Var { shapes, fields } => {
+            if moved {
+                check_var_shapes_comparable(shapes, ord, path)?;
+            } else {
+                for x in &shapes.list {
+                    if !matches!(x, CV::Set(_)) {
+                        let y = apply(x, p);
+                        if y != *x {
+                            check_pair_comparable(x, &y, ord, path)?;
+                        }
+                    }
+                }
+            }
+            for (n, ft) in fields {
+                check_ty(ft, p, ord, moved, &format!("{path}.{n}"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_lay(lay: &Lay, p: &Perm, ord: &TlcOrder, moved: bool, path: &str) -> R<()> {
+    match lay {
+        Lay::Leaf(_, t) | Lay::Wide(_, t) => check_ty(t, p, ord, moved, path),
+        Lay::Set(u, _) => {
+            if moved || !is_id(&remap(u, p, path)?) {
+                check_univ_comparable(u, ord, path)
+            } else {
+                Ok(())
+            }
+        }
+        Lay::Sparse(t, _, _) => {
+            let Ty::Sparse { elem, .. } = &**t else {
+                return Ok(());
+            };
+            if moved || !ty_fixed(elem, p, path)? {
+                check_ty(elem, p, ord, true, path)
+            } else {
+                Ok(())
+            }
+        }
+        Lay::Rec(fs) => {
+            for (n, child) in fs {
+                check_lay(child, p, ord, moved, &format!("{path}.{n}"))?;
+            }
+            Ok(())
+        }
+        Lay::Fun(kv) => {
+            if moved || kv.iter().any(|(k, _)| apply(k, p) != *k) {
+                let ks: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
+                if values_incomparable(&ks, ord) {
+                    return Err(format!(
+                        "{path}: SYMMETRY compares functions with incomparable domain keys under TLC's order, which the compiled canonicalizer does not reproduce"
+                    ));
+                }
+            }
+            for (k, child) in kv {
+                let child_moved = moved || apply(k, p) != *k;
+                check_lay(child, p, ord, child_moved, &format!("{path}[{k}]"))?;
+            }
+            Ok(())
+        }
+        Lay::Map { keys, val, .. } => {
+            let keys_moved = moved || !is_id(&remap(keys, p, path)?);
+            if keys_moved {
+                check_map_keys_comparable(keys, ord, path)?;
+            }
+            check_ty(val, p, ord, keys_moved, path)
+        }
+    }
+}
+
+/// Closes `xs` under the symmetry group generated by `gens`, returning `None` if the orbit
+/// closure grows past the static check budget.
+fn sym_closure(xs: &[CV], gens: &[Perm]) -> Option<Vec<CV>> {
+    const LIMIT: usize = 4096;
+    let mut seen: BTreeSet<CV> = xs.iter().cloned().collect();
+    if seen.len() > LIMIT {
+        return None;
+    }
+    let mut frontier: Vec<CV> = seen.iter().cloned().collect();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for x in &frontier {
+            for p in gens {
+                let y = apply(x, p);
+                if seen.insert(y.clone()) {
+                    if seen.len() > LIMIT {
+                        return None;
+                    }
+                    next.push(y);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Some(seen.into_iter().collect())
+}
+
+/// Whether every pair of values in the symmetry closure of the constant set `s` under `gens` is
+/// guaranteed mutually comparable in TLC's `compareTo` (used to prove an interned `Ty::Dyn` state
+/// variable safe under `SYMMETRY`).
+pub fn set_values_comparable(s: &CV, gens: &[Perm], ord: &TlcOrder) -> bool {
+    match s {
+        CV::Set(xs) => {
+            sym_closure(xs, gens).is_some_and(|closed| !values_incomparable(&closed, ord))
+        }
+        CV::Sym(sym) => match &**sym {
+            Sym::Nat | Sym::Int | Sym::Str | Sym::Interval(..) => true,
+            Sym::Seq(elem) | Sym::Subset(elem) | Sym::Perms(elem) | Sym::Unlisted(elem) => {
+                set_values_comparable(elem, gens, ord)
+            }
+            Sym::Diff(base, _) => set_values_comparable(base, gens, ord),
+            Sym::Product(parts) => parts.iter().all(|p| set_values_comparable(p, gens, ord)),
+            Sym::RecSet(fs) => fs.iter().all(|(_, f)| set_values_comparable(f, gens, ord)),
+            Sym::FuncSet(dom, range) => {
+                !matches!(dom, CV::Sym(x) if matches!(**x, Sym::Any))
+                    && set_values_comparable(dom, gens, ord)
+                    && set_values_comparable(range, gens, ord)
+            }
+            Sym::Cup(parts) => {
+                let untyped_models = |c: &CV| match c {
+                    CV::Set(xs) => sym_closure(xs, gens).is_some_and(|closed| {
+                        closed.iter().all(
+                            |x| matches!(x, CV::Model(m) if crate::cv::model_type(m).is_none()),
+                        )
+                    }),
+                    _ => false,
+                };
+                let rest: Vec<&CV> = parts.iter().filter(|p| !untyped_models(p)).collect();
+                match rest.as_slice() {
+                    [] => true,
+                    [only] => set_values_comparable(only, gens, ord),
+                    many => {
+                        // Disjoint record-set shapes compare by field names without clashing.
+                        let mut shapes: BTreeSet<Vec<&str>> = BTreeSet::new();
+                        for p in many {
+                            let CV::Sym(s) = p else { return false };
+                            let Sym::RecSet(fs) = &**s else { return false };
+                            let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                            if !shapes.insert(names) || !set_values_comparable(p, gens, ord) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                }
+            }
+            Sym::Any => false,
+        },
+        _ => false,
+    }
+}
+
 /// Rust source for `canon`, the least of a state and its images under `group`. Each image
 /// is a few masked shifts and table lookups per word, read from tables rather than unrolled,
 /// so code size does not grow with the group. Images are built a word at a time and
 /// compared with the least so far as they go, so most stop after their first word
-pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
+pub fn canon_src(layout: &Layout, group: &[Perm], ord: &TlcOrder) -> R<String> {
     let mut tables = HashMap::new();
     let mut flat = Vec::new();
-    let images = images(layout, group, &mut tables, &mut flat)?;
+    let images = images(layout, group, ord, &mut tables, &mut flat)?;
     Ok(tables_src(layout, &[images], &flat))
 }
 
@@ -1022,6 +1477,7 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
 fn images(
     layout: &Layout,
     group: &[Perm],
+    ord: &TlcOrder,
     tables: &mut HashMap<Vec<u64>, u32>,
     flat: &mut Vec<u64>,
 ) -> R<Vec<Image>> {
@@ -1038,6 +1494,7 @@ fn images(
         };
         for (n, l) in &layout.vars {
             e.mv(l, l, n)?;
+            check_lay(l, p, ord, false, n)?;
         }
         out.push(Image {
             perm: p.clone(),
@@ -1109,14 +1566,14 @@ fn decimal_product(xs: &[usize]) -> String {
 /// `canon` for the group the generators `gens` generate: factor by factor when the group is a
 /// direct product whose factors' images are independent over `layout` ([`independent`]), else
 /// over every element of the group
-pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
+pub fn canon(layout: &Layout, gens: &[Perm], ord: &TlcOrder) -> R<Canon> {
     let comps = components(gens);
     if comps.len() > 1 {
         let mut tables = HashMap::new();
         let mut flat = Vec::new();
         let mut factors = Vec::new();
         for c in &comps {
-            factors.push(images(layout, &group(c)?, &mut tables, &mut flat)?);
+            factors.push(images(layout, &group(c)?, ord, &mut tables, &mut flat)?);
         }
         if independent(&factors, layout.words) {
             return Ok(Canon {
@@ -1129,7 +1586,7 @@ pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
     }
     let g = group(gens)?;
     Ok(Canon {
-        src: canon_src(layout, &g)?,
+        src: canon_src(layout, &g, ord)?,
         walk: Walk::Whole { order: g.len() + 1 },
     })
 }
@@ -1888,11 +2345,12 @@ pub(crate) mod test_support {
         reachable: &[Vec<u64>],
         random: usize,
     ) -> R<Differential> {
+        let ord = crate::stage::TlcOrder::default();
         let (mut tables, mut flat) = (HashMap::new(), Vec::new());
-        let whole = images(layout, &group(gens)?, &mut tables, &mut flat)?;
+        let whole = images(layout, &group(gens)?, &ord, &mut tables, &mut flat)?;
         let factors: Vec<Vec<Image>> = components(gens)
             .iter()
-            .map(|c| images(layout, &group(c)?, &mut tables, &mut flat))
+            .map(|c| images(layout, &group(c)?, &ord, &mut tables, &mut flat))
             .collect::<R<_>>()?;
         let words = layout.words;
         let factored = factors.len() > 1 && independent(&factors, words);
@@ -1956,8 +2414,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::{canon_src, generators};
-    use crate::cv::CV;
+    use super::{canon_src, generators, set_values_comparable};
+    use crate::cv::{CV, Sym, Univ};
+    use crate::stage::TlcOrder;
     use crate::ty::{Lay, Layout, Pos, Ty};
     use std::rc::Rc;
 
@@ -1993,14 +2452,220 @@ mod tests {
             table: Vec::new(),
             arena_temps: None,
         };
+        let ord = TlcOrder::default();
         let group = generators(&[CV::Model("a".into()), CV::Model("b".into())]).unwrap();
-        let err = canon_src(&layout(sparse(1, 10000)), &group)
+        let err = canon_src(&layout(sparse(1, 10000)), &group, &ord)
             .expect_err("sparse sets of different encodings must be refused");
         assert!(
             err.contains("f[a]: its type differs from its symmetric image's"),
             "{err}"
         );
         // the same encoding at both keys copies slot by slot
-        assert!(canon_src(&layout(sparse(0, 9999)), &group).is_ok());
+        assert!(canon_src(&layout(sparse(0, 9999)), &group, &ord).is_ok());
+    }
+
+    #[test]
+    fn symmetry_refuses_incomparable_types_and_keeps_comparable_ones() {
+        let ord = TlcOrder::default();
+        let group = generators(&[CV::Model("p1".into()), CV::Model("p2".into())]).unwrap();
+        let pos = |w, width| Pos {
+            id: w,
+            w,
+            off: 0,
+            width,
+        };
+
+        // 1. Moved enum mixing incomparable values (a_1 vs b_1, FALSE vs 0) must be refused.
+        let bad_enum = Rc::new(Univ::new(vec![
+            CV::Model("a_1".into()),
+            CV::Model("b_1".into()),
+        ]));
+        let fun_enum = |u: Rc<Univ>| Layout {
+            vars: vec![(
+                "x".into(),
+                Lay::Fun(vec![
+                    (
+                        CV::Model("p1".into()),
+                        Lay::Leaf(pos(0, 1), Ty::Enum(u.clone())),
+                    ),
+                    (CV::Model("p2".into()), Lay::Leaf(pos(1, 1), Ty::Enum(u))),
+                ]),
+            )],
+            words: 2,
+            table: Vec::new(),
+            arena_temps: None,
+        };
+        let err = canon_src(&fun_enum(bad_enum), &group, &ord)
+            .expect_err("differently-typed model values under moved keys must be refused");
+        assert!(err.contains("incomparable"), "{err}");
+
+        // Same-type model values under moved keys remain allowed.
+        let ok_enum = Rc::new(Univ::new(vec![
+            CV::Model("a_1".into()),
+            CV::Model("a_2".into()),
+        ]));
+        assert!(canon_src(&fun_enum(ok_enum), &group, &ord).is_ok());
+
+        // 2. Moved Lay::Map with incomparable key universe ({FALSE, 0}) must be refused.
+        let bad_keys = Rc::new(Univ::new(vec![CV::Bool(false), CV::Int(0)]));
+        let fun_map = |keys: Rc<Univ>| Layout {
+            vars: vec![(
+                "x".into(),
+                Lay::Fun(vec![
+                    (
+                        CV::Model("p1".into()),
+                        Lay::Map {
+                            keys: keys.clone(),
+                            dom: vec![pos(0, 2)],
+                            vals: vec![pos(1, 0), pos(2, 0)],
+                            val: Ty::int_range(1, 1),
+                        },
+                    ),
+                    (
+                        CV::Model("p2".into()),
+                        Lay::Map {
+                            keys,
+                            dom: vec![pos(3, 2)],
+                            vals: vec![pos(4, 0), pos(5, 0)],
+                            val: Ty::int_range(1, 1),
+                        },
+                    ),
+                ]),
+            )],
+            words: 6,
+            table: Vec::new(),
+            arena_temps: None,
+        };
+        let err = canon_src(&fun_map(bad_keys), &group, &ord)
+            .expect_err("moved map with mixed Bool/Int keys must be refused");
+        assert!(err.contains("incomparable"), "{err}");
+
+        // Map with uniform integer keys remains allowed.
+        let ok_keys = Rc::new(Univ::new(vec![CV::Int(0), CV::Int(1)]));
+        assert!(canon_src(&fun_map(ok_keys), &group, &ord).is_ok());
+
+        // 3. Moved Lay::Set with incomparable universe ({FALSE, 0}) must be refused.
+        let bad_set = Rc::new(Univ::new(vec![CV::Bool(false), CV::Int(0)]));
+        let fun_set = Layout {
+            vars: vec![(
+                "x".into(),
+                Lay::Fun(vec![
+                    (
+                        CV::Model("p1".into()),
+                        Lay::Set(bad_set.clone(), vec![pos(0, 2)]),
+                    ),
+                    (CV::Model("p2".into()), Lay::Set(bad_set, vec![pos(1, 2)])),
+                ]),
+            )],
+            words: 2,
+            table: Vec::new(),
+            arena_temps: None,
+        };
+        let err = canon_src(&fun_set, &group, &ord)
+            .expect_err("moved bitset with mixed Bool/Int universe must be refused");
+        assert!(err.contains("incomparable"), "{err}");
+
+        // 4. Fixed variable outside the symmetry group holding mixed values stays allowed.
+        let fixed_mixed = Layout {
+            vars: vec![
+                (
+                    "fixed".into(),
+                    Lay::Leaf(
+                        pos(0, 1),
+                        Ty::Enum(Rc::new(Univ::new(vec![CV::Bool(false), CV::Int(0)]))),
+                    ),
+                ),
+                (
+                    "p".into(),
+                    Lay::Leaf(
+                        pos(1, 1),
+                        Ty::Enum(Rc::new(Univ::new(vec![
+                            CV::Model("p1".into()),
+                            CV::Model("p2".into()),
+                        ]))),
+                    ),
+                ),
+            ],
+            words: 2,
+            table: Vec::new(),
+            arena_temps: None,
+        };
+        assert!(canon_src(&fixed_mixed, &group, &ord).is_ok());
+
+        // 5. Moved Lay::Fun with incomparable domain keys (typed model vs int) must be refused.
+        let typed_group = super::group(&[super::Perm::from([
+            ("a_1".into(), "a_2".into()),
+            ("a_2".into(), "a_1".into()),
+        ])])
+        .unwrap();
+        let bad_fun_dom = Layout {
+            vars: vec![(
+                "x".into(),
+                Lay::Fun(vec![
+                    (
+                        CV::Model("a_1".into()),
+                        Lay::Leaf(pos(0, 2), Ty::int_range(1, 2)),
+                    ),
+                    (
+                        CV::Model("a_2".into()),
+                        Lay::Leaf(pos(1, 2), Ty::int_range(1, 2)),
+                    ),
+                    (CV::Int(0), Lay::Leaf(pos(2, 2), Ty::int_range(3, 3))),
+                ]),
+            )],
+            words: 3,
+            table: Vec::new(),
+            arena_temps: None,
+        };
+        let err = canon_src(&bad_fun_dom, &typed_group, &ord)
+            .expect_err("moved function with mixed typed-model and int keys must be refused");
+        assert!(err.contains("incomparable"), "{err}");
+
+        // 6. TypeOK set comparability helper for Ty::Dyn variables (including symmetry closure).
+        let swap_p = vec![super::Perm::from([
+            ("p1".into(), "p2".into()),
+            ("p2".into(), "p1".into()),
+        ])];
+        let swap_ab = vec![super::Perm::from([
+            ("a_1".into(), "b_1".into()),
+            ("b_1".into(), "a_1".into()),
+        ])];
+        let swap_aa = vec![super::Perm::from([
+            ("a_1".into(), "a_2".into()),
+            ("a_2".into(), "a_1".into()),
+        ])];
+        assert!(set_values_comparable(
+            &CV::Sym(Box::new(Sym::Seq(CV::Sym(Box::new(Sym::Seq(CV::Sym(
+                Box::new(Sym::Nat),
+            ))))))),
+            &swap_p,
+            &ord
+        ));
+        assert!(set_values_comparable(
+            &CV::Sym(Box::new(Sym::Seq(CV::Set(vec![
+                CV::Model("p1".into()),
+                CV::Model("p2".into()),
+            ])))),
+            &swap_p,
+            &ord
+        ));
+        assert!(!set_values_comparable(
+            &CV::Set(vec![CV::Bool(false), CV::Int(0)]),
+            &swap_p,
+            &ord
+        ));
+        assert!(
+            !set_values_comparable(
+                &CV::Sym(Box::new(Sym::Seq(CV::Set(vec![CV::Model("a_1".into())])))),
+                &swap_ab,
+                &ord
+            ),
+            "closure of {{a_1}} under a_1 <-> b_1 contains incomparable typed model values"
+        );
+        assert!(set_values_comparable(
+            &CV::Sym(Box::new(Sym::Seq(CV::Set(vec![CV::Model("a_1".into())])))),
+            &swap_aa,
+            &ord
+        ));
     }
 }
