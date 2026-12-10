@@ -709,7 +709,7 @@ impl Cache {
             };
             if !owned {
                 return Err(eyre!(
-                    "refusing to build into contaminated or symlinked build directory {}: contains unexpected or symlinked entries",
+                    "refusing to build into contaminated or symlinked build directory {}: contains unexpected or symlinked entries; move the directory aside to let warpspec rebuild it",
                     path.display()
                 ));
             }

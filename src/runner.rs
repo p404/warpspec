@@ -366,8 +366,18 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
     })
 }
 
+/// Variables naming a rustc wrapper, from the environment or as overrides of a cargo
+/// config's `build.rustc-wrapper` and `build.rustc-workspace-wrapper`
+pub(crate) const RUSTC_WRAPPER_VARS: [&str; 4] = [
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+];
+
 /// `cargo` without the variables that would move the nested build's output away from
-/// `target/release`, such as an enclosing `cargo run`'s target directory
+/// `target/release`, such as an enclosing `cargo run`'s target directory, and with no rustc
+/// wrapper
 pub(crate) fn cargo() -> Command {
     let mut cmd = Command::new("cargo");
     for var in [
@@ -376,6 +386,12 @@ pub(crate) fn cargo() -> Command {
         "CARGO_BUILD_TARGET",
     ] {
         cmd.env_remove(var);
+    }
+    // a wrapper such as kache or sccache writes its own files into the build directory, which
+    // the cache then refuses as contaminated; an empty value also overrides a cargo config's
+    // wrapper, which removing the variable would leave in force
+    for var in RUSTC_WRAPPER_VARS {
+        cmd.env(var, "");
     }
     cmd
 }
@@ -1223,6 +1239,32 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_cargo_clears_rustc_wrappers_and_target_overrides() {
+        let cmd = cargo();
+        let env = |name: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for wrapper in [
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            // empty, not removed, so it also overrides a cargo config's wrapper
+            assert_eq!(env(wrapper), Some(Some(String::new())), "{wrapper}");
+        }
+        for var in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_BUILD_TARGET",
+        ] {
+            assert_eq!(env(var), Some(None), "{var}");
+        }
+    }
 
     #[test]
     fn rust_flags_select_their_own_runner() {

@@ -2515,7 +2515,8 @@ fn an_interrupted_rustc_build_leaves_a_build_directory_the_next_check_reuses() {
         );
         assert_eq!(refused.status.code(), Some(1), "{rel}: {said}");
         assert!(
-            said.contains("refusing to build into contaminated or symlinked build directory"),
+            said.contains("refusing to build into contaminated or symlinked build directory")
+                && said.contains("move the directory aside to let warpspec rebuild it"),
             "{rel}: {said}"
         );
         run_ok(bare(&["cache", "clean", "--all", "--json", "--cache-dir"]).arg(&cache));
@@ -3835,4 +3836,72 @@ fn foreign_ptx_out_and_scratch_files_survive_prune_and_clean() {
         std::fs::read_to_string(&legacy_scratch).unwrap(),
         "do not remove\n"
     );
+}
+
+/// A rustc wrapper the caller names, in the environment or in a cargo config above the cache,
+/// never runs in the nested runner build. A wrapper such as kache writes its own files into the
+/// build directory, which the next model's build then refused as contaminated
+#[cfg(unix)]
+#[test]
+fn rustc_runner_builds_ignore_the_callers_rustc_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let ran = t.path().join("wrapper-ran");
+    let wrapper = t.path().join("wrapper.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexec \"$@\"\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // cargo reads this config from the nested build's directory under the cache
+    std::fs::create_dir(t.path().join(".cargo")).unwrap();
+    std::fs::write(
+        t.path().join(".cargo/config.toml"),
+        format!(
+            "[build]\nrustc-wrapper = '{0}'\nrustc-workspace-wrapper = '{0}'\n",
+            wrapper.display()
+        ),
+    )
+    .unwrap();
+    let a = spec(t.path(), "WrappedA", 3);
+    let b = spec(t.path(), "WrappedB", 4);
+
+    // the first build sees the wrapper only in the cargo config, the second in both
+    for (tla, n, in_env) in [(&a, 3, false), (&b, 4, true)] {
+        let mut cmd = bare(&[
+            "check",
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--json",
+            "--cache-dir",
+        ]);
+        cmd.arg(&cache).arg(tla);
+        for var in [
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            if in_env {
+                cmd.env(var, &wrapper);
+            } else {
+                cmd.env_remove(var);
+            }
+        }
+        let out = json(&run_ok(&mut cmd));
+        assert_eq!(counts(&out).0, n, "{out}");
+        assert_eq!(out["cache"]["hit"], false, "{out}");
+        assert!(
+            !ran.exists(),
+            "the nested build ran the caller's rustc wrapper: {}",
+            std::fs::read_to_string(&ran).unwrap_or_default()
+        );
+    }
 }
