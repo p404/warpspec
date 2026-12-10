@@ -1809,7 +1809,29 @@ impl<'m, 'p> Search<'m, 'p> {
                         &mut next_level,
                         &mut buf,
                     )? {
-                        ParStep::Continue => {}
+                        ParStep::Continue => {
+                            // If coordinator-side fallback during the window (e.g. a fresh string
+                            // interned by tableau-atom evaluation or recomputed step atoms) grew
+                            // the interner past the pool's startup snapshot, finish the rest of
+                            // the search sequentially so workers never run with stale atom ranks.
+                            if self.prog.interner.ranked() > p.base_ranked {
+                                par_eligible = false;
+                                for (off, &i) in level[win_end..].iter().enumerate() {
+                                    if let Some(done) = self.expand_parent_seq(
+                                        win_end + off,
+                                        level.len(),
+                                        i,
+                                        depth,
+                                        &start,
+                                        &mut buf,
+                                        &mut next_level,
+                                    )? {
+                                        return Ok(done);
+                                    }
+                                }
+                                break;
+                            }
+                        }
                         ParStep::Done(verdict) => return Ok(*verdict),
                         ParStep::FallbackSeq => {
                             // Dynamic string interning occurred on a worker: re-run this
@@ -1881,6 +1903,7 @@ impl<'m, 'p> Search<'m, 'p> {
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<(Verdict, Option<Trace>)>> {
         let mut found: Option<Failure> = None;
+        let next_level_start = next_level.len();
         let s = self.nodes[i as usize].state.clone();
         if self.prog.uses_trace {
             let prefix = self.trace_records(i)?;
@@ -1954,8 +1977,15 @@ impl<'m, 'p> Search<'m, 'p> {
         if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
             return self.failed(Failure::Deadlock(i)).map(Some);
         }
+        // Match TLC (`Worker.doNextCheckLiveness` / `LiveCheck.addNextState`): only after
+        // every successor passes safety checks and the parent does not deadlock, register
+        // newly discovered successors and evaluate outgoing step atoms, source-only state
+        // atoms on `i`, and tableau state atoms on `i`'s newly discovered successors.
         if let Some(g) = &mut self.live {
-            g.expanded(self.m, i)?;
+            for &id in &next_level[next_level_start..] {
+                g.register_state(self.m, id, &self.nodes[id as usize].state, false)?;
+            }
+            g.expanded(self.m, i, &next_level[next_level_start..])?;
         }
         self.within_limits()?;
         Ok(None)
@@ -2253,13 +2283,30 @@ impl<'m, 'p> Search<'m, 'p> {
 
         // Phase B: deterministic commit in exact 1-worker parent/successor order.
         // Seen duplicates are matched directly against `self.seen` with zero deserialization!
+        let has_tableau_atoms = self
+            .live
+            .as_ref()
+            .is_some_and(|g| !g.plan.tableau_atoms.is_empty());
         let mut live_new_ids: Vec<u32> = Vec::new();
         let mut live_states_buf: Vec<u8> = Vec::new();
         let mut live_state_ranges: Vec<std::ops::Range<usize>> = Vec::new();
         let mut live_fresh = false;
-        type LiveEdge = (u32, Option<Label>, Result<Vec<u64>, SendFault>);
-        let mut live_parents: Vec<(u32, Vec<LiveEdge>)> = Vec::new();
-        let mut early_failure: Option<(Failure, u32)> = None;
+        let mut completed_live_new = 0usize;
+        let mut completed_live_buf = 0usize;
+        let mut completed_live_fresh = false;
+        type LiveEdge = (u32, Option<Label>, Option<Result<Vec<u64>, SendFault>>);
+        type LiveParent = (
+            u32,
+            std::ops::Range<usize>,
+            Option<Result<Vec<u64>, SendFault>>,
+            Vec<LiveEdge>,
+        );
+        let mut live_parents: Vec<LiveParent> = Vec::new();
+        enum EarlyStop {
+            Failure(Box<Failure>, u32),
+            Fault(Fault),
+        }
+        let mut early_stop: Option<EarlyStop> = None;
         let budget = self.m.budget();
 
         'commit: for (off, slot) in results.iter_mut().enumerate().take(win_end - win_start) {
@@ -2271,6 +2318,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let pbuf = &pr.buf;
             let parent_state = self.nodes[i as usize].state.clone();
             let mut committed_count = 0u64;
+            let parent_live_new_start = live_new_ids.len();
             let mut parent_pending: Vec<LiveEdge> = Vec::new();
 
             for (ei, entry) in pr.entries.into_iter().enumerate() {
@@ -2303,14 +2351,14 @@ impl<'m, 'p> Search<'m, 'p> {
                             par::decode_label(pbuf, &label, atoms, &self.prog.interner, budget)?;
                         self.stats.generated += committed_count;
                         self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
-                        early_failure = Some((
-                            Failure::Next(Broken {
+                        early_stop = Some(EarlyStop::Failure(
+                            Box::new(Failure::Next(Broken {
                                 from: i,
                                 action: Some(Rc::from(action.as_str())),
                                 message,
                                 cause,
                                 successor: Some((partial_vars, lbl)),
-                            }),
+                            })),
                             i,
                         ));
                         break 'commit;
@@ -2373,7 +2421,11 @@ impl<'m, 'p> Search<'m, 'p> {
                                 .copied(),
                         };
                         if let Some(e) = probe_err {
-                            return Err(e);
+                            if self.m.memory.stopped().is_some() || self.out_of_time() {
+                                return Err(e);
+                            }
+                            early_stop = Some(EarlyStop::Fault(e));
+                            break 'commit;
                         }
 
                         let (went_id, is_new, to) = if let Some(j) = found_seen {
@@ -2441,60 +2493,8 @@ impl<'m, 'p> Search<'m, 'p> {
                             let Seen { table, keys } = seen;
                             table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
                             next_level.push_within_capacity(id);
-                            if has_live {
-                                let r = par::materialize_wire_state(
-                                    s_wire,
-                                    &parent_state,
-                                    vars,
-                                    base_ranked,
-                                    &mut live_fresh,
-                                    &mut live_states_buf,
-                                );
-                                live_new_ids.push(id);
-                                live_state_ranges.push(r);
-                            }
                             (Some(id), true, id)
                         };
-
-                        if has_live && let Some(mut bits_res) = ebits {
-                            // Serial liveness evaluates step atoms on the RETAINED target state
-                            // (`self.nodes[to].state`), not a generated duplicate whose domain
-                            // form (`Dom`) may differ; recompute if `to` was Seen and non-identical.
-                            if !is_new
-                                && let Some(g) = &self.live
-                                && !g.plan.used_step.is_empty()
-                                && !par::wire_identical_state(
-                                    s_wire,
-                                    &parent_state,
-                                    &self.nodes[to as usize].state,
-                                    atoms,
-                                    &self.prog.interner,
-                                    budget,
-                                )?
-                            {
-                                bits_res = Recorder::eval_step_bits(
-                                    self.m,
-                                    &g.plan,
-                                    &parent_state,
-                                    &self.nodes[to as usize].state,
-                                )
-                                .map_err(|f| match f {
-                                    Fault::Unsupported(w) => SendFault::Unsupported(w),
-                                    Fault::MaybeEval(w) => SendFault::MaybeEval(w),
-                                    other => SendFault::MaybeEval(format!(
-                                        "an evaluation error outside a state: {other}"
-                                    )),
-                                });
-                            }
-                            let lbl = par::decode_label(
-                                pbuf,
-                                &action,
-                                atoms,
-                                &self.prog.interner,
-                                budget,
-                            )?;
-                            parent_pending.push((to, Some(lbl), bits_res));
-                        }
 
                         let breach_opt = if !is_new {
                             None
@@ -2504,7 +2504,11 @@ impl<'m, 'p> Search<'m, 'p> {
                             match deferred_invs.remove(&(off, ei)) {
                                 Some(InvResult::Ok(b)) => b,
                                 Some(InvResult::Fault(sf)) => {
-                                    return Err(self.apply_send_fault(sf));
+                                    if matches!(sf, SendFault::Memory(_) | SendFault::Limit) {
+                                        return Err(self.apply_send_fault(sf));
+                                    }
+                                    early_stop = Some(EarlyStop::Fault(self.apply_send_fault(sf)));
+                                    break 'commit;
                                 }
                                 Some(InvResult::InternedFresh) => {
                                     return Err(Fault::unsupported(
@@ -2540,7 +2544,10 @@ impl<'m, 'p> Search<'m, 'p> {
                             self.stats.generated += committed_count;
                             let queued = next_level.len() - usize::from(went_id.is_some());
                             self.stats.queue = (level.len() - at - 1 + queued) as u64;
-                            early_failure = Some((Failure::Invariant(k, at_fail, breach), i));
+                            early_stop = Some(EarlyStop::Failure(
+                                Box::new(Failure::Invariant(k, at_fail, breach)),
+                                i,
+                            ));
                             break 'commit;
                         }
                         match act_prop {
@@ -2570,11 +2577,64 @@ impl<'m, 'p> Search<'m, 'p> {
                                 self.stats.generated += committed_count;
                                 let queued = next_level.len() - usize::from(went_id.is_some());
                                 self.stats.queue = (level.len() - at - 1 + queued) as u64;
-                                early_failure =
-                                    Some((Failure::Property(PropertyKind::Action, k, at_fail), i));
+                                early_stop = Some(EarlyStop::Failure(
+                                    Box::new(Failure::Property(PropertyKind::Action, k, at_fail)),
+                                    i,
+                                ));
                                 break 'commit;
                             }
-                            Err(sf) => return Err(self.apply_send_fault(sf)),
+                            Err(sf) => {
+                                if matches!(sf, SendFault::Memory(_) | SendFault::Limit) {
+                                    return Err(self.apply_send_fault(sf));
+                                }
+                                early_stop = Some(EarlyStop::Fault(self.apply_send_fault(sf)));
+                                break 'commit;
+                            }
+                        }
+                        if has_live {
+                            if let Some(id) = went_id {
+                                live_new_ids.push(id);
+                                if has_tableau_atoms {
+                                    let r = par::materialize_wire_state(
+                                        s_wire,
+                                        &parent_state,
+                                        vars,
+                                        base_ranked,
+                                        &mut live_fresh,
+                                        &mut live_states_buf,
+                                    );
+                                    live_state_ranges.push(r);
+                                }
+                            }
+                            if let Some(bits_res) = ebits {
+                                // Serial liveness evaluates step atoms on the RETAINED target
+                                // state (`self.nodes[to].state`), not a generated duplicate whose
+                                // domain form (`Dom`) may differ; defer recomputation to the
+                                // per-parent flush if `to` was Seen and non-identical.
+                                let deferred_bits = if !is_new
+                                    && let Some(g) = &self.live
+                                    && !g.plan.used_step.is_empty()
+                                    && !par::wire_identical_state(
+                                        s_wire,
+                                        &parent_state,
+                                        &self.nodes[to as usize].state,
+                                        atoms,
+                                        &self.prog.interner,
+                                        budget,
+                                    )? {
+                                    None
+                                } else {
+                                    Some(bits_res)
+                                };
+                                let lbl = par::decode_label(
+                                    pbuf,
+                                    &action,
+                                    atoms,
+                                    &self.prog.interner,
+                                    budget,
+                                )?;
+                                parent_pending.push((to, Some(lbl), deferred_bits));
+                            }
                         }
                         self.within_limits()?;
                     }
@@ -2603,8 +2663,8 @@ impl<'m, 'p> Search<'m, 'p> {
                             let breach = send_breach_to_breach(sb);
                             self.stats.generated += committed_count;
                             self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
-                            early_failure = Some((
-                                Failure::Invariant(
+                            early_stop = Some(EarlyStop::Failure(
+                                Box::new(Failure::Invariant(
                                     k,
                                     At::Pruned {
                                         parent: Some(i),
@@ -2612,7 +2672,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                         action: Some(lbl),
                                     },
                                     breach,
-                                ),
+                                )),
                                 i,
                             ));
                             break 'commit;
@@ -2637,8 +2697,8 @@ impl<'m, 'p> Search<'m, 'p> {
                                 )?;
                                 self.stats.generated += committed_count;
                                 self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
-                                early_failure = Some((
-                                    Failure::Property(
+                                early_stop = Some(EarlyStop::Failure(
+                                    Box::new(Failure::Property(
                                         PropertyKind::Action,
                                         k,
                                         At::Pruned {
@@ -2646,12 +2706,18 @@ impl<'m, 'p> Search<'m, 'p> {
                                             state: state_list,
                                             action: Some(lbl),
                                         },
-                                    ),
+                                    )),
                                     i,
                                 ));
                                 break 'commit;
                             }
-                            Err(sf) => return Err(self.apply_send_fault(sf)),
+                            Err(sf) => {
+                                if matches!(sf, SendFault::Memory(_) | SendFault::Limit) {
+                                    return Err(self.apply_send_fault(sf));
+                                }
+                                early_stop = Some(EarlyStop::Fault(self.apply_send_fault(sf)));
+                                break 'commit;
+                            }
                         }
                         self.within_limits()?;
                     }
@@ -2659,7 +2725,11 @@ impl<'m, 'p> Search<'m, 'p> {
             }
 
             if let Some(sf) = pr.fault {
-                return Err(self.apply_send_fault(sf));
+                if matches!(sf, SendFault::Memory(_) | SendFault::Limit) {
+                    return Err(self.apply_send_fault(sf));
+                }
+                early_stop = Some(EarlyStop::Fault(self.apply_send_fault(sf)));
+                break 'commit;
             }
             if let Some(b) = pr.next_error {
                 self.stats.generated += pr.count;
@@ -2688,14 +2758,14 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     _ => None,
                 };
-                early_failure = Some((
-                    Failure::Next(Broken {
+                early_stop = Some(EarlyStop::Failure(
+                    Box::new(Failure::Next(Broken {
                         from: i,
                         action: b.action.map(|a| Rc::from(a.as_str())),
                         message: b.message,
                         cause: b.cause,
                         successor,
-                    }),
+                    })),
                     i,
                 ));
                 break 'commit;
@@ -2704,81 +2774,120 @@ impl<'m, 'p> Search<'m, 'p> {
             self.stats.generated += pr.count;
             self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
             if pr.count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
-                early_failure = Some((Failure::Deadlock(i), i));
+                early_stop = Some(EarlyStop::Failure(Box::new(Failure::Deadlock(i)), i));
                 break 'commit;
             }
             if has_live {
+                let live_new_range = parent_live_new_start..live_new_ids.len();
                 let stutter_bits = pr
                     .stutter_ebits
                     .expect("stutter ebits computed when live enabled");
-                parent_pending.push((i, None, stutter_bits));
+                parent_pending.push((i, None, Some(stutter_bits)));
                 parent_pending.sort_by_key(|&(t, ..)| t);
                 parent_pending.dedup_by_key(|&mut (t, ..)| t);
-                live_parents.push((i, parent_pending));
+                live_parents.push((i, live_new_range, pr.source_sbits, parent_pending));
+                completed_live_new = live_new_ids.len();
+                completed_live_buf = live_states_buf.len();
+                completed_live_fresh = live_fresh;
             }
             self.within_limits()?;
         }
 
-        // Flush liveness state atoms (in parallel) and precomputed edge atoms before
-        // returning any failure.
-        if has_live && (!live_new_ids.is_empty() || !live_parents.is_empty()) {
-            if !live_new_ids.is_empty() {
-                let live_res = if live_fresh {
-                    None
+        // Discard any new-state liveness work staged for a parent that stopped early, then
+        // flush completed parents in ascending parent order (for each parent: outgoing step
+        // atoms, source-only state atoms on the parent, then tableau state atoms on newly
+        // discovered successors), matching single-worker BFS and TLC (`LiveCheck.addNextState`).
+        if has_live {
+            live_new_ids.truncate(completed_live_new);
+            if has_tableau_atoms {
+                live_state_ranges.truncate(completed_live_new);
+                live_states_buf.truncate(completed_live_buf);
+                live_fresh = completed_live_fresh;
+            }
+        }
+        if has_live && !live_parents.is_empty() {
+            let mut par_tableau_bits =
+                if has_tableau_atoms && !live_new_ids.is_empty() && !live_fresh {
+                    let res = pool.eval_live_states(live_states_buf, live_state_ranges)?;
+                    (!res.interned_fresh).then_some(res.state_bits)
                 } else {
-                    Some(pool.eval_live_states(live_states_buf, live_state_ranges)?)
+                    None
                 };
-                match live_res {
-                    Some(res) if !res.interned_fresh => {
-                        for (id, bits_res) in live_new_ids.iter().zip(res.state_bits) {
-                            let bits = match bits_res {
-                                Ok(b) => b,
-                                Err(sf) => return Err(self.apply_send_fault(sf)),
-                            };
-                            if let Some(g) = &mut self.live {
-                                g.push_state_bits(
-                                    self.m,
-                                    *id,
-                                    &self.nodes[*id as usize].state,
-                                    false,
-                                    &bits,
-                                )?;
-                            }
-                        }
-                    }
-                    _ => {
-                        for id in &live_new_ids {
-                            if let Some(g) = &mut self.live {
-                                g.state(self.m, *id, &self.nodes[*id as usize].state, false)?;
-                            }
-                        }
+            for (from, new_range, source_sbits, edges) in live_parents {
+                for &id in &live_new_ids[new_range.clone()] {
+                    if let Some(g) = &mut self.live {
+                        g.register_state(self.m, id, &self.nodes[id as usize].state, false)?;
                     }
                 }
-            }
-            for (from, edges) in live_parents {
                 let mut resolved = Vec::with_capacity(edges.len());
                 for (to, lbl, bits_res) in edges {
                     let bits = match bits_res {
-                        Ok(b) => b,
-                        Err(sf) => return Err(self.apply_send_fault(sf)),
+                        Some(Ok(b)) => b,
+                        Some(Err(sf)) => return Err(self.apply_send_fault(sf)),
+                        None => {
+                            let g = self.live.as_ref().expect("has_live");
+                            Recorder::eval_step_bits(
+                                self.m,
+                                &g.plan,
+                                &self.nodes[from as usize].state,
+                                &self.nodes[to as usize].state,
+                            )?
+                        }
                     };
                     resolved.push((to, lbl, bits));
                 }
                 if let Some(g) = &mut self.live {
                     g.push_expanded_bits(self.m, from, resolved)?;
                 }
+                if let Some(sbits_res) = source_sbits {
+                    let bits = match sbits_res {
+                        Ok(b) => b,
+                        Err(sf) => return Err(self.apply_send_fault(sf)),
+                    };
+                    if let Some(g) = &mut self.live {
+                        g.merge_state_bits(from, &bits);
+                    }
+                } else if let Some(g) = &self.live {
+                    debug_assert!(g.plan.source_state.is_empty());
+                }
+                if has_tableau_atoms {
+                    if let Some(ref mut all_bits) = par_tableau_bits {
+                        for idx in new_range {
+                            let id = live_new_ids[idx];
+                            let bits = match std::mem::replace(&mut all_bits[idx], Ok(Vec::new())) {
+                                Ok(b) => b,
+                                Err(sf) => return Err(self.apply_send_fault(sf)),
+                            };
+                            if let Some(g) = &mut self.live {
+                                g.merge_state_bits(id, &bits);
+                            }
+                        }
+                    } else {
+                        for &id in &live_new_ids[new_range] {
+                            if let Some(g) = &mut self.live {
+                                g.eval_tableau_state(self.m, id)?;
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        if let Some((f, parent_id)) = early_failure {
-            let replay = match &f {
-                Failure::Invariant(_, _, Breach::Error { .. }) => {
-                    let s = self.nodes[parent_id as usize].state.clone();
-                    self.replay(parent_id, &s, depth, buf)?
+        if let Some(stop) = early_stop {
+            match stop {
+                EarlyStop::Fault(err) => return Err(err),
+                EarlyStop::Failure(f, parent_id) => {
+                    let f = *f;
+                    let replay = match &f {
+                        Failure::Invariant(_, _, Breach::Error { .. }) => {
+                            let s = self.nodes[parent_id as usize].state.clone();
+                            self.replay(parent_id, &s, depth, buf)?
+                        }
+                        _ => Replay::Quiet,
+                    };
+                    return Ok(ParStep::Done(Box::new(self.failed_after(f, replay)?)));
                 }
-                _ => Replay::Quiet,
-            };
-            return Ok(ParStep::Done(Box::new(self.failed_after(f, replay)?)));
+            }
         }
 
         Ok(ParStep::Continue)
@@ -2828,7 +2937,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 };
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
-                    g.state(self.m, id, &self.nodes[id as usize].state, true)?;
+                    g.init_state(self.m, id, &self.nodes[id as usize].state)?;
                 }
                 At::Kept(id)
             }
@@ -2941,7 +3050,7 @@ impl<'m, 'p> Search<'m, 'p> {
         /// Where the successor went, its state built only when a failure shows it
         enum Went {
             Pruned,
-            Seen,
+            Seen(u32),
             Kept(u32),
         }
         let went = if kept {
@@ -2954,21 +3063,13 @@ impl<'m, 'p> Search<'m, 'p> {
                 || Some(act.label()),
                 depth,
             )?;
-            let (went, to) = match admitted {
+            match admitted {
                 Admitted::New(id) => {
                     next_level.push_within_capacity(id);
-                    if let Some(g) = &mut self.live {
-                        g.state(self.m, id, &self.nodes[id as usize].state, false)?;
-                    }
-                    (Went::Kept(id), id)
+                    Went::Kept(id)
                 }
-                Admitted::Seen(j) => (Went::Seen, j),
-            };
-            // the liveness graph's edge, the step Next took to a state it keeps
-            if let Some(g) = &mut self.live {
-                g.edge(self.m, i, to, act.label(), || t.to_list())?;
+                Admitted::Seen(j) => Went::Seen(j),
             }
-            went
         } else {
             Went::Pruned
         };
@@ -2979,36 +3080,44 @@ impl<'m, 'p> Search<'m, 'p> {
                 state: t.to_list(),
                 action: Some(act.label()),
             },
-            Went::Seen => At::Seen {
+            Went::Seen(_) => At::Seen {
                 parent: i,
                 state: t.to_list(),
                 action: act.label(),
             },
         };
-        if self.checks == Checks::Temporal {
-            return Ok(None);
+        if self.checks != Checks::Temporal {
+            // TLC checks the invariants of a state it has not seen, then the PROPERTY's
+            // [][A]_v on every step it generates, at the level of the state the step leaves
+            if !matches!(went, Went::Seen(_))
+                && let Some((k, breach)) = self.invariants(t.st(), depth)?
+            {
+                return Ok(Some(Failure::Invariant(k, at(&went), breach)));
+            }
+            let popped = if self.prog.uses_trace && !self.prog.action_props.is_empty() {
+                self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
+            } else {
+                None
+            };
+            let prop_res = self
+                .properties(PropertyKind::Action, Some(s), t.st(), depth - 1)
+                .map(|opt| opt.map(|k| Failure::Property(PropertyKind::Action, k, at(&went))));
+            if let Some(rec) = popped
+                && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
+            {
+                p.push(rec);
+            }
+            if let Some(f) = prop_res? {
+                return Ok(Some(f));
+            }
         }
-        // TLC checks the invariants of a state it has not seen, then the PROPERTY's
-        // [][A]_v on every step it generates, at the level of the state the step leaves
-        if !matches!(went, Went::Seen)
-            && let Some((k, breach)) = self.invariants(t.st(), depth)?
-        {
-            return Ok(Some(Failure::Invariant(k, at(&went), breach)));
+        // Queue the liveness graph edge after the successor's own checks pass; step,
+        // source-state, and tableau-state atoms are evaluated together in `expand_parent_seq`
+        // once the whole parent succeeds, matching TLC (`LiveCheck.addNextState`).
+        if let (Went::Kept(to) | Went::Seen(to), Some(g)) = (went, &mut self.live) {
+            g.edge(self.m, i, to, act.label(), || t.to_list())?;
         }
-        let popped = if self.prog.uses_trace && !self.prog.action_props.is_empty() {
-            self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
-        } else {
-            None
-        };
-        let prop_res = self
-            .properties(PropertyKind::Action, Some(s), t.st(), depth - 1)
-            .map(|opt| opt.map(|k| Failure::Property(PropertyKind::Action, k, at(&went))));
-        if let Some(rec) = popped
-            && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
-        {
-            p.push(rec);
-        }
-        prop_res
+        Ok(None)
     }
 
     /// TLC's replay of the successors of kept state `i`, at depth `depth`, after an invariant

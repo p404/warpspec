@@ -74,9 +74,11 @@ pub(crate) struct Check {
 pub(crate) struct Plan<'p> {
     pub state: Vec<Atom<'p>>,
     pub step: Vec<Atom<'p>>,
-    /// The state atoms the checks and the fairness read, in order; the rest are never
-    /// evaluated, as the generator never stages them
-    pub used_state: Vec<usize>,
+    /// The source-only state atoms (those outside any tableau, such as `[]<>S`, `<>[]S`, and
+    /// fairness `ENABLED`), ascending. TLC evaluates these on each state only when it is
+    /// expanded (`LiveCheck.addNextState`: `oos.checkAction` / `oos.checkState`), never at
+    /// `Init` or successor discovery.
+    pub source_state: Vec<usize>,
     pub used_step: Vec<usize>,
     pub fair: Vec<Fair>,
     /// Each check, in the order they are checked
@@ -84,8 +86,10 @@ pub(crate) struct Plan<'p> {
     /// The PROPERTIES with a check that needs a tableau, in the cfg's order, as the generator
     /// lists them for a SYMMETRY (`UnderSymmetry`)
     pub tableau_props: Vec<String>,
-    /// The state atoms the checks' tableaux read, ascending, which under a VIEW TLC tests on
-    /// each successor Next generates rather than on the state its view stands for
+    /// The state atoms the checks' tableaux read, ascending. TLC evaluates these on initial
+    /// states during `addInitState` and on successors during `TableauLiveChecker.addNextState`
+    /// (and under a VIEW on each successor Next generates rather than on the state its view
+    /// stands for).
     pub tableau_atoms: Vec<usize>,
 }
 
@@ -227,8 +231,26 @@ impl<'m, 'p> Build<'m, 'p> {
                 .filter(|&k| vals[k].is_err() && !matches!(atoms[k].kind, AtomKind::Pred(_)))
                 .collect()
         };
-        used_st.extend(folded(&self.state, &st));
+        let mut pre_fold_tableau = BTreeSet::new();
+        for a in &self.assume {
+            a.tableau_atoms(&mut pre_fold_tableau);
+        }
+        for (_, f) in &self.temporal {
+            f.neg().tableau_atoms(&mut pre_fold_tableau);
+        }
+        let folded_st = folded(&self.state, &st);
+        for &k in &folded_st {
+            if pre_fold_tableau.contains(&k) {
+                tableau_atoms.insert(k);
+            }
+        }
+        used_st.extend(folded_st);
         used_sp.extend(folded(&self.step, &sp));
+        let source_state: Vec<usize> = used_st
+            .iter()
+            .copied()
+            .filter(|k| !tableau_atoms.contains(k))
+            .collect();
         let mut checks = Vec::new();
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
         // deadline as evaluation does, which the check reads as its limit
@@ -246,7 +268,7 @@ impl<'m, 'p> Build<'m, 'p> {
         Ok(Some(Plan {
             state: self.state,
             step: self.step,
-            used_state: used_st.into_iter().collect(),
+            source_state,
             used_step: used_sp.into_iter().collect(),
             fair,
             checks,

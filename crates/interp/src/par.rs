@@ -1186,6 +1186,9 @@ pub(crate) struct ParentResult {
     pub entries: Vec<SuccEntry>,
     /// Precomputed liveness step-atom bits for the stuttering edge `(parent, parent)`.
     pub stutter_ebits: Option<Result<Vec<u64>, SendFault>>,
+    /// Precomputed source-only liveness state-atom bits (`Plan::source_state`) for `parent`,
+    /// evaluated after enumeration completes so source-only atoms run at expansion time.
+    pub source_sbits: Option<Result<Vec<u64>, SendFault>>,
     pub next_error: Option<SendBroken>,
     pub fault: Option<SendFault>,
     pub interned_fresh: bool,
@@ -2123,6 +2126,7 @@ fn run_expand_job(
                     count: 0,
                     entries: Vec::new(),
                     stutter_ebits: None,
+                    source_sbits: None,
                     next_error: None,
                     fault: Some(fault),
                     interned_fresh: false,
@@ -2195,6 +2199,7 @@ fn expand_one_parent(
                 count: 0,
                 entries: Vec::new(),
                 stutter_ebits: None,
+                source_sbits: None,
                 next_error: None,
                 fault: Some(fault_to_send(m, f)),
                 interned_fresh: false,
@@ -2212,6 +2217,7 @@ fn expand_one_parent(
             count: 0,
             entries: Vec::new(),
             stutter_ebits: None,
+            source_sbits: None,
             next_error: None,
             fault: None,
             interned_fresh: true,
@@ -2378,22 +2384,23 @@ fn expand_one_parent(
 
     match res {
         Ok(()) => {
-            // Evaluate liveness step atoms AFTER enumeration finishes, decoding each successor
-            // on demand from `wbuf` (zero retained `List<Value>` buffering), and skipping
-            // decoding altogether when `plan.used_step` is empty.
-            let stutter_ebits = if let Some(p) = plan
+            // Evaluate liveness step atoms and source-only state atoms on `s` AFTER enumeration
+            // finishes, decoding each successor on demand from `wbuf` (zero retained
+            // `List<Value>` buffering), and skipping decoding altogether when `plan.used_step`
+            // is empty.
+            let (stutter_ebits, source_sbits) = if let Some(p) = plan
                 && !stopped_early
                 && !fresh
                 && !(count == 0 && prog.check_deadlock)
             {
                 let ew = p.step.len().div_ceil(64).max(1);
-                if p.used_step.is_empty() {
+                let stutter = if p.used_step.is_empty() {
                     for entry in &mut entries {
                         if let SuccEntry::Kept { ebits, .. } = entry {
                             *ebits = Some(Ok(vec![0u64; ew]));
                         }
                     }
-                    Some(Ok(vec![0u64; ew]))
+                    Ok(vec![0u64; ew])
                 } else {
                     for entry in &mut entries {
                         if let SuccEntry::Kept { state, ebits, .. } = entry {
@@ -2418,16 +2425,28 @@ fn expand_one_parent(
                     if prog.interner.ranked() > base_ranked {
                         fresh = true;
                     }
-                    Some(stutter)
-                }
+                    stutter
+                };
+                let source = if !fresh && !p.source_state.is_empty() {
+                    let sbits =
+                        Recorder::eval_source_state_bits(m, p, &s).map_err(|f| fault_to_send(m, f));
+                    if prog.interner.ranked() > base_ranked {
+                        fresh = true;
+                    }
+                    Some(sbits)
+                } else {
+                    None
+                };
+                (Some(stutter), source)
             } else {
-                None
+                (None, None)
             };
             ParentResult {
                 buf: wbuf,
                 count,
                 entries,
                 stutter_ebits,
+                source_sbits,
                 next_error: None,
                 fault: None,
                 interned_fresh: fresh,
@@ -2443,6 +2462,7 @@ fn expand_one_parent(
                     count,
                     entries,
                     stutter_ebits: None,
+                    source_sbits: None,
                     next_error: None,
                     fault: Some(fault_to_send(m, f.fault)),
                     interned_fresh: fresh,
@@ -2479,6 +2499,7 @@ fn expand_one_parent(
                 count,
                 entries,
                 stutter_ebits: None,
+                source_sbits: None,
                 next_error: Some(SendBroken {
                     action: f.action.map(|a| a.to_string()),
                     message,
@@ -2581,7 +2602,7 @@ fn run_live_states_job(
                 if prog.view.is_none() {
                     s.iter().for_each(value::fingerprinted);
                 }
-                Recorder::eval_state_bits(m, plan, &s)
+                Recorder::eval_tableau_state_bits(m, plan, &s)
             })
             .map_err(|f| fault_to_send(m, f));
             if prog.interner.ranked() > base_ranked {

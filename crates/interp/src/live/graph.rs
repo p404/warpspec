@@ -4,10 +4,15 @@
 //! state, the stuttering step to itself included, in the order of their targets. Successors a
 //! CONSTRAINT or ACTION_CONSTRAINT prunes are not in it
 //!
-//! A kept state's atoms are evaluated when it is kept and an expanded state's steps once its
-//! successors are all generated, so no atom TLC evaluates before the search stops goes
-//! unevaluated here; an error in one is TLC's, which it words its own way, so the
-//! interpreter declines the spec rather than word it
+//! An initial state's tableau atoms (`Plan::tableau_atoms`) are evaluated when it is kept,
+//! matching TLC (`ModelChecker.addElement` / `TableauLiveChecker.addInitState`), while
+//! source-only state atoms (`Plan::source_state`) wait for expansion. For each expanded parent,
+//! only after all of its successors pass safety checks and the parent does not deadlock does
+//! the recorder evaluate outgoing step atoms, source-only state atoms on the parent, and
+//! tableau state atoms on newly discovered successors (or every edge's reached successor under
+//! a VIEW), matching TLC (`Worker.doNextCheckLiveness` / `LiveCheck.addNextState`); an error in
+//! one is TLC's, which it words its own way, so the interpreter declines the spec rather than
+//! word it
 //!
 //! Under a VIEW a node stands for every state of its view, the first the search kept, and a
 //! step to a state of a view already kept is an edge to that view's node. TLC keeps an edge
@@ -136,16 +141,42 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// Evaluates the liveness state atoms for `t` under `plan`, returning `sw` bit-words.
-    pub fn eval_state_bits(m: &Machine<'p>, plan: &Plan<'p>, t: &List<Value>) -> R<Vec<u64>> {
+    /// Evaluates the subset `atoms` of liveness state atoms for `t` under `plan`, returning
+    /// `sw` bit-words.
+    fn eval_state_subset(
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        atoms: &[usize],
+        t: &List<Value>,
+    ) -> R<Vec<u64>> {
         let sw = plan.state.len().div_ceil(64).max(1);
         let mut bits = vec![0u64; sw];
-        for &k in &plan.used_state {
+        for &k in atoms {
             if eval_state(m, &plan.state[k], t)? {
                 bits[k / 64] |= 1 << (k % 64);
             }
         }
         Ok(bits)
+    }
+
+    /// Evaluates the source-only liveness state atoms (`Plan::source_state`) for `s` under
+    /// `plan`, returning `sw` bit-words.
+    pub fn eval_source_state_bits(
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        s: &List<Value>,
+    ) -> R<Vec<u64>> {
+        Self::eval_state_subset(m, plan, &plan.source_state, s)
+    }
+
+    /// Evaluates the tableau liveness state atoms (`Plan::tableau_atoms`) for `t` under
+    /// `plan`, returning `sw` bit-words.
+    pub fn eval_tableau_state_bits(
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        t: &List<Value>,
+    ) -> R<Vec<u64>> {
+        Self::eval_state_subset(m, plan, &plan.tableau_atoms, t)
     }
 
     /// Evaluates the liveness step atoms for `(s, tv)` under `plan`, returning `ew` bit-words.
@@ -165,17 +196,16 @@ impl<'p> Recorder<'p> {
         Ok(bits)
     }
 
-    /// Records state `id` using precomputed state-atom bit words (parallel BFS commit).
-    pub fn push_state_bits(
+    /// Registers state `id` in the liveness graph with zeroed state-atom bits, without
+    /// evaluating any atoms yet.
+    pub fn register_state(
         &mut self,
         m: &Machine<'p>,
         id: u32,
         t: &List<Value>,
         initial: bool,
-        bits: &[u64],
     ) -> R<()> {
         debug_assert_eq!(id as usize, self.states.len());
-        debug_assert_eq!(bits.len(), self.sw);
         self.room(m, 1, 0)?;
         self.states.push_within_capacity(t.clone());
         if initial {
@@ -185,10 +215,55 @@ impl<'p> Recorder<'p> {
         self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
             format!("the liveness graph of {} states", self.states.len())
         })?;
+        Ok(())
+    }
+
+    /// ORs precomputed state-atom bit words into registered state `id`'s `sbits` slot.
+    pub fn merge_state_bits(&mut self, id: u32, bits: &[u64]) {
+        debug_assert_eq!(bits.len(), self.sw);
+        let at = id as usize * self.sw;
         for (i, &w) in bits.iter().enumerate() {
-            self.sbits[at + i] = w;
+            self.sbits[at + i] |= w;
+        }
+    }
+
+    /// Evaluates `Plan::tableau_atoms` on registered state `id` and merges their bits into
+    /// `sbits[id]`.
+    pub fn eval_tableau_state(&mut self, m: &Machine<'p>, id: u32) -> R<()> {
+        if self.plan.tableau_atoms.is_empty() {
+            return Ok(());
+        }
+        let at = id as usize * self.sw;
+        let t = self.states[id as usize].clone();
+        for &k in &self.plan.tableau_atoms {
+            if eval_state(m, &self.plan.state[k], &t)? {
+                self.sbits[at + k / 64] |= 1 << (k % 64);
+            }
         }
         Ok(())
+    }
+
+    /// Evaluates `Plan::source_state` on registered state `id` and merges their bits into
+    /// `sbits[id]`.
+    pub fn eval_source_state(&mut self, m: &Machine<'p>, id: u32) -> R<()> {
+        if self.plan.source_state.is_empty() {
+            return Ok(());
+        }
+        let at = id as usize * self.sw;
+        let s = self.states[id as usize].clone();
+        for &k in &self.plan.source_state {
+            if eval_state(m, &self.plan.state[k], &s)? {
+                self.sbits[at + k / 64] |= 1 << (k % 64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers initial state `id` and evaluates its tableau atoms (`Plan::tableau_atoms`),
+    /// matching TLC's `LiveCheck.addInitState` (source-only atoms wait for expansion).
+    pub fn init_state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>) -> R<()> {
+        self.register_state(m, id, t, true)?;
+        self.eval_tableau_state(m, id)
     }
 
     /// Records state `from`'s deduplicated outgoing edges using precomputed step-atom bits
@@ -219,26 +294,6 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// Records state `id`, the search's newest, and evaluates its atoms
-    pub fn state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>, initial: bool) -> R<()> {
-        debug_assert_eq!(id as usize, self.states.len());
-        self.room(m, 1, 0)?;
-        self.states.push_within_capacity(t.clone());
-        if initial {
-            self.init.push_within_capacity(id);
-        }
-        let at = self.sbits.len();
-        self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
-            format!("the liveness graph of {} states", self.states.len())
-        })?;
-        for &k in &self.plan.used_state {
-            if eval_state(m, &self.plan.state[k], t)? {
-                self.sbits[at + k / 64] |= 1 << (k % 64);
-            }
-        }
-        Ok(())
-    }
-
     /// Records the step Next generated from state `from` to kept state `to`, through the
     /// action `label`; under a VIEW `reached` builds the state the step reached, which may be
     /// another of `to`'s view
@@ -259,9 +314,11 @@ impl<'p> Recorder<'p> {
             })
     }
 
-    /// Ends the expansion of state `from`, whose successors are all generated: its edges, the
-    /// stuttering step among them, with their step atoms evaluated
-    pub fn expanded(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
+    /// Ends the expansion of state `from`, whose successors are all generated and checked:
+    /// evaluates outgoing step atoms (including stutter), then source-only state atoms on
+    /// `from`, then tableau state atoms on `from`'s newly discovered successors `new_ids`
+    /// (matching TLC's `LiveCheck.addNextState`).
+    pub fn expanded(&mut self, m: &Machine<'p>, from: u32, new_ids: &[u32]) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
         if self.view {
             return self.expanded_views(m, from);
@@ -298,13 +355,18 @@ impl<'p> Recorder<'p> {
         }
         self.pending.clear();
         self.off.push_within_capacity(self.dst.len());
+        self.eval_source_state(m, from)?;
+        for &id in new_ids {
+            self.eval_tableau_state(m, id)?;
+        }
         Ok(())
     }
 
     /// [`Self::expanded`] under a VIEW: an edge per successor, in the order Next generated
     /// them and the stutter after them, each with its step atoms read on the successor it
-    /// reached, as is each tableau atom. Edges to one node keep that order, and one with an
-    /// earlier one's atoms, and successor where a tableau reads it, adds nothing
+    /// reached, then source-only state atoms on `from`, then each tableau atom on every
+    /// reached successor. Edges to one node keep that order, and one with an earlier one's
+    /// atoms, and successor where a tableau reads it, adds nothing
     fn expanded_views(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
         let kept_states = self.states.len();
         let s = self.states[from as usize].clone();
@@ -319,7 +381,8 @@ impl<'p> Recorder<'p> {
         )?;
         let out_len = self.pending.len();
         let (ew, dw) = (self.ew, self.dw);
-        // each successor's step and tableau atoms, every one evaluated as TLC evaluates them
+        // each successor's step atoms, then source-only state atoms on `from`, then each
+        // successor's tableau atoms, matching TLC's `LiveCheck.addNextState` order
         let mut bits = BudgetedVec::new();
         bits.resize(
             out_len.saturating_mul(ew + dw),
@@ -337,7 +400,14 @@ impl<'p> Recorder<'p> {
                     row[k / 64] |= 1 << (k % 64);
                 }
             }
-            if dw > 0 {
+        }
+        self.eval_source_state(m, from)?;
+        if dw > 0 {
+            for (i, (_, _, reached)) in self.pending.iter().enumerate() {
+                let t = reached
+                    .as_ref()
+                    .expect("under a VIEW each edge keeps its successor");
+                let row = &mut bits[i * (ew + dw)..(i + 1) * (ew + dw)];
                 for &k in &self.plan.tableau_atoms {
                     if eval_state(m, &self.plan.state[k], t)? {
                         row[ew + k / 64] |= 1 << (k % 64);

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use warpspec_interp::{Limits, Options, Stop, Verdict, check};
+use warpspec_interp::{Limits, Options, PropertyKind, Stop, Verdict, check};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2212,4 +2212,1092 @@ Next == x' = x /\ y' \in R.c
         }
         _ => panic!("expected matching Unsupported refusals, got w1={r1:?}, w4={r4:?}"),
     }
+}
+
+#[test]
+fn successor_liveness_atoms_run_after_parent_safety_checks() {
+    let assert_same_report =
+        |label: &str, r1: &warpspec_interp::Report, r4: &warpspec_interp::Report| {
+            assert_eq!(r1.verdict, r4.verdict, "{label}: verdict");
+            assert_eq!(r1.stats.distinct, r4.stats.distinct, "{label}: distinct");
+            assert_eq!(r1.stats.generated, r4.stats.generated, "{label}: generated");
+            assert_eq!(r1.stats.depth, r4.stats.depth, "{label}: depth");
+            assert_eq!(r1.stats.queue, r4.stats.queue, "{label}: queue");
+            assert_eq!(
+                r1.stats.widest_level, r4.stats.widest_level,
+                "{label}: widest_level"
+            );
+            assert_eq!(r1.stats.init, r4.stats.init, "{label}: init");
+            assert_eq!(r1.trace, r4.trace, "{label}: trace");
+            assert_eq!(r1.prints, r4.prints, "{label}: prints");
+        };
+
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    // 1. Successor violates INVARIANT while a temporal tableau atom errors on that same state
+    //    (>32 initial states so workers=4 runs the parallel window path). TLC reports the
+    //    invariant violation (76 generated, 76 distinct) without evaluating successor tableau
+    //    atoms first.
+    let same_state_tla = r#"---- MODULE LiveSameStateInv ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ y' = 1 /\ x' = x)
+    \/ (y = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Inv == ~(y = 1 /\ x = 35)
+Prop == <>((y = 1 /\ x = 35) => (1 \div (x - 35) = 0))
+====
+"#;
+    let same_state_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let r1 = check_temp(
+        "LiveSameStateInv",
+        same_state_tla,
+        same_state_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveSameStateInv w1 must report Inv violation, not liveness atom refusal");
+    let r4 = check_temp(
+        "LiveSameStateInv",
+        same_state_tla,
+        same_state_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveSameStateInv w4 must report Inv violation, not liveness atom refusal");
+    assert_eq!(
+        r1.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (76, 76, 2)
+    );
+    assert_same_report("LiveSameStateInv", &r1, &r4);
+
+    // 2. An earlier sibling successor of the same parent triggers a tableau state-atom error
+    //    while a later sibling violates INVARIANT. Evaluating liveness atoms per parent after
+    //    all of the parent's safety checks reports the invariant violation (77 generated, 77
+    //    distinct).
+    let earlier_sib_inv_tla = r#"---- MODULE LiveEarlierSiblingInv ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ x = 35 /\ y' \in {1, 2} /\ x' = x)
+    \/ (y = 0 /\ x # 35 /\ y' = 1 /\ x' = x)
+    \/ (y # 0 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Inv == ~(x = 35 /\ y = 2)
+Prop == <>((x = 35 /\ y = 1) => (1 \div (x - 35) = 0))
+====
+"#;
+    let earlier_sib_inv_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let r1 = check_temp(
+        "LiveEarlierSiblingInv",
+        earlier_sib_inv_tla,
+        earlier_sib_inv_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveEarlierSiblingInv w1 must report Inv violation");
+    let r4 = check_temp(
+        "LiveEarlierSiblingInv",
+        earlier_sib_inv_tla,
+        earlier_sib_inv_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveEarlierSiblingInv w4 must report Inv violation");
+    assert_eq!(
+        r1.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (77, 77, 2)
+    );
+    assert_same_report("LiveEarlierSiblingInv", &r1, &r4);
+
+    // 3. Earlier sibling tableau-atom error vs later sibling implied-action (`[][A]_v`)
+    //    violation of the same parent (77 generated, 77 distinct).
+    let earlier_sib_act_tla = r#"---- MODULE LiveEarlierSiblingActionProp ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ x = 35 /\ y' \in {1, 2} /\ x' = x)
+    \/ (y = 0 /\ x # 35 /\ y' = 1 /\ x' = x)
+    \/ (y # 0 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+ActSafe == [][~(x = 35 /\ y = 0 /\ y' = 2)]_vars
+Prop == <>((x = 35 /\ y = 1) => (1 \div (x - 35) = 0))
+====
+"#;
+    let earlier_sib_act_cfg = "SPECIFICATION Spec\nPROPERTIES ActSafe Prop\n";
+    let r1 = check_temp(
+        "LiveEarlierSiblingActionProp",
+        earlier_sib_act_tla,
+        earlier_sib_act_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveEarlierSiblingActionProp w1 must report ActSafe violation");
+    let r4 = check_temp(
+        "LiveEarlierSiblingActionProp",
+        earlier_sib_act_tla,
+        earlier_sib_act_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveEarlierSiblingActionProp w4 must report ActSafe violation");
+    assert_eq!(
+        r1.verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::Action,
+            property: "ActSafe".into(),
+        }
+    );
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (77, 77, 2)
+    );
+    assert_same_report("LiveEarlierSiblingActionProp", &r1, &r4);
+
+    // 4. Earlier sibling tableau-atom error vs later sibling Next evaluation error of the same
+    //    parent (76 generated, 76 distinct).
+    let earlier_sib_next_tla = r#"---- MODULE LiveEarlierSiblingNextErr ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ x = 35 /\ y' = 1 /\ x' = x)
+    \/ (y = 0 /\ x = 35 /\ y' = 1 \div 0 /\ x' = x)
+    \/ (y = 0 /\ x # 35 /\ y' = 1 /\ x' = x)
+    \/ (y # 0 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Prop == <>((x = 35 /\ y = 1) => (1 % (x - 35) = 0))
+====
+"#;
+    let earlier_sib_next_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let r1 = check_temp(
+        "LiveEarlierSiblingNextErr",
+        earlier_sib_next_tla,
+        earlier_sib_next_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveEarlierSiblingNextErr w1 must report NextError");
+    let r4 = check_temp(
+        "LiveEarlierSiblingNextErr",
+        earlier_sib_next_tla,
+        earlier_sib_next_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveEarlierSiblingNextErr w4 must report NextError");
+    assert!(
+        matches!(r1.verdict, Verdict::NextError { .. }),
+        "expected NextError, got {:?}",
+        r1.verdict
+    );
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (76, 76, 2)
+    );
+    assert_same_report("LiveEarlierSiblingNextErr", &r1, &r4);
+
+    // 5. Deferred invariants (`TLCGet("level")`, so parallel workers take the deferred-invariant
+    //    path) with an earlier sibling tableau-atom error and later sibling invariant violation.
+    let deferred_inv_tla = r#"---- MODULE LiveDeferredInvEarlierSibling ----
+EXTENDS Naturals, TLC
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ x = 35 /\ y' \in {1, 2} /\ x' = x)
+    \/ (y = 0 /\ x # 35 /\ y' = 1 /\ x' = x)
+    \/ (y # 0 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Inv == TLCGet("level") <= 1 \/ ~(x = 35 /\ y = 2)
+Prop == <>((x = 35 /\ y = 1) => (1 \div (x - 35) = 0))
+====
+"#;
+    let deferred_inv_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let r1 = check_temp(
+        "LiveDeferredInvEarlierSibling",
+        deferred_inv_tla,
+        deferred_inv_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveDeferredInvEarlierSibling w1 must report Inv violation");
+    let r4 = check_temp(
+        "LiveDeferredInvEarlierSibling",
+        deferred_inv_tla,
+        deferred_inv_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveDeferredInvEarlierSibling w4 must report Inv violation");
+    assert_eq!(
+        r1.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (77, 77, 2)
+    );
+    assert_same_report("LiveDeferredInvEarlierSibling", &r1, &r4);
+
+    // 6. Deadlock on a parent takes precedence over its stutter step-atom error (75 generated,
+    //    40 distinct).
+    let deadlock_stutter_tla = r#"---- MODULE LiveDeadlockBeforeStutter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in 0..39
+Next == x # 35 /\ x' = x
+Spec == Init /\ [][Next]_x
+Prop == <>[][x # 35 \/ (1 \div (x - 35) = 0)]_x
+====
+"#;
+    let deadlock_stutter_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let r1 = check_temp(
+        "LiveDeadlockBeforeStutter",
+        deadlock_stutter_tla,
+        deadlock_stutter_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveDeadlockBeforeStutter w1 must report Deadlock");
+    let r4 = check_temp(
+        "LiveDeadlockBeforeStutter",
+        deadlock_stutter_tla,
+        deadlock_stutter_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveDeadlockBeforeStutter w4 must report Deadlock");
+    assert_eq!(r1.verdict, Verdict::Deadlock);
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (75, 40, 1)
+    );
+    assert_same_report("LiveDeadlockBeforeStutter", &r1, &r4);
+
+    // 7. Boundary check: an earlier parent that completes all safety checks still reports its
+    //    successor tableau-atom error before a later parent's invariant violation in the same
+    //    window.
+    let earlier_parent_err_tla = r#"---- MODULE LiveEarlierParentErrBeforeLaterInv ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ y' = 1 /\ x' = x)
+    \/ (y = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Inv == ~(y = 1 /\ x = 35)
+Prop == <>((y = 1 /\ x = 5) => (1 \div (x - 5) = 0))
+====
+"#;
+    let earlier_parent_err_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let e1 = check_temp(
+        "LiveEarlierParentErrBeforeLaterInv",
+        earlier_parent_err_tla,
+        earlier_parent_err_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("earlier completed parent's tableau atom error must fire before later Inv");
+    let e4 = check_temp(
+        "LiveEarlierParentErrBeforeLaterInv",
+        earlier_parent_err_tla,
+        earlier_parent_err_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("earlier completed parent's tableau atom error must fire before later Inv (w4)");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(m1, m4);
+
+    // 8. Init ordering: TLC's `TableauLiveChecker.addInitState` evaluates tableau atoms before
+    //    checking initial-state invariants, so a tableau-atom error fires first, whereas a
+    //    source-only state atom (`[]<>`) is NOT evaluated during `addInitState`, so TLC reports
+    //    the initial-state invariant violation cleanly.
+    let init_tableau_tla = r#"---- MODULE LiveInitTableauBeforeInv ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Spec == Init /\ [][Next]_x
+Inv == x # 0
+Prop == <>(1 \div x = 0)
+====
+"#;
+    let init_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    for (label, opts) in [("w1", &o1), ("w4", &o4)] {
+        let err = check_temp(
+            "LiveInitTableauBeforeInv",
+            init_tableau_tla,
+            init_cfg,
+            opts,
+            Limits::default(),
+        )
+        .expect_err("Init tableau state atom must run before Init invariant");
+        match err {
+            Stop::Unsupported(msg) => {
+                assert!(
+                    msg.contains("liveness atom")
+                        && msg.contains("The second argument of \\div is 0."),
+                    "{label}: {msg}"
+                );
+            }
+            other => panic!("{label}: expected Unsupported, got {other:?}"),
+        }
+    }
+
+    let init_source_tla = r#"---- MODULE LiveInitSourceAfterInv ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Spec == Init /\ [][Next]_x
+Inv == x # 0
+Prop == []<>(1 \div x = 0)
+====
+"#;
+    let r1 = check_temp(
+        "LiveInitSourceAfterInv",
+        init_source_tla,
+        init_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveInitSourceAfterInv w1 must report Inv violation, not source-only liveness atom");
+    let r4 = check_temp(
+        "LiveInitSourceAfterInv",
+        init_source_tla,
+        init_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveInitSourceAfterInv w4 must report Inv violation, not source-only liveness atom");
+    assert_eq!(
+        r1.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_same_report("LiveInitSourceAfterInv", &r1, &r4);
+
+    // 9. Earlier kept sibling triggers a tableau state-atom error while a later pruned
+    //    (CONSTRAINT) sibling of the same parent violates INVARIANT (77 generated, 76 distinct).
+    let pruned_sib_tla = r#"---- MODULE LivePrunedSiblingInv ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ x = 35 /\ y' \in {1, 2} /\ x' = x)
+    \/ (y = 0 /\ x # 35 /\ y' = 1 /\ x' = x)
+    \/ (y # 0 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Bound == y < 2
+Inv == ~(x = 35 /\ y = 2)
+Prop == <>((x = 35 /\ y = 1) => (1 \div (x - 35) = 0))
+====
+"#;
+    let pruned_sib_cfg = "SPECIFICATION Spec\nCONSTRAINT Bound\nINVARIANT Inv\nPROPERTY Prop\n";
+    let r1 = check_temp(
+        "LivePrunedSiblingInv",
+        pruned_sib_tla,
+        pruned_sib_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LivePrunedSiblingInv w1 must report Inv violation");
+    let r4 = check_temp(
+        "LivePrunedSiblingInv",
+        pruned_sib_tla,
+        pruned_sib_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LivePrunedSiblingInv w4 must report Inv violation");
+    assert_eq!(
+        r1.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (77, 76, 2)
+    );
+    assert_same_report("LivePrunedSiblingInv", &r1, &r4);
+
+    // 10. VIEW + liveness: earlier sibling tableau-atom error vs later sibling invariant violation
+    //     (3 generated, 3 distinct).
+    let view_live_tla = r#"---- MODULE LiveViewEarlierSiblingInv ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\ y = 0
+Next ==
+    \/ (y = 0 /\ y' \in {1, 2} /\ x' = x)
+    \/ (y # 0 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+V == <<x, y>>
+Inv == y # 2
+Prop == <>((y = 1) => (1 \div x = 0))
+====
+"#;
+    let view_live_cfg = "SPECIFICATION Spec\nVIEW V\nINVARIANT Inv\nPROPERTY Prop\n";
+    let rv = check_temp(
+        "LiveViewEarlierSiblingInv",
+        view_live_tla,
+        view_live_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveViewEarlierSiblingInv must report Inv violation");
+    assert_eq!(
+        rv.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (rv.stats.generated, rv.stats.distinct, rv.stats.depth),
+        (3, 3, 2)
+    );
+}
+
+#[test]
+fn source_only_liveness_atoms_evaluate_at_expansion_not_discovery() {
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    // 1. Source-only `[]<>` liveness atom touching dynamic strings (`LiveIntern`): TLC evaluates
+    //    source-only atoms only when states are expanded (after `Next` and `Inv`), never at
+    //    discovery, so `"p_"` is interned before `"q_"` and `CHOOSE` selects `"p_"`.
+    //    TLC passes with 160 generated, 120 distinct, depth 3.
+    let live_intern_tla = r#"---- MODULE LiveIntern ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, phase, chosen
+vars == <<x, phase, chosen>>
+Init == x \in 0..39 /\ phase = 0 /\ chosen = ""
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1 /\ chosen' = chosen)
+    \/ (phase = 1 /\ x' = x /\ phase' = 2
+        /\ chosen' = CHOOSE s \in {"p_" \o ToString(x), "q_" \o ToString(x)} : TRUE)
+    \/ (phase = 2 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Inv == (phase = 2) => chosen = "p_" \o ToString(x)
+Prop == []<>(phase = 1 => Len("q_" \o ToString(x)) > 0)
+====
+"#;
+    let live_intern_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    for (label, opts) in [("w1", &o1), ("w4", &o4)] {
+        let r = check_temp(
+            "LiveIntern",
+            live_intern_tla,
+            live_intern_cfg,
+            opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("LiveIntern {label} must pass: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "LiveIntern {label}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (160, 120, 3),
+            "LiveIntern {label} counts"
+        );
+    }
+
+    // 2. Same for `<>[]` (negated to `[]<>~P`, TLC `oos.checkState` evaluated on source state).
+    let live_intern_ea_tla = r#"---- MODULE LiveInternEventuallyAlways ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, phase, chosen
+vars == <<x, phase, chosen>>
+Init == x \in 0..39 /\ phase = 0 /\ chosen = ""
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1 /\ chosen' = chosen)
+    \/ (phase = 1 /\ x' = x /\ phase' = 2
+        /\ chosen' = CHOOSE s \in {"p_" \o ToString(x), "q_" \o ToString(x)} : TRUE)
+    \/ (phase = 2 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Inv == (phase = 2) => chosen = "p_" \o ToString(x)
+Prop == <>[](phase = 1 => Len("q_" \o ToString(x)) > 0)
+====
+"#;
+    for (label, opts) in [("w1", &o1), ("w4", &o4)] {
+        let r = check_temp(
+            "LiveInternEventuallyAlways",
+            live_intern_ea_tla,
+            live_intern_cfg,
+            opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("LiveInternEventuallyAlways {label} must pass: {e:?}"));
+        assert_eq!(
+            r.verdict,
+            Verdict::Passed,
+            "LiveInternEventuallyAlways {label}"
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (160, 120, 3),
+            "LiveInternEventuallyAlways {label} counts"
+        );
+    }
+
+    // 3. Same for weak-fairness `ENABLED` (also a source-only state atom).
+    let live_intern_wf_tla = r#"---- MODULE LiveInternFairnessEnabled ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, phase, chosen
+vars == <<x, phase, chosen>>
+Init == x \in 0..39 /\ phase = 0 /\ chosen = ""
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1 /\ chosen' = chosen)
+    \/ (phase = 1 /\ x' = x /\ phase' = 2
+        /\ chosen' = CHOOSE s \in {"p_" \o ToString(x), "q_" \o ToString(x)} : TRUE)
+    \/ (phase = 2 /\ UNCHANGED vars)
+FairAct == phase = 1 /\ Len("q_" \o ToString(x)) > 0 /\ phase' = 2 /\ x' = x /\ chosen' = chosen
+Spec == Init /\ [][Next]_vars /\ WF_vars(FairAct)
+Inv == (phase = 2) => chosen = "p_" \o ToString(x)
+Prop == []<>(phase # 99)
+====
+"#;
+    for (label, opts) in [("w1", &o1), ("w4", &o4)] {
+        let r = check_temp(
+            "LiveInternFairnessEnabled",
+            live_intern_wf_tla,
+            live_intern_cfg,
+            opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("LiveInternFairnessEnabled {label} must pass: {e:?}"));
+        assert_eq!(
+            r.verdict,
+            Verdict::Passed,
+            "LiveInternFairnessEnabled {label}"
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (160, 120, 3),
+            "LiveInternFairnessEnabled {label} counts"
+        );
+    }
+
+    // 4. Contrast case: a tableau atom (`<>`) DOES evaluate on newly discovered successors during
+    //    their parent's `TableauLiveChecker.addNextState`, interning `"q_"` BEFORE the successor
+    //    is expanded, so `CHOOSE` selects `"q_"` (matching TLC: 160 generated, 120 distinct).
+    let live_intern_tab_tla = r#"---- MODULE LiveInternTableau ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, phase, chosen
+vars == <<x, phase, chosen>>
+Init == x \in 0..39 /\ phase = 0 /\ chosen = ""
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1 /\ chosen' = chosen)
+    \/ (phase = 1 /\ x' = x /\ phase' = 2
+        /\ chosen' = CHOOSE s \in {"p_" \o ToString(x), "q_" \o ToString(x)} : TRUE)
+    \/ (phase = 2 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Inv == (phase = 2) => chosen = "q_" \o ToString(x)
+Prop == <>(phase = 1 /\ Len("q_" \o ToString(x)) > 0)
+====
+"#;
+    for (label, opts) in [("w1", &o1), ("w4", &o4)] {
+        let r = check_temp(
+            "LiveInternTableau",
+            live_intern_tab_tla,
+            live_intern_cfg,
+            opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("LiveInternTableau {label} must pass: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "LiveInternTableau {label}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (160, 120, 3),
+            "LiveInternTableau {label} counts"
+        );
+    }
+
+    // 5. Source-only liveness atom does not intern strings during `Init`, so neither `Init`
+    //    invariants nor the first level's `Next` sees pre-interned strings (120 gen, 80 dist).
+    let live_init_src_intern_tla = r#"---- MODULE LiveInitSourceIntern ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, chosen
+vars == <<x, chosen>>
+Init == x \in 0..39 /\ chosen = ""
+Next ==
+    \/ (chosen = "" /\ x' = x /\ chosen' = CHOOSE s \in {"p_" \o ToString(x), "q_" \o ToString(x)} : TRUE)
+    \/ (chosen # "" /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Inv ==
+    /\ (chosen = "" => (CHOOSE s \in {"r_" \o ToString(x), "s_" \o ToString(x)} : TRUE) = "r_" \o ToString(x))
+    /\ (chosen # "" => chosen = "p_" \o ToString(x))
+Prop == []<>(chosen = "" => (Len("s_" \o ToString(x)) > 0 /\ Len("q_" \o ToString(x)) > 0))
+====
+"#;
+    for (label, opts) in [("w1", &o1), ("w4", &o4)] {
+        let r = check_temp(
+            "LiveInitSourceIntern",
+            live_init_src_intern_tla,
+            live_intern_cfg,
+            opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("LiveInitSourceIntern {label} must pass: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "LiveInitSourceIntern {label}");
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (120, 80, 2),
+            "LiveInitSourceIntern {label} counts"
+        );
+    }
+
+    // 6. Cross-parent interning in a parallel window: parent 0's source-only atom interns
+    //    `"q_1"` when parent 0 finishes expanding, so parent 1's `CHOOSE` sees `"q_1"` first
+    //    in both w1 and w4 (120 generated, 80 distinct).
+    let cross_parent_intern_tla = r#"---- MODULE LiveCrossParentSourceIntern ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, phase, chosen
+vars == <<x, phase, chosen>>
+Init == x \in 0..39 /\ phase = 0 /\ chosen = ""
+Next ==
+    \/ (phase = 0 /\ x = 0 /\ x' = x /\ phase' = 1 /\ chosen' = chosen)
+    \/ (phase = 0 /\ x > 0 /\ x' = x /\ phase' = 1
+        /\ chosen' = CHOOSE s \in {"p_" \o ToString(x), "q_" \o ToString(x)} : TRUE)
+    \/ (phase = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Prop == []<>(phase = 0 /\ x = 0 => Len("q_" \o ToString(1)) > 0)
+Inv == (phase = 1 /\ x = 1) => chosen = "q_" \o ToString(1)
+====
+"#;
+    for (label, opts) in [("w1", &o1), ("w4", &o4)] {
+        let r = check_temp(
+            "LiveCrossParentSourceIntern",
+            cross_parent_intern_tla,
+            live_intern_cfg,
+            opts,
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("LiveCrossParentSourceIntern {label} must pass: {e:?}"));
+        assert_eq!(
+            r.verdict,
+            Verdict::Passed,
+            "LiveCrossParentSourceIntern {label}"
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.depth),
+            (120, 80, 2),
+            "LiveCrossParentSourceIntern {label} counts"
+        );
+    }
+
+    // 7. A source-only liveness atom that errors on `(x=5, y=1)` must NOT fire when `(x=5, y=1)`
+    //    is discovered at depth 1, so parent `x=35` reports the `Inv` violation first (76
+    //    generated, 76 distinct).
+    let src_deferred_err_tla = r#"---- MODULE LiveSourceAtomDeferredToExpansion ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x \in 0..39 /\ y = 0
+Next ==
+    \/ (y = 0 /\ y' = 1 /\ x' = x)
+    \/ (y = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+Inv == ~(y = 1 /\ x = 35)
+Prop == []<>((y = 1 /\ x = 5) => (1 \div (x - 5) = 0))
+====
+"#;
+    let r1 = check_temp(
+        "LiveSourceAtomDeferredToExpansion",
+        src_deferred_err_tla,
+        live_intern_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveSourceAtomDeferredToExpansion w1 must report Inv violation");
+    let r4 = check_temp(
+        "LiveSourceAtomDeferredToExpansion",
+        src_deferred_err_tla,
+        live_intern_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("LiveSourceAtomDeferredToExpansion w4 must report Inv violation");
+    assert_eq!(
+        r1.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (76, 76, 2)
+    );
+    assert_eq!(r1.verdict, r4.verdict);
+    assert_eq!(
+        (r1.stats.generated, r1.stats.distinct, r1.stats.depth),
+        (r4.stats.generated, r4.stats.distinct, r4.stats.depth)
+    );
+
+    // 8. Under a VIEW, source-only state atoms also wait for expansion rather than running at
+    //    discovery (12 generated, 9 distinct, depth 3).
+    let view_src_tla = r#"---- MODULE LiveViewSourceAtomDeferred ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES x, phase, chosen
+vars == <<x, phase, chosen>>
+Init == x \in 0..2 /\ phase = 0 /\ chosen = ""
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1 /\ chosen' = chosen)
+    \/ (phase = 1 /\ x' = x /\ phase' = 2
+        /\ chosen' = CHOOSE s \in {"p_" \o ToString(x), "q_" \o ToString(x)} : TRUE)
+    \/ (phase = 2 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+V == <<x, phase, chosen>>
+Inv == (phase = 2) => chosen = "p_" \o ToString(x)
+Prop == []<>(phase = 1 => Len("q_" \o ToString(x)) > 0)
+====
+"#;
+    let view_src_cfg = "SPECIFICATION Spec\nVIEW V\nINVARIANT Inv\nPROPERTY Prop\n";
+    let rv = check_temp(
+        "LiveViewSourceAtomDeferred",
+        view_src_tla,
+        view_src_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("LiveViewSourceAtomDeferred must pass");
+    assert_eq!(rv.verdict, Verdict::Passed);
+    assert_eq!(
+        (rv.stats.generated, rv.stats.distinct, rv.stats.depth),
+        (12, 9, 3)
+    );
+}
+
+#[test]
+fn parallel_liveness_flush_preserves_step_and_state_error_order() {
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    // 1. Parent 0 step-atom `\div 0` takes precedence over parent 1 tableau state-atom `% 0`
+    //    across a parallel window (>32 initial states), matching single-worker BFS and TLC.
+    let cross_parent_tab_tla = r#"---- MODULE LiveCrossParentStepVsTableau ----
+EXTENDS Naturals
+VARIABLES x, phase
+vars == <<x, phase>>
+Init == x \in 0..39 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1)
+    \/ (phase = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+StepProp == []<><<phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)>>_vars
+StateProp == <>(phase = 1 /\ x = 1 => (1 % (x - 1) = 0))
+====
+"#;
+    let cross_parent_cfg = "SPECIFICATION Spec\nPROPERTIES StepProp StateProp\n";
+    let e1 = check_temp(
+        "LiveCrossParentStepVsTableau",
+        cross_parent_tab_tla,
+        cross_parent_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("w1 must refuse on parent 0 step atom");
+    let e4 = check_temp(
+        "LiveCrossParentStepVsTableau",
+        cross_parent_tab_tla,
+        cross_parent_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("w4 must refuse on parent 0 step atom");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(
+        m1, m4,
+        "w4 must match w1 cross-parent step-vs-tableau order"
+    );
+
+    // 2. Parent 0 step-atom `\div 0` also takes precedence over parent 1 source-only state-atom
+    //    `% 0` across a parallel window, matching single-worker BFS and TLC.
+    let cross_parent_src_tla = r#"---- MODULE LiveCrossParentStepVsSource ----
+EXTENDS Naturals
+VARIABLES x, phase
+vars == <<x, phase>>
+Init == x \in 0..39 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1)
+    \/ (phase = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+StepProp == []<><<phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)>>_vars
+StateProp == []<>(phase = 0 /\ x = 1 => (1 % (x - 1) = 0))
+====
+"#;
+    let e1 = check_temp(
+        "LiveCrossParentStepVsSource",
+        cross_parent_src_tla,
+        cross_parent_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("w1 must refuse on parent 0 step atom");
+    let e4 = check_temp(
+        "LiveCrossParentStepVsSource",
+        cross_parent_src_tla,
+        cross_parent_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("w4 must refuse on parent 0 step atom");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(m1, m4, "w4 must match w1 cross-parent step-vs-source order");
+
+    // 3. Same parent with step-atom `\div 0` and source-only `StateProp` guarded on `phase = 1`:
+    //    `StateProp` does not evaluate on the newly discovered successor `(0, 1)`, so TLC
+    //    reports the step atom's `\div 0` first (both w1 and w4 match TLC).
+    let same_parent_tla = r#"---- MODULE LiveSameParentStepBeforeSourceState ----
+EXTENDS Naturals
+VARIABLES x, phase
+vars == <<x, phase>>
+Init == x \in 0..39 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1)
+    \/ (phase = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+StepProp == []<><<phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)>>_vars
+StateProp == []<>(phase = 1 /\ x = 0 => (1 % x = 0))
+====
+"#;
+    let same_parent_cfg = "SPECIFICATION Spec\nPROPERTIES StepProp StateProp\n";
+    let e1 = check_temp(
+        "LiveSameParentStepBeforeSourceState",
+        same_parent_tla,
+        same_parent_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("w1 must refuse on parent 0 step atom");
+    let e4 = check_temp(
+        "LiveSameParentStepBeforeSourceState",
+        same_parent_tla,
+        same_parent_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("w4 must refuse on parent 0 step atom");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(
+        m1, m4,
+        "w4 must match w1 and TLC within-parent step-before-state order"
+    );
+
+    // 4. Same parent where BOTH the step atom (`oos.checkAction`) and a source-only `<>[]` atom
+    //    (`oos.checkState`) error on `(x=0, phase=0)`: TLC evaluates `oos.checkAction` before
+    //    `oos.checkState`, reporting `\div 0` even when `StateProp` is listed first in the cfg.
+    let same_parent_src_tla = r#"---- MODULE LiveSameParentStepBeforeSource ----
+EXTENDS Naturals
+VARIABLES x, phase
+vars == <<x, phase>>
+Init == x \in 0..39 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1)
+    \/ (phase = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+StepProp == []<><<phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)>>_vars
+StateProp == <>[](phase = 0 /\ x = 0 => (1 % x = 0))
+====
+"#;
+    let same_parent_rev_cfg = "SPECIFICATION Spec\nPROPERTIES StateProp StepProp\n";
+    let e1 = check_temp(
+        "LiveSameParentStepBeforeSource",
+        same_parent_src_tla,
+        same_parent_rev_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("w1 must refuse on parent 0 step atom before source-only checkState");
+    let e4 = check_temp(
+        "LiveSameParentStepBeforeSource",
+        same_parent_src_tla,
+        same_parent_rev_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("w4 must refuse on parent 0 step atom before source-only checkState");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(m1, m4);
+
+    // 5. Same parent within one `OrderOfSolution` (`WF_vars(StepAct)` + tableau `PROPERTY`):
+    //    TLC's `LiveCheck.addNextState` runs `oos.checkAction` (`\div 0`) before
+    //    `TableauLiveChecker.addNextState` evaluates successor tableau consistency (`% 0`).
+    let same_parent_wf_tab_tla = r#"---- MODULE LiveSameParentWfStepBeforeTableau ----
+EXTENDS Naturals
+VARIABLES x, phase
+vars == <<x, phase>>
+Init == x \in 0..39 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ x' = x /\ phase' = 1)
+    \/ (phase = 1 /\ UNCHANGED vars)
+StepAct == phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)
+Spec == Init /\ [][Next]_vars /\ WF_vars(StepAct)
+StateProp == <>(phase = 1 /\ x = 0 => (1 % x = 0))
+====
+"#;
+    let same_parent_wf_tab_cfg = "SPECIFICATION Spec\nPROPERTY StateProp\n";
+    let e1 = check_temp(
+        "LiveSameParentWfStepBeforeTableau",
+        same_parent_wf_tab_tla,
+        same_parent_wf_tab_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("w1 must refuse on WF step atom before successor tableau atom");
+    let e4 = check_temp(
+        "LiveSameParentWfStepBeforeTableau",
+        same_parent_wf_tab_tla,
+        same_parent_wf_tab_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("w4 must refuse on WF step atom before successor tableau atom");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(m1, m4);
+
+    // 6. Parallel vs serial parity for deferred recomputation on a non-identical Seen duplicate
+    //    target (where `Recorder` evaluates step atoms on the retained target state `nodes[to]`,
+    //    matching `ParLiveDom`): parent 0's recomputed `\div 0` takes precedence over parent 1's
+    //    tableau state-atom `% 0` in both w1 and w4.
+    let seen_non_id_tla = r#"---- MODULE LiveSeenNonIdStepBeforeNextParentState ----
+EXTENDS Naturals, TLC
+VARIABLES id, f, phase
+vars == <<id, f, phase>>
+PreIntern == <<"2..2", "{2}">>
+Init == id \in 0..39 /\ f = [i \in 2..2 |-> 0] /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ id = 0 /\ id' = id /\ f' = (2 :> 0) /\ phase' = 0)
+    \/ (phase = 0 /\ id > 0 /\ id' = id /\ f' = f /\ phase' = 1)
+    \/ (phase = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+StepProp == <>[][id # 0 \/ (ToString(DOMAIN f') = "2..2" /\ (1 \div id = 0))]_vars
+StateProp == <>(phase = 1 /\ id = 1 => (1 % (id - 1) = 0))
+====
+"#;
+    let seen_non_id_cfg = "SPECIFICATION Spec\nPROPERTIES StepProp StateProp\n";
+    let e1 = check_temp(
+        "LiveSeenNonIdStepBeforeNextParentState",
+        seen_non_id_tla,
+        seen_non_id_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("w1 must refuse on parent 0 retained-state step atom");
+    let e4 = check_temp(
+        "LiveSeenNonIdStepBeforeNextParentState",
+        seen_non_id_tla,
+        seen_non_id_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("w4 must refuse on parent 0 retained-state step atom");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(m1, m4, "w4 must match w1 on recomputed Seen step atom");
+
+    // 7. Parent 0 step-atom `\div 0` takes precedence over parent 1's unsupported Next fault in
+    //    the same parallel window, matching single-worker BFS and TLC.
+    let step_vs_fault_tla = r#"---- MODULE LiveStepBeforeLaterFault ----
+EXTENDS Naturals, TLC
+VARIABLES x, phase
+vars == <<x, phase>>
+Init == x \in 0..39 /\ phase = 0
+Next ==
+    \/ (phase = 0 /\ x = 1 /\ TLCGet("config").bogus = 0 /\ x' = x /\ phase' = 1)
+    \/ (phase = 0 /\ x # 1 /\ x' = x /\ phase' = 1)
+    \/ (phase = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+StepProp == []<><<phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)>>_vars
+====
+"#;
+    let step_vs_fault_cfg = "SPECIFICATION Spec\nPROPERTY StepProp\n";
+    let e1 = check_temp(
+        "LiveStepBeforeLaterFault",
+        step_vs_fault_tla,
+        step_vs_fault_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect_err("w1 must refuse on parent 0 step atom before parent 1 fault");
+    let e4 = check_temp(
+        "LiveStepBeforeLaterFault",
+        step_vs_fault_tla,
+        step_vs_fault_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect_err("w4 must refuse on parent 0 step atom before parent 1 fault");
+    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
+        panic!("expected Unsupported liveness atom error");
+    };
+    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
+    assert_eq!(
+        m1, m4,
+        "w4 must match w1 when a later parent hits an unsupported fault"
+    );
 }
