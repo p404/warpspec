@@ -477,3 +477,353 @@ fn continue_exits_with_the_errors_own_class() {
     };
     assert_case(&not_boolean, None);
 }
+
+/// The backends a `--dfid` case runs on: the interpreter runs no depth-first search
+const DFID: [&str; 3] = [AUTO_COLD, "jit", "rustc"];
+
+/// Checks `tla` under `--dfid depth` on each of [`DFID`]: TLC's exit `want` with the trace to
+/// x = 1, or where `want` is `None`, a stop warpspec cannot settle
+fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: Option<i32>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), name, tla, cfg);
+    let extra = ["--dfid".to_string(), depth.to_string()];
+    for backend in DFID {
+        let at = format!("{name} --dfid {depth} on {backend}");
+        let (code, v) = check(&p, &f, backend, &extra);
+        let Some(want) = want else {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            continue;
+        };
+        assert_eq!(code, Some(want), "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+    }
+    let (code, v) = check(&p, &f, "interp", &extra);
+    assert_eq!(code, Some(1), "{name} --dfid on interp: {v}");
+}
+
+/// TLC's depth-first search replays the state an invariant raised beside at the top of the
+/// next level, with its stop cleared, so the first check that fails in the replay records its
+/// own code (`DFIDModelChecker.doNext`): 12 for a false invariant on a sibling, kept or pruned,
+/// 76 for one that raises, whatever its class, and 255 for any error computing a later action
+/// or evaluating a CONSTRAINT on a later successor,
+/// a false `Assert` too. It ran no replay at its last level, which keeps 76, and an error
+/// later in the same action is met before any of that action's successors is checked, which
+/// the search refuses where it cannot tell the actions apart. TLC 2026.11.28, `-workers 1`,
+/// gave each code
+#[test]
+fn dfid_exits_with_the_first_check_its_replay_fails() {
+    for (name, defs, next, inv, cfg, want) in [
+        // a quiet replay keeps EC 2111
+        (
+            "DfidQuiet",
+            "",
+            "x' = 1",
+            format!("IF x = 1 THEN {CORE} ELSE TRUE"),
+            "",
+            Some(76),
+        ),
+        // a false invariant on the sibling records EC 2110
+        (
+            "DfidSiblingFalse",
+            "",
+            TWO,
+            format!("IF x = 1 THEN {CORE} ELSE x # 2"),
+            "",
+            Some(12),
+        ),
+        // and on a sibling the constraint prunes, which TLC checks all the same
+        (
+            "DfidPrunedFalse",
+            "Keep == x # 2",
+            TWO,
+            format!("IF x = 1 THEN {CORE} ELSE x # 2"),
+            "CONSTRAINT Keep\n",
+            Some(12),
+        ),
+        // the sibling's error records EC 2111 again, where BFS exits 14
+        (
+            "DfidSiblingAssert",
+            "",
+            TWO,
+            inv(&[CORE, ASSERT]),
+            "",
+            Some(76),
+        ),
+        (
+            "DfidSiblingModule",
+            "",
+            TWO,
+            inv(&[CORE, MODULE]),
+            "",
+            Some(76),
+        ),
+        // a later action that raises records EC 1000, whatever its class
+        (
+            "DfidNextModule",
+            "A1 == x' = 1\nA2 == x' = x \\div 0",
+            "A1 \\/ A2",
+            format!("IF x = 1 THEN {CORE} ELSE TRUE"),
+            "",
+            Some(255),
+        ),
+        (
+            "DfidNextAssert",
+            "A1 == x' = 1\nA2 == Assert(FALSE, \"boom\") /\\ x' = 2",
+            "A1 \\/ A2",
+            format!("IF x = 1 THEN {CORE} ELSE TRUE"),
+            "",
+            Some(255),
+        ),
+        // the sibling's invariant raises in another action, where BFS exits 255
+        (
+            "DfidOtherAction",
+            "A1 == x' = 1\nA2 == x' = 2",
+            "A1 \\/ A2",
+            inv(&[CORE, MODULE]),
+            "",
+            Some(76),
+        ),
+        // a false invariant before an error in the same action, which TLC computes first
+        // (exit 255): the slots, which share Next's name, do not tell
+        (
+            "DfidSameAction",
+            "",
+            "IF x = 0 THEN (x' = 1 \\/ x' = <<1>>[x + 2]) ELSE UNCHANGED x",
+            "x # 1".to_string(),
+            "",
+            None,
+        ),
+        // a CONSTRAINT raising on the sibling, which TLC evaluates after it checked the
+        // successors before it, ends the replay (exit 255)
+        (
+            "DfidConstraintRaise",
+            "Keep == IF x = 2 THEN <<1>>[2] = 1 ELSE TRUE",
+            TWO,
+            format!("IF x = 1 THEN {MODULE} ELSE TRUE"),
+            "CONSTRAINT Keep\n",
+            Some(255),
+        ),
+        // a call whose argument folds to 0 but reads x is one TLC action (`Tool.getActionsAppl`
+        // splits only where SANY levels every argument constant), so the error computing its
+        // second successor comes first (exit 255); its slots share the operator's name
+        (
+            "DfidStateArgument",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2",
+            "Step(IF TRUE THEN 0 ELSE x)",
+            "x # 1".to_string(),
+            "",
+            None,
+        ),
+    ] {
+        let c = Case {
+            defs,
+            inv,
+            cfg,
+            ..case(name, next, &[], (0, 0))
+        };
+        let (tla, cfg) = spec(&c);
+        assert_dfid(name, &tla, &cfg, 3, want);
+    }
+}
+
+/// TLC evaluates the CONSTRAINT on each successor of an action in turn, after it checked the
+/// ones before it, so the invariant x = 1 violates stops the search before the CONSTRAINT
+/// raises on x = 2 of the same action. TLC 2026.11.28, `-workers 1 -dfid 2`: exit 12, trace
+/// x = 0, x = 1
+#[test]
+fn dfid_checks_a_successor_before_a_later_constraint_raises() {
+    let c = Case {
+        defs: "Keep == IF x = 2 THEN 1 \\div 0 = 1 ELSE TRUE",
+        inv: "x # 1".to_string(),
+        cfg: "CONSTRAINT Keep\n",
+        ..case(
+            "DfidLateConstraint",
+            "\\E i \\in 1..(IF x = 0 THEN 10 ELSE 1) : x' = i",
+            &[],
+            (0, 0),
+        )
+    };
+    let (tla, cfg) = spec(&c);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+    for depth in [2, 3] {
+        let extra = ["--dfid".to_string(), depth.to_string()];
+        for backend in DFID {
+            let at = format!("{} --dfid {depth} on {backend}", c.name);
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+        }
+    }
+}
+
+/// TLC splits Next into actions only through `\/`, `\E`, LET, a label, a call whose arguments
+/// SANY levels constant and TLC evaluates with no state, and an INSTANCE without substitutions
+/// (`Tool.getActions`, `getActionsAppl`); A2's error then comes first only inside the action
+/// that holds A1. Where the model cannot tell TLC's split, it keeps the action whole and the
+/// search refuses (`None`), here where TLC would split a call whose argument the cfg replaces
+/// with one that reads x but folds. TLC 2026.11.28, `-workers 1 -dfid 2` and `-dfid 3`
+#[test]
+fn dfid_splits_next_as_tlc_does() {
+    let sub = "---- MODULE DfidSub ----\nEXTENDS Naturals, Sequences\nVARIABLE y\nA1 == y' = 1\nA2 == y' = <<1>>[y + 2]\nNext == A1 \\/ A2\n====\n";
+    for (name, defs, next, cfg, want) in [
+        // a CONSTANT replaced by a constant definition splits: exit 12
+        (
+            "DfidReplacedByConstant",
+            "CONSTANT K\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nZero == 0",
+            "Step(K)",
+            "CONSTANT K <- Zero\n",
+            Some(12),
+        ),
+        // SANY levels K constant and TLC's evaluation folds the replacement, so TLC splits and
+        // exits 12, where the model cannot tell that evaluation from one that throws
+        (
+            "DfidReplacedReadingState",
+            "CONSTANT K\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nArg == IF TRUE THEN 0 ELSE x",
+            "Step(K)",
+            "CONSTANT K <- Arg\n",
+            None,
+        ),
+        // TLC's evaluation of the replacement reads x and throws: exit 255
+        (
+            "DfidReplacedThrowing",
+            "K == 0\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nArg == Len(<<x>>)",
+            "Step(K)",
+            "CONSTANT K <- Arg\n",
+            None,
+        ),
+        // SANY levels the definition the cfg gives a value by its body: exit 255
+        (
+            "DfidValuedDefinition",
+            "K == x\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2",
+            "Step(K)",
+            "CONSTANT K = 0\n",
+            None,
+        ),
+        // exit 255 for each: a form TLC never splits, or a domain that reads x
+        (
+            "DfidAngle",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "<<A1 \\/ A2>>_x",
+            "",
+            None,
+        ),
+        (
+            "DfidFunctionAction",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nf[i \\in {0}] == A1 \\/ A2",
+            "f[0]",
+            "",
+            None,
+        ),
+        (
+            "DfidOneBullet",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "/\\ A1 \\/ A2",
+            "",
+            None,
+        ),
+        (
+            "DfidStateDomain",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "\\E i \\in {Len(<<x>>)} : (A1 \\/ A2)",
+            "",
+            None,
+        ),
+        (
+            "DfidInstance",
+            "M == INSTANCE DfidSub WITH y <- x",
+            "M!Next",
+            "",
+            None,
+        ),
+        // a constant domain splits: exit 12
+        (
+            "DfidConstantDomain",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "\\E i \\in {0} : (A1 \\/ A2)",
+            "",
+            Some(12),
+        ),
+    ] {
+        let c = Case {
+            defs,
+            inv: "x # 1".to_string(),
+            cfg,
+            ..case(name, next, &[], (0, 0))
+        };
+        let (tla, cfg) = spec(&c);
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("DfidSub.tla"), sub).expect("write the instantiated module");
+        let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+        for depth in [2, 3] {
+            let extra = ["--dfid".to_string(), depth.to_string()];
+            for backend in DFID {
+                let at = format!("{name} --dfid {depth} on {backend}");
+                let (code, v) = check(&p, &f, backend, &extra);
+                let Some(want) = want else {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    continue;
+                };
+                assert_eq!(code, Some(want), "{at}: {v}");
+                assert_eq!(v["result"], "violation", "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// TLC computes all of an action's successors before it checks any, so the division by zero
+/// at i = 2 stops the search before x = 1 from i = 1 of the same action is checked; the
+/// domain reads x, so TLC keeps the `\E` one action. TLC 2026.11.28, `-workers 1 -dfid 2`
+/// and `-dfid 3`: exit 255, trace x = 0
+#[test]
+fn dfid_meets_an_error_later_in_the_same_action_first() {
+    let c = Case {
+        inv: "x # 1".to_string(),
+        ..case(
+            "DfidSameActionLater",
+            "\\E i \\in 1..(IF x = 0 THEN 20 ELSE 1) : x' = 1 \\div (2 - i)",
+            &[],
+            (0, 0),
+        )
+    };
+    let (tla, cfg) = spec(&c);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+    for depth in [2, 3] {
+        let extra = ["--dfid".to_string(), depth.to_string()];
+        for backend in DFID {
+            let at = format!("{} --dfid {depth} on {backend}", c.name);
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(xs(&v), [0], "{at}: {v}");
+        }
+    }
+}
+
+/// The fuzzing find: A2 forces the lazy function A1 left unevaluated, which raises in TLC's
+/// replay of x = 0, so `-dfid 3` exits 255 (EC 1000); `-dfid 2` stops in its last level with
+/// no replay and exits 76. TLC 2026.11.28, `-workers 1`
+#[test]
+fn dfid_replay_forces_a_later_actions_lazy_function() {
+    let tla = "---- MODULE LazyReplay ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+A1 == x < 2 /\\ x' = [a |-> x + 1, b |-> [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE]][\"a\"]
+A2 == x < 2 /\\ x' = [a |-> x + 1, b |-> [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE]].a
+A3 == x < 2 /\\ x' = <<x, [t \\in 0..1 |-> IF t = 0 THEN x + 1 ELSE CHOOSE y \\in {} : TRUE]>>[2][0]
+Next == A1 \\/ A2 \\/ A3
+Inv == IF x = 1 THEN [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE][TRUE] ELSE x + 1 <= 2 + 1
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_dfid("LazyReplay", tla, cfg, 3, Some(255));
+    assert_dfid("LazyReplay", tla, cfg, 2, Some(76));
+}

@@ -161,6 +161,9 @@ pub enum Basis {
     /// Only the verdict FuzzTLA records: it keeps no exit code for a counterexample, so a
     /// safety and a liveness violation are not told apart
     Category,
+    /// Both failed on the same TLC integer limit, which warpspec reports where it keeps TLC's
+    /// 32-bit integers, as `warpspec tlc` does
+    IntegerLimit,
 }
 
 impl Basis {
@@ -170,6 +173,7 @@ impl Basis {
             Self::Code => "code",
             Self::FailureClass => "failure_class",
             Self::Category => "category",
+            Self::IntegerLimit => "integer_limit",
         }
     }
 }
@@ -327,7 +331,7 @@ impl Mismatch {
             }
             | Self::Failure { tlc_says, .. }
             | Self::FailureCode { tlc_says, .. }
-                if tlc_integer_limit(tlc_says) =>
+                if tlc_integer_limit(tlc_says).is_some() =>
             {
                 Triage::TlcIntegerLimit
             }
@@ -339,11 +343,34 @@ impl Mismatch {
     }
 }
 
-/// Whether TLC failed on its 32-bit integers, a limit of TLC rather than an answer about the
-/// spec: a literal too big, or arithmetic past the limit
-fn tlc_integer_limit(tlc_says: &str) -> bool {
-    tlc_says.contains("TLC can't handle a number this big")
-        || tlc_says.contains("Overflow when computing")
+/// Which of TLC's 32-bit integer limits a failure names
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntLimit {
+    /// A literal too big: "TLC can't handle a number this big."
+    Literal,
+    /// Arithmetic past the limit: "Overflow when computing ..."
+    Arithmetic,
+}
+
+/// The exit a failure at an integer limit stands for: TLC exits 255, which FuzzTLA records as
+/// 75, so only that pair counts as one exit
+fn limit_code(code: Option<i64>) -> Option<i64> {
+    match code {
+        Some(75) => Some(255),
+        c => c,
+    }
+}
+
+/// Which integer limit a checker's failure names, a limit of TLC rather than an answer about
+/// the spec
+fn tlc_integer_limit(says: &str) -> Option<IntLimit> {
+    if says.contains("TLC can't handle a number this big") {
+        Some(IntLimit::Literal)
+    } else if says.contains("Overflow when computing") {
+        Some(IntLimit::Arithmetic)
+    } else {
+        None
+    }
 }
 
 /// What TLC's code 150 or 151 says is constantly FALSE: the invariant or property it names,
@@ -514,8 +541,16 @@ pub fn classify(e: &Entry) -> Class {
         },
         Verdict::Fail => {
             let (tlc, warpspec) = (Failure::of(t.code), Failure::of(w.code));
-            // an overflow in TLC is no evidence that warpspec's failure is right
-            if tlc != warpspec || tlc_integer_limit(&t.says()) {
+            let limit = tlc_integer_limit(&t.says());
+            if limit_code(t.code) == limit_code(w.code)
+                && limit.is_some()
+                && limit == tlc_integer_limit(&w.says())
+            {
+                // warpspec names TLC's limit only where it keeps TLC's 32-bit integers, so the
+                // same limit is TLC's answer (TLC's 255, which FuzzTLA records as 75)
+                Class::Agree(Basis::IntegerLimit)
+            } else if tlc != warpspec || limit.is_some() {
+                // an overflow in TLC is no evidence that warpspec's other failure is right
                 Class::Disagree(Mismatch::Failure {
                     tlc,
                     warpspec,
@@ -1102,10 +1137,17 @@ fn stage_of(outcome: &Outcome) -> (StageRecord, Option<String>) {
         Outcome::Passed { distinct, .. } => Some(*distinct),
         _ => None,
     };
+    // FuzzTLA reads the detail from the `Error:` line the adapter prints for a failure
+    let detail = match outcome {
+        Outcome::EvalError { message, .. } | Outcome::Rejected { message, .. } => {
+            Some(message.clone())
+        }
+        _ => None,
+    };
     let record = StageRecord {
         verdict,
         code: Some(i64::from(outcome.exit_code())),
-        detail: None,
+        detail,
         metrics: distinct.map(|d| Metrics {
             phase: Some("complete".into()),
             distinct_states: Some(d),
@@ -1221,10 +1263,58 @@ mod tests {
                 tlc_says: format!("75 {says}"),
             };
             assert_eq!(
-                classify(&entry(overflow, fail(76), None)),
+                classify(&entry(overflow.clone(), fail(76), None)),
                 Class::Disagree(m.clone())
             );
             assert_eq!(Class::Disagree(m).triage(), "tlc_integer_limit");
+            // `warpspec tlc` stopping on the same limit gives TLC's answer, with TLC's 255
+            // where FuzzTLA records 75
+            assert_eq!(
+                classify(&entry(overflow.clone(), overflow.clone(), None)),
+                Class::Agree(Basis::IntegerLimit)
+            );
+            let raw = StageRecord {
+                code: Some(255),
+                ..overflow.clone()
+            };
+            assert_eq!(
+                classify(&entry(overflow.clone(), raw, None)),
+                Class::Agree(Basis::IntegerLimit)
+            );
+            // but another evaluation exit beside the same limit is a disagreement
+            for code in [14, 76, 77] {
+                let other = StageRecord {
+                    code: Some(code),
+                    ..overflow.clone()
+                };
+                assert_eq!(
+                    classify(&entry(overflow.clone(), other, None)),
+                    Class::Disagree(Mismatch::Failure {
+                        tlc: Failure::Evaluation,
+                        warpspec: Failure::Evaluation,
+                        tlc_says: format!("75 {says}"),
+                    })
+                );
+            }
+        }
+        // a warpspec failure naming the other limit is no agreement
+        {
+            let says = |detail: &str| StageRecord {
+                detail: Some(detail.into()),
+                ..fail(75)
+            };
+            let (literal, arithmetic) = (
+                "TLC can't handle a number this big.",
+                "Overflow when computing 2147483647*2",
+            );
+            assert_eq!(
+                classify(&entry(says(literal), says(arithmetic), None)),
+                Class::Disagree(Mismatch::Failure {
+                    tlc: Failure::Evaluation,
+                    warpspec: Failure::Evaluation,
+                    tlc_says: format!("75 {literal}"),
+                })
+            );
         }
         assert_eq!(
             classify(&entry(fail(150), fail(75), None)),
