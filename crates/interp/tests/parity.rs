@@ -3194,12 +3194,12 @@ StateProp == []<>(phase = 1 /\ id = 1 => (1 % (id - 1) = 0))
     // 4. Parent 0 step-atom `\div 0` takes precedence over parent 1's unsupported Next fault in
     //    the same parallel window.
     let step_vs_fault_tla = r#"---- MODULE LiveStepBeforeLaterFault ----
-EXTENDS Naturals, TLC
+EXTENDS Naturals
 VARIABLES x, phase
 vars == <<x, phase>>
 Init == x \in 0..39 /\ phase = 0
 Next ==
-    \/ (phase = 0 /\ x = 1 /\ TLCGet("config").bogus = 0 /\ x' = x /\ phase' = 1)
+    \/ (phase = 0 /\ x = 1 /\ (CHOOSE s \in STRING : s = "a") = "a" /\ x' = x /\ phase' = 1)
     \/ (phase = 0 /\ x # 1 /\ x' = x /\ phase' = 1)
     \/ (phase = 1 /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars

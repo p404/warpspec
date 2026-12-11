@@ -226,8 +226,11 @@ pub fn modified_java_bundled_in<'a>(
             let Some(file) = by_name.get(cur).copied() else {
                 continue;
             };
-            let builtin = warpspec_syntax::standard_source(cur).or_else(|| bundled_source(cur));
-            let matches_builtin = builtin.is_some_and(|b| same_module_text(b, &file.text));
+            // `Bags` exists in both `warpspec_modules` (with `EXTENDS TLC`) and SANY's stdlib
+            let matches_builtin = [bundled_source(cur), warpspec_syntax::standard_source(cur)]
+                .into_iter()
+                .flatten()
+                .any(|b| same_module_text(b, &file.text));
             if !matches_builtin {
                 return Some((owner_name, &file.name));
             }
