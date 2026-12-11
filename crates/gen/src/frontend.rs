@@ -551,6 +551,7 @@ fn load(
                     op_arity: vec![],
                     body: d.body.clone(),
                     in_recursive: d.in_recursive,
+                    origin: d.origin.clone(),
                 })
             })
         })
@@ -940,10 +941,13 @@ fn expand_let_instances(
                     skipped.push(inst.module.clone());
                     return Ok(Ast::Let(Vec::new(), Box::new(body)));
                 }
-                if !inst.name.is_empty() {
-                    for g in &mut group {
-                        bundled::refuse_qualified_natives(g, &uses.builtin_text);
-                    }
+                // local LET definitions from a LET INSTANCE shadow top-level native operators in
+                // staging, and 0-arity Java overrides in LET INSTANCE can diverge between TLC's
+                // expression and action evaluators, so refuse both rather than staging mismatched
+                // bodies or host Java overrides
+                for g in &mut group {
+                    bundled::refuse_qualified_natives(g, &uses.builtin_text);
+                    bundled::refuse_let_nullary_overrides(g);
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
@@ -1051,6 +1055,7 @@ fn expand_let_instances(
             op_arity: renamed.op_arity,
             in_recursive: renamed.in_recursive,
             body: walk(sources, &m_name, &renamed.body, uses, skipped)?,
+            origin: renamed.origin,
         }));
     }
     m.defs = defs;
@@ -1215,6 +1220,7 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
         op_arity: d.op_arity.clone(),
         body,
         in_recursive: d.in_recursive,
+        origin: d.origin.clone(),
     })
 }
 
@@ -1419,6 +1425,7 @@ fn rename_local_clashes(
                     op_arity: d.op_arity.clone(),
                     body: rename(&d.body, &x, &y)?,
                     in_recursive: d.in_recursive,
+                    origin: d.origin.clone(),
                 }))
             })
             .collect();
@@ -1855,6 +1862,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         &uses.instance_params,
         &unscoped,
     )?;
+    refuse_cfg_overridden_let_instances(&mut modules, &scopes, &cfg, &scoped_values);
     // the others read the body every override leaves, found where `MOD!OP` names it: the
     // spec's modules or the module's own scope beside the root, which no override reaches
     let postconditions_written: Vec<Option<Rc<Def>>> = postconditions_written
@@ -1954,6 +1962,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 op_arity: d.op_arity.clone(),
                 body: Ast::Ident(name.clone()),
                 in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
             });
         }
         // a standard operator the root module's scope holds, such as Len, which no loaded
@@ -1969,6 +1978,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 params: (0..k).map(|i| format!("a{i}")).collect(),
                 body: Ast::Ident(name.clone()),
                 in_recursive: false,
+                origin: None,
             }));
             standard_values.push((n.clone(), def));
             found = true;
@@ -2287,6 +2297,7 @@ fn resolve_standard_substitutions(
                     params,
                     body,
                     in_recursive: false,
+                    origin: None,
                 }));
         }
     }
@@ -2467,6 +2478,7 @@ fn follow_internal_refs(
                         op_arity: d.op_arity.clone(),
                         body,
                         in_recursive: d.in_recursive,
+                        origin: d.origin.clone(),
                     });
                 }
                 (None, Some(m)) if !unread(&d.body) => bail!(
@@ -2480,6 +2492,87 @@ fn follow_internal_refs(
         }
     }
     Ok(())
+}
+
+/// Rewrites any `LET`-expanded `INSTANCE` definition in `modules` whose `(origin_module,
+/// origin_name)` matches a resolved unscoped or module-scoped cfg override to fail staging if
+/// reached, matching the interpreter's refusal so compiled tiers never bypass cfg overrides
+/// inside `LET` (including overrides scoped to an inheriting module via `EXTENDS` or `INSTANCE`)
+fn refuse_cfg_overridden_let_instances(
+    modules: &mut [Module],
+    scopes: &subst::Scopes,
+    cfg: &cfg::Base,
+    scoped_values: &[cfg::ScopedValue],
+) {
+    let overrides = scopes.let_instance_cfg_overrides(
+        cfg.constants
+            .iter()
+            .map(|(n, _)| (None, n.as_str()))
+            .chain(cfg.substitutions.iter().map(|(n, _)| (None, n.as_str())))
+            .chain(cfg.tables.iter().map(|t| (None, t.name.as_str())))
+            .chain(
+                cfg.scoped_substitutions
+                    .iter()
+                    .map(|(m, n, _)| (Some(m.as_str()), n.as_str())),
+            )
+            .chain(
+                scoped_values
+                    .iter()
+                    .map(|s| (Some(s.module.as_str()), s.name.as_str())),
+            ),
+    );
+    if overrides.is_empty() {
+        return;
+    }
+    fn walk(a: &Ast, overrides: &HashSet<(Option<String>, String)>) -> Ast {
+        match a {
+            Ast::Let(defs, body) => {
+                let defs = defs
+                    .iter()
+                    .map(|d| {
+                        let body = match &d.origin {
+                            Some((om, on))
+                                if overrides.contains(&(None, on.clone()))
+                                    || overrides.contains(&(Some(om.clone()), on.clone())) =>
+                            {
+                                Ast::Apply(
+                                    bundled::LET_CFG_OVERRIDE.into(),
+                                    vec![Ast::Str(format!("{om}!{on}"))],
+                                )
+                            }
+                            _ => walk(&d.body, overrides),
+                        };
+                        Rc::new(Def {
+                            name: d.name.clone(),
+                            params: d.params.clone(),
+                            op_arity: d.op_arity.clone(),
+                            body,
+                            in_recursive: d.in_recursive,
+                            origin: d.origin.clone(),
+                        })
+                    })
+                    .collect();
+                Ast::Let(defs, Box::new(walk(body, overrides)))
+            }
+            _ => warpspec_syntax::lower::map_children(a, &mut |c| walk(c, overrides)),
+        }
+    }
+    for md in modules.iter_mut() {
+        for d in &mut md.defs {
+            let body = walk(&d.body, &overrides);
+            *d = Rc::new(Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body,
+                in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
+            });
+        }
+        for a in &mut md.assumes {
+            a.expr = walk(&a.expr, &overrides);
+        }
+    }
 }
 
 /// The winning module-scoped override per body via [`warpspec_sema::SpecProcessor`], ordered
@@ -2542,6 +2635,7 @@ fn apply_body_overrides(
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            origin: d.origin.clone(),
         })
     };
     let mut applied = vec![false; winners.len()];
@@ -2652,6 +2746,7 @@ fn rename_standard_uses(
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            origin: d.origin.clone(),
         })
     };
     let sharing = scopes.sharing_body(body, shadowed);

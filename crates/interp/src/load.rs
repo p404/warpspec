@@ -25,8 +25,7 @@ use warpspec_sema::scopes::{
     DeclId, Node, Scopes, local_names, sany_levels, unkept_modules, visible_names,
 };
 use warpspec_sema::shadow::{
-    JAVA_DIFFERS, JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD,
-    modified_java_bundled_in,
+    JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, modified_java_bundled_in,
 };
 use warpspec_syntax::cfg::{self, Config, Constant};
 use warpspec_syntax::lower::{self, Ast, Def, Module};
@@ -1084,6 +1083,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                     op_arity: vec![],
                     body: d.body.clone(),
                     in_recursive: d.in_recursive,
+                    origin: d.origin.clone(),
                 })
             })
         })
@@ -1409,6 +1409,7 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 op_arity: cleaned.op_arity,
                 in_recursive: cleaned.in_recursive,
                 body: walk(scope, &mut groups, &cleaned.body),
+                origin: cleaned.origin,
             })
         })
         .collect();
@@ -1560,6 +1561,7 @@ fn follow_internal_refs(
                         op_arity: d.op_arity.clone(),
                         body,
                         in_recursive: d.in_recursive,
+                        origin: d.origin.clone(),
                     });
                 }
                 (None, Some(m)) if !unread(&d.body) => {
@@ -1712,6 +1714,9 @@ struct Loader<'a> {
     replaced_defs: HashSet<OpId>,
     /// Names whose cfg `CONSTANT X <- literal/const` replacement was folded into `self.consts`
     replaced_consts: HashSet<String>,
+    /// Resolved `(origin_module, origin_name)` targets overridden in `cfg.constants`, including
+    /// overrides scoped to inheriting modules, so `LET INSTANCE` bindings never bypass them
+    cfg_overrides: HashSet<(Option<String>, String)>,
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
@@ -1740,6 +1745,14 @@ impl<'a> Loader<'a> {
         interner: Interner,
     ) -> L<Self> {
         let Scoping { skipped, renamed } = scoping;
+        let cfg_overrides =
+            scopes.let_instance_cfg_overrides(cfg.constants.iter().map(|c| match c {
+                Constant::Value { name, module, .. }
+                | Constant::Replace { name, module, .. }
+                | Constant::Point { name, module, .. } => {
+                    (module.as_ref().map(|m| m.name.as_str()), name.name.as_str())
+                }
+            }));
         let mut l = Loader {
             modules,
             defs: Vec::new(),
@@ -1766,6 +1779,7 @@ impl<'a> Loader<'a> {
             renamed,
             replaced_defs: HashSet::new(),
             replaced_consts: HashSet::new(),
+            cfg_overrides,
             parsed: HashMap::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
@@ -2425,6 +2439,7 @@ impl<'a> Loader<'a> {
             op_arity: of.op_arity.clone(),
             body: of.body.clone(),
             in_recursive: of.in_recursive,
+            origin: of.origin.clone(),
         };
         self.defs.push(Rc::new(d));
         let origin = self.origins[by as usize].clone();
@@ -2640,6 +2655,7 @@ impl<'a> Loader<'a> {
                                         op_arity: d.op_arity.clone(),
                                         in_recursive: d.in_recursive,
                                         body: replace_self_whole(&d.body, target, name),
+                                        origin: d.origin.clone(),
                                     })
                                 }
                             })
@@ -2767,6 +2783,7 @@ impl<'a> Loader<'a> {
                                 op_arity: app.op_arity.clone(),
                                 in_recursive: app.in_recursive,
                                 body: new_body,
+                                origin: app.origin.clone(),
                             }),
                         )
                     })
@@ -2789,6 +2806,7 @@ impl<'a> Loader<'a> {
             consts: &self.consts,
             replace: &self.replace,
             replaced_consts: &self.replaced_consts,
+            cfg_overrides: &self.cfg_overrides,
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
@@ -2808,37 +2826,9 @@ impl<'a> Loader<'a> {
         let mut ops: Vec<OpDef> = compiled
             .map(|(id, apart): (usize, Option<Scope>)| {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
-                let java = bundled::refused(om, on)
-                    || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
                 let mut uses_cfg_replace = self.replaced_defs.contains(&(id as OpId));
-                let body = match crate::compile::java_override(om, on) {
-                    // 0-arity TLCExt operators (`Trace`, `CounterExample`) compile to their
-                    // native builtin node so an instantiated module extending `TLCExt` (e.g.
-                    // `EWD998Chan!EWD998!Trace`) stays non-constant/volatile rather than
-                    // failing startup as an unsupported operator reference; parameterized Java
-                    // operators run only where applied
-                    _ if matches!(
-                        Java::of(om, on),
-                        Some((Java::TlcTrace | Java::CounterExample, 0))
-                    ) && params.is_empty() =>
-                    {
-                        let (op, _) = Java::of(om, on).expect("matched Some");
-                        crate::compile::java_body(Bi::Java(op), 0)
-                    }
-                    _ if Java::of(om, on).is_some() => Expr::Unsupported(Rc::from(format!(
-                        "{om}!{on} passed as an operator, which the interpreter computes only where it is applied"
-                    ))),
-                    _ if java => Expr::Unsupported(Rc::from(format!(
-                        "{om}!{on}, which TLC computes in Java"
-                    ))),
-                    Some((bi, arities)) if arities == params.as_slice() => {
-                        crate::compile::java_body(bi, arities.len())
-                    }
-                    // TLC calls the method with the arguments a definition of another
-                    // signature passes, which the interpreter does not model
-                    Some(_) => Expr::Unsupported(Rc::from(format!(
-                        "{om}!{on}, which TLC computes in Java, defined with other parameters"
-                    ))),
+                let body = match crate::compile::java_def_body(om, on, params, true) {
+                    Some(body) => body,
                     None => match apart {
                         Some(f) => {
                             let mut c = Compiler::primed_apart(&g, f);

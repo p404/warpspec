@@ -186,7 +186,7 @@ pub struct Bound {
 }
 
 /// An operator definition
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Def {
     /// The defined name, or an operator symbol in [`spelling`]'s spelling
     pub name: String,
@@ -198,6 +198,22 @@ pub struct Def {
     pub body: Ast,
     /// Whether this definition had a matching `RECURSIVE` declaration (`OpDefNode.getInRecursive`)
     pub in_recursive: bool,
+    /// Original `(module, name)` when expanded from an `INSTANCE`, preserved across rewrites so
+    /// Java module overrides still bind inside `LET` instances
+    pub origin: Option<(String, String)>,
+}
+
+// Compare definitions by signature and body, excluding `origin` provenance metadata so a module
+// brought in by both `EXTENDS M` (`origin: None`) and `INSTANCE M` (`origin: Some(...)`) keeps
+// its definitions equal rather than ambiguous
+impl PartialEq for Def {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.params == other.params
+            && self.op_arity == other.op_arity
+            && self.body == other.body
+            && self.in_recursive == other.in_recursive
+    }
 }
 
 /// `I(p) == INSTANCE M WITH x <- e, ...`, or a bare `INSTANCE M` (`name` empty)
@@ -544,6 +560,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
                         op_arity: d.op_arity.clone(),
                         body: f(&d.body),
                         in_recursive: d.in_recursive,
+                        origin: d.origin.clone(),
                     })
                 })
                 .collect();
