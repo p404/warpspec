@@ -2700,7 +2700,7 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         Lazy::Filter(id) => budget.lazy_eval()?.filter_is_empty(*id),
         // TLC's SetCupValue/SetCapValue/SetDiffValue Enumerator constructors fail immediately
         // when the required enumerable operand(s) are not Enumerable
-        Lazy::Cup(a, b) => {
+        Lazy::Cup(a, b, _) => {
             if !walkable(a) || !walkable(b) {
                 return Err(Fault::eval(format!(
                     "Attempted to enumerate {v}, which is not enumerable"
