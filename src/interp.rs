@@ -34,7 +34,8 @@ use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
     BfsTotals, CheckStage, ContinuedRaise, EvalError, EvaluatedOn, InitTotals, InvariantReplay,
-    Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals, Verdict,
+    KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals,
+    Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::runtime;
