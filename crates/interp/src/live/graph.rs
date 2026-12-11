@@ -8,8 +8,11 @@
 //! and a parent's outgoing step atoms, source-state atoms (`OrderOfSolution.checkState` and
 //! fairness `ENABLED`), and newly kept successors' tableau atoms (`TableauLiveChecker`) once
 //! all of the parent's successors pass their safety and deadlock checks, matching TLC
-//! (`ModelChecker.addElement` / `ModelChecker.doNext`); an error in one is TLC's, which it
-//! words its own way, so the interpreter declines the spec rather than word it
+//! (`ModelChecker.addElement` / `ModelChecker.doNext`). An error in one there is declined, as
+//! the search then asks [`Recorder::step_faults`] which atoms TLC's step raises in for
+//! certain: those give TLC's error, and one only a tableau atom on a new successor raises
+//! stays declined. TLC runs the same step on a state whose expansion an error stopped, which
+//! decides whether it replays the state
 //!
 //! Under a VIEW a node stands for every state of its view, the first the search kept, and a
 //! step to a state of a view already kept is an edge to that view's node. TLC keeps an edge
@@ -635,6 +638,91 @@ impl<'p> Recorder<'p> {
     }
 }
 
+/// The errors TLC's liveness step (`LiveCheck.addNextState`) may raise as it checks a state it
+/// expanded, each with the label of the atom that raised it
+#[derive(Default)]
+pub(crate) struct StepFaults {
+    /// Raised by an atom TLC evaluates there whatever the others give: a step atom on a step
+    /// (`OrderOfSolution.checkAction`) or a source atom on the state (`checkState`, with the
+    /// fairness `ENABLED`)
+    pub certain: Vec<(String, AtomFault)>,
+    /// Raised by a tableau atom on a new successor, which TLC evaluates only where the node's
+    /// literals before it hold
+    pub conditional: Vec<(String, AtomFault)>,
+}
+
+/// How a liveness atom failed to give a Boolean, which decides whether TLC's retry of its
+/// liveness step under `CallStackTool` finds a call stack (`Worker.doNextCheckLiveness`)
+#[derive(Clone, Debug)]
+pub(crate) enum AtomFault {
+    /// Evaluating it raised, inside the evaluator, which leaves a call stack
+    Raised(Fault),
+    /// TLC raised it once evaluation returned, leaving none: a predicate or `<<A>>_v`'s A
+    /// whose value is not a Boolean (`LNStateAST.eval`, `LNAction.eval`), or `<<A>>_v`'s two
+    /// values of v that cannot be compared. `[A]_v` is one action to TLC, `A \/ UNCHANGED
+    /// v`, so all of its errors are raised inside the evaluator
+    AfterEval(Fault),
+}
+
+impl AtomFault {
+    /// The fault, whichever way the atom failed
+    pub fn fault(&self) -> &Fault {
+        match self {
+            Self::Raised(f) | Self::AfterEval(f) => f,
+        }
+    }
+}
+
+impl<'p> Recorder<'p> {
+    /// The successors of the state being expanded, as far as it went: each kept state with,
+    /// under a VIEW, the state the step reached
+    pub fn pending_steps(&self) -> Vec<(u32, Option<List<Value>>)> {
+        (0..self.pending.len())
+            .map(|i| (self.pending[i].0, self.pending[i].2.clone()))
+            .collect()
+    }
+
+    /// [`StepFaults`] of TLC's liveness step on `s`, expanded into the kept successors
+    /// `steps`, seen or new, with the stuttering step among them, of which `fresh` are new.
+    /// Every atom is evaluated, as tier 0 cannot tell which TLC reaches first. A tableau atom
+    /// is read on the new successors, as a seen one's were read when it was kept, except
+    /// under a VIEW, where TLC reads it on each successor Next generated, which may differ
+    /// from the state its view stands for
+    pub fn step_faults(
+        &self,
+        m: &Machine<'p>,
+        s: &List<Value>,
+        steps: &[List<Value>],
+        fresh: &[List<Value>],
+    ) -> StepFaults {
+        let mut out = StepFaults::default();
+        for t in steps {
+            for &k in &self.plan.used_step {
+                let a = &self.plan.step[k];
+                if let Err(f) = step_atom_raw(m, a, s, t) {
+                    out.certain.push((a.label.clone(), f));
+                }
+            }
+        }
+        for &k in &self.plan.source_atoms {
+            let a = &self.plan.state[k];
+            if let Err(f) = state_atom_raw(m, a, s) {
+                out.certain.push((a.label.clone(), f));
+            }
+        }
+        let tableau_on = if self.view { steps } else { fresh };
+        for t in tableau_on {
+            for &k in &self.plan.tableau_atoms {
+                let a = &self.plan.state[k];
+                if let Err(f) = state_atom_raw(m, a, t) {
+                    out.conditional.push((a.label.clone(), f));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// An atom's evaluation, with no effect allowed and any error the interpreter's refusal
 fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
     let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
@@ -665,13 +753,34 @@ pub(crate) fn eval_state_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> 
 }
 
 fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
+    state_atom(m, a, s).map_err(|f| f.fault().clone())
+}
+
+/// [`state_atom`] with no effect allowed
+fn state_atom_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
+    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+    let r = state_atom(m, a, s);
+    m.effects.set(was);
+    r
+}
+
+/// The value of state atom `a` on `s`, or how it failed
+fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
     let env = fresh(&a.env);
     match a.kind {
-        AtomKind::Pred(e) => match m.eval(e, &env, &Ctx::succ(None, St::Full(s)))? {
-            Value::Bool(b) => Ok(b),
-            v => Err(Fault::eval(format!("its value is a {}", v.describe()))),
-        },
-        AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s),
+        AtomKind::Pred(e) => {
+            match m
+                .eval(e, &env, &Ctx::succ(None, St::Full(s)))
+                .map_err(AtomFault::Raised)?
+            {
+                Value::Bool(b) => Ok(b),
+                v => Err(AtomFault::AfterEval(Fault::eval(format!(
+                    "its value is a {}",
+                    v.describe()
+                )))),
+            }
+        }
+        AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s).map_err(AtomFault::Raised),
         AtomKind::Angle { .. } | AtomKind::Square { .. } | AtomKind::Implied { .. } => {
             unreachable!("a step atom among the state atoms")
         }
@@ -683,36 +792,76 @@ fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
 /// evaluates A first and compares v only where A is false, so an error in A is met on every
 /// step
 fn eval_step<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
-    guarded(m, a, || {
-        let env = fresh(&a.env);
-        let step = Ctx::succ(Some(s), St::Full(t));
-        match a.kind {
-            AtomKind::Angle { act, sub } => {
-                if same(m, sub, &env, St::Full(s), St::Full(t))? {
-                    return Ok(false);
-                }
-                m.bool(act, &env, &step)
+    guarded(m, a, || eval_step_body(m, a, s, t))
+}
+
+/// [`step_atom`] with no effect allowed
+fn step_atom_raw<'p>(
+    m: &Machine<'p>,
+    a: &Atom<'p>,
+    s: &[Value],
+    t: &[Value],
+) -> Result<bool, AtomFault> {
+    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+    let r = step_atom(m, a, s, t);
+    m.effects.set(was);
+    r
+}
+
+fn eval_step_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+    step_atom(m, a, s, t).map_err(|f| f.fault().clone())
+}
+
+/// The value of step atom `a` on the step from `s` to `t`, or how it failed
+fn step_atom<'p>(
+    m: &Machine<'p>,
+    a: &Atom<'p>,
+    s: &[Value],
+    t: &[Value],
+) -> Result<bool, AtomFault> {
+    let env = fresh(&a.env);
+    let step = Ctx::succ(Some(s), St::Full(t));
+    let value = |e| m.eval(e, &env, &step).map_err(AtomFault::Raised);
+    match a.kind {
+        AtomKind::Angle { act: e, sub } => {
+            let (u, v) =
+                values(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised)?;
+            if value::eq(&u, &v, m.budget()).map_err(AtomFault::AfterEval)? {
+                return Ok(false);
             }
-            AtomKind::Square { act, sub } => {
-                if m.bool(act, &env, &step)? {
-                    return Ok(true);
-                }
-                same(m, sub, &env, St::Full(s), St::Full(t))
-            }
-            // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as
-            // an atom
-            AtomKind::Pred(_) | AtomKind::Enabled { .. } | AtomKind::Implied { .. } => {
-                unreachable!("a state atom among the step atoms")
-            }
+            value(e)?.as_bool().map_err(AtomFault::AfterEval)
         }
-    })
+        AtomKind::Square { act: e, sub } => {
+            if value(e)?.as_bool().map_err(AtomFault::Raised)? {
+                return Ok(true);
+            }
+            same(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised)
+        }
+        // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as an
+        // atom
+        AtomKind::Pred(_) | AtomKind::Enabled { .. } | AtomKind::Implied { .. } => {
+            unreachable!("a state atom among the step atoms")
+        }
+    }
 }
 
 /// Whether `sub` has one value on `s` and on `t`
 fn same<'p>(m: &Machine<'p>, sub: &'p Expr, env: &Env<'p>, s: St<'_>, t: St<'_>) -> R<bool> {
+    let (a, b) = values(m, sub, env, s, t)?;
+    value::eq(&a, &b, m.budget())
+}
+
+/// The values of `sub` on `s` and on `t`
+fn values<'p>(
+    m: &Machine<'p>,
+    sub: &'p Expr,
+    env: &Env<'p>,
+    s: St<'_>,
+    t: St<'_>,
+) -> R<(Value, Value)> {
     let a = m.eval(sub, env, &Ctx::succ(None, s))?;
     let b = m.eval(sub, env, &Ctx::succ(None, t))?;
-    value::eq(&a, &b, m.budget())
+    Ok((a, b))
 }
 
 /// `ENABLED <<act>>_sub` on `s`, as TLC's `enabled` computes it: each way `act` completes,
