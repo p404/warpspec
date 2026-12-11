@@ -173,8 +173,8 @@ PNamed == <>(x = 1 /\ Can)
 
 /// TLC prints 991 four times, as its liveness checker evaluates A again for the ENABLED atom,
 /// and reports P violated (exit 13); warpspec once printed it three times, as only a label
-/// naming ENABLED marked the atom. The lowering records that the atom searches an action, so
-/// the check is refused whichever way the PROPERTY names it
+/// naming ENABLED marked the atom. Tier 0 (`AUTO_COLD`) follows TLC's tableau schedule and
+/// reproduces all four prints and the violation; the compiled backends still refuse cleanly
 #[test]
 fn a_printing_action_under_enabled_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -183,14 +183,24 @@ fn a_printing_action_under_enabled_is_refused() {
             let cfg = format!("INIT Init\nNEXT Next\nPROPERTY {property}\n");
             let (code, v) = check(dir.path(), "PrintInEnabled", PRINT_ENABLED, &cfg, b, &[]);
             let at = format!("{property} {b}: {v}");
-            assert_eq!(code, Some(1), "{at}");
-            assert_eq!(v["result"], "stopped", "{at}");
-            assert!(prints(&v).is_empty(), "{at}");
-            let m = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(
-                m.contains("PrintT with liveness PROPERTIES is not supported"),
-                "{at}"
-            );
+            if b == crate::harness::AUTO_COLD {
+                assert_eq!(code, Some(13), "{at}");
+                assert_eq!(v["result"], "violation", "{at}");
+                assert_eq!(v["violation"]["property"], property, "{at}");
+                assert_eq!(v["stats"]["distinct"], 2, "{at}");
+                assert_eq!(v["stats"]["generated"], 3, "{at}");
+                assert_eq!(v["stats"]["depth"], 2, "{at}");
+                assert_eq!(prints(&v), ["991", "991", "991", "991"], "{at}");
+            } else {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(prints(&v).is_empty(), "{at}");
+                let m = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    m.contains("PrintT with liveness PROPERTIES is not supported"),
+                    "{at}"
+                );
+            }
         }
     }
 }
@@ -207,8 +217,9 @@ Goal == []<>P
 "#;
 
 /// TLC prints P's `<<"atom", x>>` as its liveness checker evaluates P, interleaved with
-/// Next's prints; warpspec once ran P's atom without its print and lost every one. A
-/// temporal formula that prints is refused before the search runs, so nothing is printed
+/// Next's prints (once per outgoing edge in `LiveCheck.addNextState` since `<>[]~P` is in
+/// `checkAction`). Tier 0 (`AUTO_COLD`) follows TLC's schedule and reproduces every search
+/// print in order; the compiled backends still refuse before the search runs
 #[test]
 fn a_printing_state_predicate_in_a_property_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -216,11 +227,36 @@ fn a_printing_state_predicate_in_a_property_is_refused() {
     for b in BACKENDS {
         let (code, v) = check(dir.path(), "SourceAtomOrder", PRINT_ATOM, cfg, b, &[]);
         let at = format!("{b}: {v}");
-        assert_eq!(code, Some(1), "{at}");
-        assert_eq!(v["result"], "stopped", "{at}");
-        assert!(prints(&v).is_empty(), "{at}");
-        let m = v["error"]["message"].as_str().unwrap_or_default();
-        assert!(m.contains("calls Print, PrintT or TLCSet"), "{at}");
+        if b == crate::harness::AUTO_COLD {
+            assert_eq!(code, Some(13), "{at}");
+            assert_eq!(v["result"], "violation", "{at}");
+            assert_eq!(v["violation"]["property"], "Goal", "{at}");
+            assert_eq!(v["stats"]["distinct"], 4, "{at}");
+            assert_eq!(v["stats"]["generated"], 6, "{at}");
+            assert_eq!(v["stats"]["depth"], 2, "{at}");
+            assert_eq!(
+                prints(&v),
+                [
+                    "<<\"next\", 0>>",
+                    "<<\"atom\", 0>>",
+                    "<<\"atom\", 0>>",
+                    "<<\"next\", 1>>",
+                    "<<\"atom\", 1>>",
+                    "<<\"atom\", 1>>",
+                    "<<\"next\", 2>>",
+                    "<<\"atom\", 2>>",
+                    "<<\"next\", 3>>",
+                    "<<\"atom\", 3>>",
+                ],
+                "{at}"
+            );
+        } else {
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert!(prints(&v).is_empty(), "{at}");
+            let m = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(m.contains("calls Print, PrintT or TLCSet"), "{at}");
+        }
     }
 }
 
@@ -314,4 +350,289 @@ Goal == <>(x = 0)
             assert_eq!(prints(&v), ["\"assumed\""], "{at}");
         }
     }
+}
+
+/// Effects inside liveness (`Print`, `PrintT`, `TLCSet`, `TLCGet`, `TLCGet("diameter")`) match
+/// TLC's exact `OrderOfSolution` schedule on tier 0 (`AUTO_COLD`):
+/// - `WF_x(Next)` with `PrintT`: prints 4 times per transition (BFS + `ENABLED` on succ + `<<Next>>` + `ENABLED` on stutter)
+/// - `WF_x(Next)` with `TLCSet(42, TLCGet(42) + 1)` + `POSTCONDITION` reading `TLCGet(42)`: reaches 20 (5 * 4), matching TLC `-workers 1`
+/// - `<>[]` with `Print` and `TLCGet("diameter")`: evaluates diameter as 1..depth and reproduces TLC's verdict
+#[test]
+fn effects_and_diameter_in_liveness_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // 1. WF_x(Next) with PrintT + Termination (Euclid3 / ULEvenOdd shape)
+    let wf_print = r#"---- MODULE WfPrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Step == x < 2 /\ x' = x + 1 /\ (x = 1 => PrintT(<<"done", x>>))
+Done == x = 2 /\ UNCHANGED x
+Next == Step \/ Done
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Termination == <>(x = 2)
+====
+"#;
+    let (code, v) = check(
+        dir.path(),
+        "WfPrint",
+        wf_print,
+        "SPECIFICATION Spec\nPROPERTY Termination\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("WfPrint: {v}");
+    assert_eq!(code, Some(0), "{at}");
+    assert_eq!(v["result"], "ok", "{at}");
+    assert_eq!(v["stats"]["distinct"], 3, "{at}");
+    assert_eq!(v["stats"]["generated"], 4, "{at}");
+    assert_eq!(v["stats"]["depth"], 3, "{at}");
+    assert_eq!(
+        prints(&v),
+        [
+            "<<\"done\", 1>>",
+            "<<\"done\", 1>>",
+            "<<\"done\", 1>>",
+            "<<\"done\", 1>>"
+        ],
+        "{at}"
+    );
+
+    // 2. WF_x(Next) with TLCSet/TLCGet + POSTCONDITION (Test2 shape): 5 states * 4 = 20
+    let wf_reg = r#"---- MODULE WfRegPost ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(42, 0)
+Init == x = 0
+Next == x' = (x + 1) % 5 /\ TLCSet(42, TLCGet(42) + 1)
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Prop1 == []<>(x = 1)
+PostFail == PrintT(TLCGet(42)) /\ TLCGet(42) \in {1050, 2000}
+PostPass == PrintT(TLCGet(42)) /\ TLCGet(42) = 20
+====
+"#;
+    let (code, v) = check(
+        dir.path(),
+        "WfRegPost",
+        wf_reg,
+        "SPECIFICATION Spec\nPROPERTY Prop1\nPOSTCONDITION PostFail\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("WfRegPost fail: {v}");
+    assert_eq!(code, Some(10), "{at}");
+    assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
+    assert_eq!(v["violation"]["property"], "PostFail", "{at}");
+    assert_eq!(v["stats"]["distinct"], 5, "{at}");
+    assert_eq!(v["stats"]["generated"], 6, "{at}");
+    assert_eq!(v["stats"]["depth"], 5, "{at}");
+    assert_eq!(v["postcondition"]["printed"], json!(["20"]), "{at}");
+
+    let (code, v) = check(
+        dir.path(),
+        "WfRegPostPass",
+        &wf_reg.replace("MODULE WfRegPost", "MODULE WfRegPostPass"),
+        "SPECIFICATION Spec\nPROPERTY Prop1\nPOSTCONDITION PostPass\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("WfRegPostPass: {v}");
+    assert_eq!(code, Some(0), "{at}");
+    assert_eq!(v["result"], "ok", "{at}");
+    assert_eq!(v["postcondition"]["printed"], json!(["20"]), "{at}");
+
+    // 3. Print + TLCGet("diameter") inside <>[] (both short-circuited violation and evaluated pass)
+    let dia_fail = r#"---- MODULE DiaFail ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = FALSE
+Next == x' = FALSE
+Spec == Init /\ [][Next]_<<x>>
+Prop == <>[](Print(x, x = TRUE) /\ TLCGet("diameter") > 0)
+====
+"#;
+    let (code, v) = check(
+        dir.path(),
+        "DiaFail",
+        dia_fail,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("DiaFail: {v}");
+    assert_eq!(code, Some(13), "{at}");
+    assert_eq!(v["violation"]["property"], "Prop", "{at}");
+    assert_eq!(v["stats"]["distinct"], 1, "{at}");
+    assert_eq!(v["stats"]["generated"], 2, "{at}");
+    assert_eq!(v["stats"]["depth"], 1, "{at}");
+    assert_eq!(prints(&v), ["FALSE  FALSE"], "{at}");
+
+    let dia_pass = r#"---- MODULE DiaPass ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = IF x < 2 THEN x + 1 ELSE 2
+Spec == Init /\ [][Next]_<<x>>
+Prop == <>[](Print(x, TLCGet("diameter")) >= 1)
+====
+"#;
+    let (code, v) = check(
+        dir.path(),
+        "DiaPass",
+        dia_pass,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("DiaPass: {v}");
+    assert_eq!(code, Some(0), "{at}");
+    assert_eq!(v["result"], "ok", "{at}");
+    assert_eq!(v["stats"]["distinct"], 3, "{at}");
+    assert_eq!(v["stats"]["generated"], 4, "{at}");
+    assert_eq!(v["stats"]["depth"], 3, "{at}");
+    // x=0 expanded after x=1 kept (diameter=2); x=1 after x=2 kept (diameter=3); x=2 (diameter=3)
+    assert_eq!(prints(&v), ["0  2", "1  3", "2  3"], "{at}");
+}
+
+/// Time-varying liveness atoms and order-dependent liveness effects must refuse cleanly
+/// instead of returning a verdict that differs from TLC:
+/// - `P == <>(x + TLCGet("diameter") = 1)` holds at init (diameter 1) then flips on stutter (diameter 2)
+/// - `P == <>(TLCGet("level") = x + 2)` on a self-loop is FALSE at init (level 1) and TRUE at level 2
+/// - `P == <>(TLCSet(0, 10*TLCGet(0) + x) /\ x = 1)` depends on TLC's `SetOfStates` hash order
+#[test]
+fn time_varying_and_order_dependent_liveness_effects_are_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    let cases = [
+        (
+            "DiaFlip",
+            "---- MODULE DiaFlip ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = 1\n\
+             P == <>(x + TLCGet(\"diameter\") = 1)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "SelfLoopLevel",
+            "---- MODULE SelfLoopLevel ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == UNCHANGED x\n\
+             P == <>(TLCGet(\"level\") = x + 2)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "NonCommReg",
+            "---- MODULE NonCommReg ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             ASSUME TLCSet(0, 0)\n\
+             Init == x = 0\n\
+             Next == x' = 1\n\
+             Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+             P == <>(TLCSet(0, 10 * TLCGet(0) + x) /\\ x = 1)\n\
+             Post == TLCGet(0) = 101\n\
+             ====\n",
+            "SPECIFICATION Spec\nPROPERTY P\nPOSTCONDITION Post\n",
+        ),
+        (
+            "TraceInLive",
+            "---- MODULE TraceInLive ----\n\
+             EXTENDS Naturals, Sequences, TLC, TLCExt\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = 1\n\
+             P == <>(x = 1 /\\ Len(Trace) = TLCGet(\"level\"))\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "TlcCacheOrder",
+            "---- MODULE TlcCacheOrder ----\n\
+             EXTENDS Naturals, TLC, TLCExt\n\
+             VARIABLE x\n\
+             C(a) == TLCCache(a, 0)\n\
+             Init == x = 0\n\
+             Next == IF x = 0 THEN (x' = 2 \\/ x' = 1) ELSE x' = 1\n\
+             P == <>(x # 0 /\\ C(x) = x)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "SfOrderDep",
+            "---- MODULE SfOrderDep ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             ASSUME TLCSet(0, 0)\n\
+             Init == x = 0\n\
+             A == x' = 1 - x /\\ TLCSet(0, x # x)\n\
+             Next == x' = 1 - x\n\
+             Spec == Init /\\ [][Next]_x /\\ SF_x(A)\n\
+             P == []<>(TLCSet(0, x = x) /\\ x = 1)\n\
+             Post == TLCGet(0) = FALSE\n\
+             ====\n",
+            "SPECIFICATION Spec\nPROPERTY P\nPOSTCONDITION Post\n",
+        ),
+    ];
+
+    for (name, tla, cfg) in cases {
+        let (code, v) = check(
+            dir.path(),
+            name,
+            tla,
+            cfg,
+            crate::harness::AUTO_COLD,
+            &["--tlc-ints"],
+        );
+        let at = format!("{name}: {v}");
+        assert_eq!(code, Some(1), "{at}");
+        assert_eq!(v["result"], "stopped", "{at}");
+    }
+}
+
+/// Interval values stored in TLC registers (top-level or nested inside aggregates) round-trip
+/// through postcondition evaluation
+#[test]
+fn interval_registers_round_trip_to_postcondition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = r#"---- MODULE RegIntervalPost ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 0 /\ TLCSet(42, 1..2) /\ TLCSet(43, <<1..2, [r |-> -1..0]>>)
+PostPass == TLCGet(42) = {1, 2} /\ TLCGet(43) = <<{1, 2}, [r |-> {-1, 0}]>>
+PostFail == TLCGet(42) = {1}
+====
+"#;
+    let (code, v) = check(
+        dir.path(),
+        "RegIntervalPost",
+        tla,
+        "INIT Init\nNEXT Next\nPOSTCONDITION PostPass\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("RegIntervalPost pass: {v}");
+    assert_eq!(code, Some(0), "{at}");
+    assert_eq!(v["result"], "ok", "{at}");
+    assert_eq!(v["stats"]["distinct"], 1, "{at}");
+
+    let (code, v) = check(
+        dir.path(),
+        "RegIntervalPostFail",
+        &tla.replace("MODULE RegIntervalPost", "MODULE RegIntervalPostFail"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION PostFail\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("RegIntervalPost fail: {v}");
+    assert_eq!(code, Some(10), "{at}");
+    assert_eq!(v["result"], "violation", "{at}");
+    assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
+    assert_eq!(v["violation"]["property"], "PostFail", "{at}");
 }

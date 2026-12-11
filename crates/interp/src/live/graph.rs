@@ -33,7 +33,21 @@ use crate::value::{self, Value};
 
 use warpspec_tableau::SafetyTracker;
 
-use super::formula::{Atom, AtomKind, Plan};
+use super::formula::{ActionCheck, Atom, AtomKind, Plan};
+
+/// Outcome failure of [`Recorder::expanded_schedule`]: an atom evaluation fault that
+/// `liveness_failed` should classify via `step_faults`, or an interpreter refusal that stops
+/// directly (such as a time-varying atom or fingerprint-order-dependent effects)
+pub(crate) enum ScheduleError {
+    Atom(Fault),
+    Refuse(Fault),
+}
+
+impl From<Fault> for ScheduleError {
+    fn from(f: Fault) -> Self {
+        Self::Refuse(f)
+    }
+}
 
 /// The graph as far as the search has gone, and the checks it is for
 pub(crate) struct Recorder<'p> {
@@ -43,6 +57,10 @@ pub(crate) struct Recorder<'p> {
     pub init: BudgetedVec<u32>,
     /// Each state's atom bits, `sw` words a state
     pub sbits: BudgetedVec<u64>,
+    /// Which `(state, atom)` bits have already been evaluated under `plan.live_effects`, so a
+    /// later evaluation returning a different truth value is refused rather than overwriting
+    /// an earlier result (empty when `!plan.live_effects`)
+    sbits_set: BudgetedVec<u64>,
     pub sw: usize,
     /// State `s`'s edges are `dst[off[s]..off[s + 1]]`, each with `ew` words of step atom bits
     /// and the action of the first step Next generated along it
@@ -92,6 +110,7 @@ impl<'p> Recorder<'p> {
             states: BudgetedVec::new(),
             init: BudgetedVec::new(),
             sbits: BudgetedVec::new(),
+            sbits_set: BudgetedVec::new(),
             sw,
             off: BudgetedVec::from_vec(vec![0]),
             dst: BudgetedVec::new(),
@@ -112,6 +131,149 @@ impl<'p> Recorder<'p> {
         self.has_safety
     }
 
+    /// Whether this recorder evaluates liveness atoms using TLC's `OrderOfSolution` schedule
+    /// with effects enabled
+    pub fn use_tlc_schedule(&self) -> bool {
+        self.plan.live_effects
+    }
+
+    fn set_state_bit(&mut self, id: u32, atom: usize, val: bool) -> Result<(), ScheduleError> {
+        let idx = id as usize * self.sw + atom / 64;
+        let mask = 1u64 << (atom % 64);
+        if self.sbits_set[idx] & mask != 0 {
+            let prev = (self.sbits[idx] & mask) != 0;
+            if prev != val {
+                return Err(ScheduleError::Refuse(Fault::unsupported(format!(
+                    "liveness atom {} changed value on the same state across evaluations, which \
+                     warpspec's state-indexed liveness graph does not represent",
+                    self.plan.state[atom].label
+                ))));
+            }
+        } else {
+            self.sbits_set[idx] |= mask;
+            if val {
+                self.sbits[idx] |= mask;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_step_bit(
+        &mut self,
+        edge_start: usize,
+        ei: usize,
+        atom: usize,
+        val: bool,
+        ebits_set: &mut [u64],
+    ) -> Result<(), ScheduleError> {
+        let local_idx = ei * self.ew + atom / 64;
+        let edge_idx = (edge_start + ei) * self.ew + atom / 64;
+        let mask = 1u64 << (atom % 64);
+        if ebits_set[local_idx] & mask != 0 {
+            let prev = (self.ebits[edge_idx] & mask) != 0;
+            if prev != val {
+                return Err(ScheduleError::Refuse(Fault::unsupported(format!(
+                    "liveness step atom {} changed value on the same edge across evaluations",
+                    self.plan.step[atom].label
+                ))));
+            }
+        } else {
+            ebits_set[local_idx] |= mask;
+            if val {
+                self.ebits[edge_idx] |= mask;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates one tableau particle's state predicates `lits` on state `id` (`tv`) in
+    /// particle order, stopping at the first FALSE literal (`TBGraphNode.isConsistent`),
+    /// recording each evaluated real state atom's truth value in `self.sbits`
+    fn eval_node_lits(
+        &mut self,
+        m: &Machine<'p>,
+        id: u32,
+        tv: &[Value],
+        lits: &[u32],
+    ) -> Result<bool, ScheduleError> {
+        for &lit in lits {
+            if !self.eval_schedule_lit(m, id, tv, lit)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn eval_schedule_lit(
+        &mut self,
+        m: &Machine<'p>,
+        id: u32,
+        tv: &[Value],
+        lit: u32,
+    ) -> Result<bool, ScheduleError> {
+        let atom = (lit >> 1) as usize;
+        let pos = lit & 1 != 0;
+        let first_compound = self.plan.schedule.first_compound;
+        let val = if atom < first_compound {
+            let b = eval_state_live(&self.plan.state[atom], m, tv).map_err(ScheduleError::Atom)?;
+            self.set_state_bit(id, atom, b)?;
+            b
+        } else {
+            let c = self.plan.schedule.compounds[atom - first_compound];
+            let lhs = self.eval_schedule_lit(m, id, tv, c.parts[0])?;
+            if c.and {
+                lhs && self.eval_schedule_lit(m, id, tv, c.parts[1])?
+            } else {
+                lhs || self.eval_schedule_lit(m, id, tv, c.parts[1])?
+            }
+        };
+        Ok(val == pos)
+    }
+
+    /// Runs `sol_idx`'s `action_checks` on edge `edge_start + ei`
+    fn run_action_checks_on_edge(
+        &mut self,
+        m: &Machine<'p>,
+        sol_idx: usize,
+        from: u32,
+        s0: &[Value],
+        (edge_start, ei): (usize, usize),
+        ebits_set: &mut [u64],
+    ) -> Result<(), ScheduleError> {
+        let e = edge_start + ei;
+        let t = self.dst[e];
+        let tv = self.states[t as usize].clone();
+        let n_act = self.plan.schedule.solutions[sol_idx].action_checks.len();
+        for ai in 0..n_act {
+            let ac = self.plan.schedule.solutions[sol_idx].action_checks[ai];
+            match ac {
+                ActionCheck::State(k) => {
+                    let b =
+                        eval_state_live(&self.plan.state[k], m, s0).map_err(ScheduleError::Atom)?;
+                    self.set_state_bit(from, k, b)?;
+                }
+                ActionCheck::Step(k) => {
+                    let b = eval_step_live(&self.plan.step[k], m, s0, &tv)
+                        .map_err(ScheduleError::Atom)?;
+                    self.set_step_bit(edge_start, ei, k, b, ebits_set)?;
+                }
+                ActionCheck::Wf { enabled, step } => {
+                    let en = eval_state_live(&self.plan.state[enabled], m, s0)
+                        .map_err(ScheduleError::Atom)?;
+                    self.set_state_bit(from, enabled, en)?;
+                    if en {
+                        let st = eval_step_live(&self.plan.step[step], m, s0, &tv)
+                            .map_err(ScheduleError::Atom)?;
+                        self.set_step_bit(edge_start, ei, step, st, ebits_set)?;
+                    } else {
+                        self.set_step_bit(edge_start, ei, step, false, ebits_set)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Admits and fallibly reserves room across the recorder's budgeted vectors for `states`
     /// more states and `edges` more edges
     fn room(&mut self, m: &Machine<'p>, states: usize, edges: usize) -> R<()> {
@@ -120,6 +282,11 @@ impl<'p> Recorder<'p> {
             .projected_growth(states)
             .saturating_add(self.init.projected_growth(states))
             .saturating_add(self.sbits.projected_growth(states * self.sw))
+            .saturating_add(if self.plan.live_effects {
+                self.sbits_set.projected_growth(states * self.sw)
+            } else {
+                0
+            })
             .saturating_add(self.off.projected_growth(states))
             .saturating_add(self.dst.projected_growth(edges))
             .saturating_add(self.ebits.projected_growth(edges * self.ew))
@@ -142,6 +309,11 @@ impl<'p> Recorder<'p> {
                 .sbits
                 .try_reserve_admitted(states * self.sw, gate)
                 .is_err()
+            || (self.plan.live_effects
+                && self
+                    .sbits_set
+                    .try_reserve_admitted(states * self.sw, gate)
+                    .is_err())
             || self.off.try_reserve_admitted(states, gate).is_err()
             || self.dst.try_reserve_admitted(edges, gate).is_err()
             || self
@@ -215,6 +387,12 @@ impl<'p> Recorder<'p> {
         self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
             format!("the liveness graph of {} states", self.states.len())
         })?;
+        if self.plan.live_effects {
+            self.sbits_set
+                .resize(at + self.sw, 0, Some(&m.memory), || {
+                    format!("the liveness graph of {} states", self.states.len())
+                })?;
+        }
         Ok(())
     }
 
@@ -231,10 +409,30 @@ impl<'p> Recorder<'p> {
     /// and initializes any safety-temporal trackers.
     pub fn init_state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>) -> R<()> {
         self.admit_state(m, id, t, true)?;
-        let at = id as usize * self.sw;
-        for &k in &self.plan.tableau_atoms {
-            if eval_state(m, &self.plan.state[k], t)? {
-                self.sbits[at + k / 64] |= 1 << (k % 64);
+        if self.plan.live_effects {
+            let prev_level = m.level.replace(1);
+            let n_sols = self.plan.schedule.solutions.len();
+            let mut res = Ok(());
+            'sols: for si in 0..n_sols {
+                let n_init = self.plan.schedule.solutions[si].raw_init_nodes;
+                for ni in 0..n_init {
+                    let lits = self.plan.schedule.solutions[si].raw_nodes[ni].clone();
+                    if let Err(e) = self.eval_node_lits(m, id, t, &lits) {
+                        res = Err(match e {
+                            ScheduleError::Atom(f) | ScheduleError::Refuse(f) => f,
+                        });
+                        break 'sols;
+                    }
+                }
+            }
+            m.level.set(prev_level);
+            res?;
+        } else {
+            let at = id as usize * self.sw;
+            for &k in &self.plan.tableau_atoms {
+                if eval_state(m, &self.plan.state[k], t)? {
+                    self.sbits[at + k / 64] |= 1 << (k % 64);
+                }
             }
         }
         let sw = self.sw;
@@ -245,6 +443,315 @@ impl<'p> Recorder<'p> {
             });
         }
         Ok(())
+    }
+
+    /// Ends the expansion of `from` following TLC's `LiveCheck.addNextState` schedule
+    /// (`OrderOfSolution[]`) with effects enabled: for each solution, evaluates `checkAction`
+    /// on every deduplicated outgoing edge (stuttering included), then `checkState` on `from`,
+    /// then every tableau node's `isConsistent` on every outgoing target (at `from_level + 1`
+    /// for `Next`-generated edges and `from_level` for pure stuttering, matching TLC's
+    /// `SetOfStates`); refuses when any atom changes truth value on the same state or when
+    /// prints/registers depend on TLC's `SetOfStates` iteration order across multiple targets;
+    /// finally advances any safety-temporal trackers
+    pub fn expanded_schedule(
+        &mut self,
+        m: &Machine<'p>,
+        from: u32,
+        from_level: u64,
+    ) -> Result<Option<(String, Vec<u32>)>, ScheduleError> {
+        debug_assert!(!self.view);
+        debug_assert_eq!(from as usize + 1, self.off.len());
+        let kept_states = self.states.len();
+        let gen_succs = if self.has_safety {
+            let n_pending = self.pending.len();
+            let mut out = Vec::with_capacity(n_pending);
+            for i in 0..n_pending {
+                let to = self.pending[i].0;
+                if !out.contains(&to) {
+                    out.push(to);
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        self.pending.push((from, None, None), Some(&m.memory), || {
+            format!("the liveness graph of {kept_states} states")
+        })?;
+        self.pending.sort_by_key_budgeted(
+            Some(&m.memory),
+            || format!("the liveness graph of {kept_states} states"),
+            |&(t, ..)| t,
+        )?;
+        self.pending.dedup_by_key(|&mut (t, ..)| t);
+        let edge_count = self.pending.len();
+        self.room(m, 1, edge_count)?;
+        let edge_start = self.dst.len();
+        for i in 0..edge_count {
+            let (t, label) = (self.pending[i].0, self.pending[i].1.take());
+            let at = self.ebits.len();
+            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
+                format!("the liveness graph of {} states", self.states.len())
+            })?;
+            self.dst.push_within_capacity(t);
+            self.labels.push_within_capacity(label);
+        }
+
+        let s0 = self.states[from as usize].clone();
+        let prev_level = m.level.get();
+        let n_sols = self.plan.schedule.solutions.len();
+        let mut ebits_set = vec![0u64; edge_count * self.ew];
+        let mut res: Result<(), ScheduleError> = Ok(());
+        'sols: for si in 0..n_sols {
+            // 1. oos.checkAction on every outgoing step (s0, s1) in nextStates
+            let n_act = self.plan.schedule.solutions[si].action_checks.len();
+            if n_act > 0 {
+                m.level.set(from_level);
+                let prints_before = m.prints.borrow().len();
+                let reg_writes_before = m.reg_writes.get();
+                let cache_before = m.cache.borrow().len();
+                let saved_for_rev = (edge_count == 2).then(|| {
+                    let fr = from as usize * self.sw..(from as usize + 1) * self.sw;
+                    let er = edge_start * self.ew..(edge_start + edge_count) * self.ew;
+                    (
+                        m.regs.borrow().clone(),
+                        self.sbits[fr.clone()].to_vec(),
+                        self.sbits_set[fr].to_vec(),
+                        self.ebits[er].to_vec(),
+                        ebits_set.clone(),
+                    )
+                });
+                let mut printing_edges = 0usize;
+                for ei in 0..edge_count {
+                    let p0 = m.prints.borrow().len();
+                    if let Err(err) = self.run_action_checks_on_edge(
+                        m,
+                        si,
+                        from,
+                        &s0,
+                        (edge_start, ei),
+                        &mut ebits_set,
+                    ) {
+                        res = Err(err);
+                        break 'sols;
+                    }
+                    if m.prints.borrow().len() > p0 {
+                        printing_edges += 1;
+                    }
+                }
+                if edge_count >= 2 {
+                    if m.cache.borrow().len() != cache_before {
+                        res = Err(ScheduleError::Refuse(Fault::unsupported(
+                            "TLCCache in a liveness atom over multiple successors depends on \
+                             TLC's fingerprint-table order",
+                        )));
+                        break 'sols;
+                    }
+                    if m.reg_writes.get() != reg_writes_before {
+                        let Some((regs_before, sb0, sbs0, eb0, ebs0)) = saved_for_rev else {
+                            res = Err(ScheduleError::Refuse(Fault::unsupported(
+                                "liveness register writes across 3 or more successors depend on \
+                                 TLC's fingerprint-table order",
+                            )));
+                            break 'sols;
+                        };
+                        let fr = from as usize * self.sw..(from as usize + 1) * self.sw;
+                        let er = edge_start * self.ew..(edge_start + edge_count) * self.ew;
+                        let fwd_prints = m.prints.borrow()[prints_before..].to_vec();
+                        let fwd_regs = m.regs.borrow().clone();
+                        let fwd_sb = self.sbits[fr.clone()].to_vec();
+                        let fwd_eb = self.ebits[er.clone()].to_vec();
+                        m.prints.borrow_mut().truncate(prints_before);
+                        *m.regs.borrow_mut() = regs_before;
+                        self.sbits[fr.clone()].copy_from_slice(&sb0);
+                        self.sbits_set[fr.clone()].copy_from_slice(&sbs0);
+                        self.ebits[er.clone()].copy_from_slice(&eb0);
+                        ebits_set.copy_from_slice(&ebs0);
+                        for ei in [1usize, 0] {
+                            if let Err(err) = self.run_action_checks_on_edge(
+                                m,
+                                si,
+                                from,
+                                &s0,
+                                (edge_start, ei),
+                                &mut ebits_set,
+                            ) {
+                                res = Err(err);
+                                break 'sols;
+                            }
+                        }
+                        if m.prints.borrow()[prints_before..] != fwd_prints[..]
+                            || *m.regs.borrow() != fwd_regs
+                            || self.sbits[fr] != fwd_sb[..]
+                            || self.ebits[er] != fwd_eb[..]
+                        {
+                            res = Err(ScheduleError::Refuse(Fault::unsupported(
+                                "liveness register writes depend on TLC's fingerprint-table order \
+                                 over multiple successors",
+                            )));
+                            break 'sols;
+                        }
+                    } else if printing_edges > 1
+                        && !m.prints.borrow()[prints_before..]
+                            .windows(2)
+                            .all(|w| w[0] == w[1])
+                    {
+                        res = Err(ScheduleError::Refuse(Fault::unsupported(
+                            "liveness prints depend on TLC's fingerprint-table order over \
+                             multiple successors",
+                        )));
+                        break 'sols;
+                    }
+                }
+            }
+            // 2. oos.checkState on s0
+            let n_state = self.plan.schedule.solutions[si].state.len();
+            if n_state > 0 {
+                m.level.set(from_level);
+                for ki in 0..n_state {
+                    let k = self.plan.schedule.solutions[si].state[ki] as usize;
+                    match eval_state_live(&self.plan.state[k], m, &s0) {
+                        Ok(b) => {
+                            if let Err(err) = self.set_state_bit(from, k, b) {
+                                res = Err(err);
+                                break 'sols;
+                            }
+                        }
+                        Err(err) => {
+                            res = Err(ScheduleError::Atom(err));
+                            break 'sols;
+                        }
+                    }
+                }
+            }
+            // 3. TableauLiveChecker: every tableau node's isConsistent on every s1 in nextStates
+            let n_nodes = self.plan.schedule.solutions[si].raw_nodes.len();
+            for ni in 0..n_nodes {
+                let lits = self.plan.schedule.solutions[si].raw_nodes[ni].clone();
+                let prints_before = m.prints.borrow().len();
+                let reg_writes_before = m.reg_writes.get();
+                let cache_before = m.cache.borrow().len();
+                let saved_for_rev = (edge_count == 2).then(|| {
+                    let t0 = self.dst[edge_start] as usize;
+                    let t1 = self.dst[edge_start + 1] as usize;
+                    let r0 = t0 * self.sw..(t0 + 1) * self.sw;
+                    let r1 = t1 * self.sw..(t1 + 1) * self.sw;
+                    (
+                        m.regs.borrow().clone(),
+                        self.sbits[r0.clone()].to_vec(),
+                        self.sbits_set[r0].to_vec(),
+                        self.sbits[r1.clone()].to_vec(),
+                        self.sbits_set[r1].to_vec(),
+                    )
+                });
+                let mut printing_edges = 0usize;
+                for ei in 0..edge_count {
+                    let p0 = m.prints.borrow().len();
+                    let e = edge_start + ei;
+                    let t = self.dst[e];
+                    let tv = self.states[t as usize].clone();
+                    // Next-generated edges (including self-loops) carry level `from_level + 1`
+                    // in TLC's `liveNextStates`; pure stuttering carries `from_level`
+                    m.level.set(if self.labels[e].is_some() {
+                        from_level + 1
+                    } else {
+                        from_level
+                    });
+                    if let Err(err) = self.eval_node_lits(m, t, &tv, &lits) {
+                        res = Err(err);
+                        break 'sols;
+                    }
+                    if m.prints.borrow().len() > p0 {
+                        printing_edges += 1;
+                    }
+                }
+                if edge_count >= 2 {
+                    if m.cache.borrow().len() != cache_before {
+                        res = Err(ScheduleError::Refuse(Fault::unsupported(
+                            "TLCCache in a liveness atom over multiple successors depends on \
+                             TLC's fingerprint-table order",
+                        )));
+                        break 'sols;
+                    }
+                    if m.reg_writes.get() != reg_writes_before {
+                        let Some((regs_before, sb0, sbs0, sb1, sbs1)) = saved_for_rev else {
+                            res = Err(ScheduleError::Refuse(Fault::unsupported(
+                                "liveness register writes across 3 or more successors depend on \
+                                 TLC's fingerprint-table order",
+                            )));
+                            break 'sols;
+                        };
+                        let t0 = self.dst[edge_start] as usize;
+                        let t1 = self.dst[edge_start + 1] as usize;
+                        let r0 = t0 * self.sw..(t0 + 1) * self.sw;
+                        let r1 = t1 * self.sw..(t1 + 1) * self.sw;
+                        let fwd_prints = m.prints.borrow()[prints_before..].to_vec();
+                        let fwd_regs = m.regs.borrow().clone();
+                        let fwd_sb0 = self.sbits[r0.clone()].to_vec();
+                        let fwd_sb1 = self.sbits[r1.clone()].to_vec();
+                        m.prints.borrow_mut().truncate(prints_before);
+                        *m.regs.borrow_mut() = regs_before;
+                        self.sbits[r0.clone()].copy_from_slice(&sb0);
+                        self.sbits_set[r0.clone()].copy_from_slice(&sbs0);
+                        self.sbits[r1.clone()].copy_from_slice(&sb1);
+                        self.sbits_set[r1.clone()].copy_from_slice(&sbs1);
+                        for ei in [1usize, 0] {
+                            let e = edge_start + ei;
+                            let t = self.dst[e];
+                            let tv = self.states[t as usize].clone();
+                            m.level.set(if self.labels[e].is_some() {
+                                from_level + 1
+                            } else {
+                                from_level
+                            });
+                            if let Err(err) = self.eval_node_lits(m, t, &tv, &lits) {
+                                res = Err(err);
+                                break 'sols;
+                            }
+                        }
+                        if m.prints.borrow()[prints_before..] != fwd_prints[..]
+                            || *m.regs.borrow() != fwd_regs
+                            || self.sbits[r0] != fwd_sb0[..]
+                            || self.sbits[r1] != fwd_sb1[..]
+                        {
+                            res = Err(ScheduleError::Refuse(Fault::unsupported(
+                                "liveness register writes depend on TLC's fingerprint-table order \
+                                 over multiple successors",
+                            )));
+                            break 'sols;
+                        }
+                    } else if printing_edges > 1
+                        && !m.prints.borrow()[prints_before..]
+                            .windows(2)
+                            .all(|w| w[0] == w[1])
+                    {
+                        res = Err(ScheduleError::Refuse(Fault::unsupported(
+                            "liveness prints depend on TLC's fingerprint-table order over \
+                             multiple successors",
+                        )));
+                        break 'sols;
+                    }
+                }
+            }
+        }
+        m.level.set(prev_level);
+        res?;
+        self.pending.clear();
+        self.off.push_within_capacity(self.dst.len());
+        if self.has_safety {
+            let sw = self.sw;
+            let sbits = &self.sbits;
+            for (ci, tr) in self.safety.iter_mut().enumerate() {
+                if let Some(tr) = tr
+                    && let Some(trace) = tr.add_next(from, &gen_succs, |st, a| {
+                        (sbits[st as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
+                    })
+                {
+                    return Ok(Some((self.plan.checks[ci].property.clone(), trace)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Evaluates `plan.source_atoms` (`OrderOfSolution.checkState` and fairness `ENABLED`) on
@@ -696,17 +1203,35 @@ impl<'p> Recorder<'p> {
         fresh: &[List<Value>],
     ) -> StepFaults {
         let mut out = StepFaults::default();
+        let saved = self
+            .plan
+            .live_effects
+            .then(|| (m.prints.borrow().len(), m.regs.borrow().clone()));
+        let eval_st = |a: &Atom<'p>, st: &[Value]| {
+            if self.plan.live_effects {
+                state_atom(m, a, st)
+            } else {
+                state_atom_raw(m, a, st)
+            }
+        };
+        let eval_sp = |a: &Atom<'p>, from: &[Value], to: &[Value]| {
+            if self.plan.live_effects {
+                step_atom(m, a, from, to)
+            } else {
+                step_atom_raw(m, a, from, to)
+            }
+        };
         for t in steps {
             for &k in &self.plan.used_step {
                 let a = &self.plan.step[k];
-                if let Err(f) = step_atom_raw(m, a, s, t) {
+                if let Err(f) = eval_sp(a, s, t) {
                     out.certain.push((a.label.clone(), f));
                 }
             }
         }
         for &k in &self.plan.source_atoms {
             let a = &self.plan.state[k];
-            if let Err(f) = state_atom_raw(m, a, s) {
+            if let Err(f) = eval_st(a, s) {
                 out.certain.push((a.label.clone(), f));
             }
         }
@@ -714,10 +1239,14 @@ impl<'p> Recorder<'p> {
         for t in tableau_on {
             for &k in &self.plan.tableau_atoms {
                 let a = &self.plan.state[k];
-                if let Err(f) = state_atom_raw(m, a, t) {
+                if let Err(f) = eval_st(a, t) {
                     out.conditional.push((a.label.clone(), f));
                 }
             }
+        }
+        if let Some((prints, regs)) = saved {
+            m.prints.borrow_mut().truncate(prints);
+            *m.regs.borrow_mut() = regs;
         }
         out
     }
@@ -728,13 +1257,29 @@ fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
     let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
     let r = f();
     m.effects.set(was);
-    r.map_err(|e| {
+    guarded_live(a, || r)
+}
+
+/// Maps a liveness atom's evaluation error to an interpreter refusal so the caller's
+/// `liveness_failed` can classify it through `step_faults`
+fn guarded_live<T>(a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
+    f().map_err(|e| {
         Fault::unsupported(format!(
             "an error evaluating the liveness atom {}, which TLC words its own way: {}",
             a.label,
             e.message()
         ))
     })
+}
+
+/// The value of state atom `a` on `s`, leaving `m.effects` unchanged
+fn eval_state_live<'p>(a: &Atom<'p>, m: &Machine<'p>, s: &[Value]) -> R<bool> {
+    guarded_live(a, || eval_state_body(m, a, s))
+}
+
+/// The value of step atom `a` on `(s, t)`, leaving `m.effects` unchanged
+fn eval_step_live<'p>(a: &Atom<'p>, m: &Machine<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+    guarded_live(a, || eval_step_body(m, a, s, t))
 }
 
 /// The value of state atom `a` on `s`
