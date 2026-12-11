@@ -368,8 +368,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 self.raise_folded_cuts_from(&mut br, &seen, cut_from);
                 self.guard(br, v)
             }
-            Some(v) => self.guard(br, v),
+            Some(v) => match self.branch_bool(&mut br, v)? {
+                Some(v) => self.guard(br, v),
+                None => Ok(Some(br)),
+            },
             None => Ok(Some(br)),
+        }
+    }
+
+    /// The condition `v` of a guard, IF or CASE arm in branch `br` as the Boolean TLC expects:
+    /// where it may be none, TLC's error is a check on the states where it is none, and where
+    /// it is never one the branch ends at that error as `ev_branch` ends it (None)
+    fn branch_bool(&self, br: &mut Cx, v: V) -> R<Option<V>> {
+        let mark = (br.checks.len(), br.err_at.len());
+        match self.expect_bool(br, v) {
+            Ok(v) => Ok(Some(v)),
+            Err(m) => self.fail_branch(br, mark, m).map(|()| None),
         }
     }
 
@@ -2361,7 +2375,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 out.push(b0);
                 return Ok(out.into());
             };
-            let cv = self.unh_bool(&mut b0, cv);
+            let Some(cv) = self.branch_bool(&mut b0, cv)? else {
+                out.push(b0);
+                return Ok(out.into());
+            };
             if let V::C(CV::Bool(_)) = cv {
                 self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
             }
@@ -2827,7 +2844,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let Some(cv) = cv else {
             return Ok(vec![b0].into());
         };
-        let cv = self.unh_bool(&mut b0, cv);
+        let Some(cv) = self.branch_bool(&mut b0, cv)? else {
+            return Ok(vec![b0].into());
+        };
         if let V::C(CV::Bool(_)) = cv {
             self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
         }

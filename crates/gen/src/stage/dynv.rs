@@ -266,15 +266,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
     }
 
-    /// `unh_bool` of a condition TLC evaluates only where `reached` holds, as a CASE arm's
-    /// after the ones before it, so it is TLC's error only there where it is no Boolean
-    pub fn unh_bool_reached(&self, cx: &mut Cx, reached: &V, v: V) -> R<V> {
-        match v {
-            V::H(_) => self.test_reached(cx, reached, |cx| Ok(self.unh_bool(cx, v))),
-            v => Ok(v),
-        }
-    }
-
     /// The handle literal of constant `c`, interned into the seed on first use
     pub fn h_const(&self, c: &CV) -> R<String> {
         Ok(format!("{}u32", self.h_seed(c)?))
