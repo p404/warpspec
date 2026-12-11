@@ -560,15 +560,31 @@ fn a_local_definition_never_reaches_an_importer() {
 
 #[test]
 fn a_function_built_in_full_runs_no_effect() {
-    // TLC applies F only at 1 through `Id(F)[1]`, so F[2]'s TLCSet never runs: TLCGet(0)
+    // TLC applies F lazily through `Id(F)[1]`, so F[2]'s TLCSet never runs: TLCGet(0)
     // is 1, Inv fails where it asks for 2 (exit 12) and holds where it asks for 1 (exit 0)
-    for name in ["LazyFalsePass", "LazyFalseFail"] {
-        let m = refused(name);
-        assert!(
-            m.contains("TlcSet in the entries of a function built in full"),
-            "{name}: {m}"
-        );
-    }
+    let r = run("LazyFalsePass").expect("LazyFalsePass checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(passed("LazyFalseFail"), (1, 2, 1));
+    // When a function with a TLCSet in its entries IS built in full (e.g. for equality),
+    // the interpreter still refuses rather than run deferred effects out of TLC's order
+    let err = run_inline(
+        "built-in-full-effect",
+        "BuiltInFullEffect",
+        "---- MODULE BuiltInFullEffect ----\nEXTENDS Naturals, TLC\nVARIABLE x\nF == [i \\in {1, 2} |-> TLCSet(0, i) /\\ x = x]\nInit == x = 0\nNext == UNCHANGED x\nInv == F = F\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect_err("function built in full with TLCSet is refused");
+    assert!(
+        err.message()
+            .contains("TlcSet in the entries of a function built in full"),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -1960,4 +1976,289 @@ fn startup_computes_operators_and_parameterized_instances_but_no_theorem() {
     let r = run("ScopeParam").unwrap_or_else(|e| panic!("ScopeParam checks: {e:?}"));
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}
+
+fn run_inline(
+    tag: &str,
+    main_name: &str,
+    main_tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+) -> Result<warpspec_interp::Report, Stop> {
+    let dir =
+        std::env::temp_dir().join(format!("warpspec-interp-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tempdir");
+    for (name, body) in others {
+        std::fs::write(dir.join(format!("{name}.tla")), body).expect("write helper");
+    }
+    let spec_path = dir.join(format!("{main_name}.tla"));
+    let cfg_path = dir.join(format!("{main_name}.cfg"));
+    std::fs::write(&spec_path, main_tla).expect("write spec");
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+    let res = check(
+        &spec_path,
+        &cfg_path,
+        &Options::default(),
+        Limits::default(),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn cyclic_subscript_lazy_rec_fn_temporal_next_prefix_ops_and_let_instance() {
+    // 1. Cyclic [][Next]_vars subscript -> SpecError (TLC exit 255, no states)
+    let r = run_inline(
+        "cyclic-sub",
+        "CyclicSub",
+        "---- MODULE CyclicSub ----\nVARIABLE x, z\nvars == <<x>>\nReDefVars == <<vars, z>>\nInit == x = 0 /\\ z = 0\nNext == x' = x /\\ z' = z\nSpec == Init /\\ [][Next]_vars\n====\n",
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
+        &[],
+    )
+    .expect("cyclic subscript returns SpecError");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.distinct, r.stats.generated), (0, 0));
+
+    // 2. Recursive function with a divergent unused entry: DOMAIN and applied terminating key
+    // both succeed lazily without forcing the divergent entry (matching TLC OPCODE_rfs)
+    let r = run_inline(
+        "rec-fn-partial",
+        "RecFnPartial",
+        "---- MODULE RecFnPartial ----\nEXTENDS Naturals\nVARIABLE x\nf[i \\in 0..3] == IF i = 0 THEN 42 ELSE f[i]\nInit == x = f[0]\nNext == UNCHANGED x\nInv == DOMAIN f = 0..3 /\\ x = 42\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("partial recursive function");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // 3. Temporal Next short-circuited by FALSE reaches Deadlock (TLC exit 11)
+    let r = run_inline(
+        "temporal-next-deadlock",
+        "TemporalNextDeadlock",
+        "---- MODULE TemporalNextDeadlock ----\nVARIABLE x\nInit == x = 0\nNext == FALSE /\\ [][FALSE /\\ x' = x]_<<x>>\n====\n",
+        "INIT Init\nNEXT Next\n",
+        &[],
+    )
+    .expect("short-circuited temporal Next");
+    assert_eq!(r.verdict, Verdict::Deadlock);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 1));
+
+    // 4. Temporal Next evaluated at runtime raises NextError (TLC exit 75)
+    let r = run_inline(
+        "temporal-next-eval",
+        "TemporalNextEval",
+        "---- MODULE TemporalNextEval ----\nVARIABLE x\nInit == x = 0\nNext == [][FALSE /\\ x' = x]_<<x>>\n====\n",
+        "INIT Init\nNEXT Next\n",
+        &[],
+    )
+    .expect("evaluated temporal Next");
+    assert!(
+        matches!(&r.verdict, Verdict::NextError { message, .. } if message.contains("temporal formula ([]A)")),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 1));
+
+    // 5. Prefix built-in operators and LET INSTANCE capture
+    let r = run_inline(
+        "let-inst-prefix",
+        "LetInstPrefix",
+        "---- MODULE LetInstPrefix ----\nEXTENDS Naturals\nVARIABLE y\nASSUME \\in(1, {1}) /\\ \\cup({1}, {2}) = {1, 2}\nInit == y = 0\nNext == LET x == y + 1 M == INSTANCE Helper IN y' = (M!xplus1 - 1) % 5\nSpec == Init /\\ [][Next]_y /\\ WF_y(Next)\nLiveness == []<>(y = 4)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Liveness\n",
+        &[(
+            "Helper",
+            "---- MODULE Helper ----\nEXTENDS Naturals\nVARIABLE x\nxplus1 == x + 1\n====\n",
+        )],
+    )
+    .expect("LET INSTANCE + prefix builtins");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (5, 6, 5)
+    );
+}
+
+#[test]
+fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
+    // A state-memoized function reading a subset of variables must stay lazy on application
+    // so unread entries (here `1 \div x` when `x = 0`) are not forced (TLC: exit 0, 1 distinct, 2 generated)
+    let r = run_inline(
+        "state-memo-lazy",
+        "StateMemoLazy",
+        "---- MODULE StateMemoLazy ----\nEXTENDS Naturals\nVARIABLE x, y\nInit == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nF == [i \\in 0..1 |-> IF i = 0 THEN x ELSE 1 \\div x]\nInv == F[0] = 0\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("state_memo function applies lazily");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // A LET definition or operator argument returning a lazy function constructor through IF
+    // caches the evaluated bounds on first use, matching TLC's LazyValue + FcnLambdaValue
+    // (TLC: exit 0, 1 distinct, 2 generated)
+    let r = run_inline(
+        "lazy-lambda-memo",
+        "LazyLambdaMemo",
+        "---- MODULE LazyLambdaMemo ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nApplyTwice(f) == f[TRUE] /\\ f[TRUE]\nInv ==\n    /\\ TLCSet(0, 0)\n    /\\ (LET f == IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>\n        IN f[TRUE] /\\ f[TRUE])\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ ApplyTwice(IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>)\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ (LET f == (LET a == TLCSet(0, TLCGet(0) + 1) IN [i \\in {0} |-> a])\n        IN f[0] /\\ f[0])\n    /\\ TLCGet(0) = 1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("lazy lambda bounds cached once");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // A finite 70-deep nested tuple subscript or non-recursive nested operator call is not a cycle
+    let mut sub = "x".to_string();
+    for _ in 0..70 {
+        sub = format!("<<{sub}>>");
+    }
+    let deep_tla = format!(
+        "---- MODULE DeepSub ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nWrap(a) == <<a>>\nSpec == Init /\\ [][Next]_(Wrap(Wrap({sub})))\n====\n"
+    );
+    let r = run_inline(
+        "deep-sub",
+        "DeepSub",
+        &deep_tla,
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("deep finite subscript passes");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Subscript cycle checked at the [][Next]_vars conjunct's own position:
+    // Init /\ [][Next]_vars /\ Flag (Flag == FALSE) -> StackOverflowError (TLC exit 255),
+    // whereas Flag /\ Init /\ [][Next]_vars -> trivially false (TLC exit 151/spec check).
+    let r = run_inline(
+        "sub-before-false",
+        "SubBeforeFalse",
+        "---- MODULE SubBeforeFalse ----\nVARIABLE x\nvars == <<x>>\nReDefVars == vars\nFlag == FALSE\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_vars /\\ Flag\n====\n",
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
+        &[],
+    )
+    .expect("box before FALSE hits cyclic subscript first");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "expected StackOverflowError, got {:?}",
+        r.verdict
+    );
+
+    let r = run_inline(
+        "false-before-sub",
+        "FalseBeforeSub",
+        "---- MODULE FalseBeforeSub ----\nVARIABLE x\nvars == <<x>>\nReDefVars == vars\nFlag == FALSE\nInit == x = 0\nNext == UNCHANGED x\nSpec == Flag /\\ Init /\\ [][Next]_vars\n====\n",
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
+        &[],
+    );
+    assert!(
+        matches!(&r, Err(Stop::Config(message)) if message.contains("trivially false")),
+        "expected trivially false config error, got {r:?}"
+    );
+
+    // Cyclic subscript through an operator argument (TLC overflows its stack in SubscriptCollector)
+    let r = run_inline(
+        "ho-sub-cycle",
+        "HoSubCycle",
+        "---- MODULE HoSubCycle ----\nVARIABLE x\nApply(Op(_), v) == Op(v)\nRECURSIVE Rec(_)\nRec(v) == Rec(v)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(Apply(Rec, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("higher-order operator argument cycle hits SpecError");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "expected StackOverflowError, got {:?}",
+        r.verdict
+    );
+
+    // Effectful WITH substitution in a LET INSTANCE is refused rather than sharing one LET cache
+    // across separate instantiated definitions (where TLC runs one SubstInNode per definition)
+    let r = run_inline(
+        "let-inst-effectful-with",
+        "LetInstEffectfulWith",
+        "---- MODULE LetInstEffectfulWith ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv ==\n    /\\ TLCSet(1, 0)\n    /\\ LET I == INSTANCE SubMod WITH v <- TLCSet(1, TLCGet(1) + 1)\n       IN I!D /\\ I!E /\\ TLCGet(1) = 2\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[(
+            "SubMod",
+            "---- MODULE SubMod ----\nCONSTANT v\nD == v\nE == v\n====\n",
+        )],
+    );
+    assert!(
+        matches!(r, Err(Stop::Unsupported(_))),
+        "expected refusal on effectful LET INSTANCE WITH, got {r:?}"
+    );
+
+    // A function returned out of a LET keeps its cached LET lambdas alive for both direct
+    // SelfFrame and nested-LET lambdas so bounds/effects run once, matching TLC (exit 0)
+    let r = run_inline(
+        "escaped-lazy-fn-cache",
+        "EscapedLazyFnCache",
+        "---- MODULE EscapedLazyFnCache ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nf[i \\in 0..2] == IF i = 0 THEN 1 \\div 0 ELSE f[i - 1]\nDom(h) == DOMAIN h\nInv ==\n    /\\ TLCSet(0, 0)\n    /\\ (LET g == [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i]\n        IN IF g[TRUE] THEN [j \\in {0} |-> g[TRUE]] ELSE [j \\in {0} |-> FALSE])[0]\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ (LET g == (LET a == TLCSet(0, TLCGet(0) + 1) IN [i \\in {0} |-> a])\n        IN IF g[0] THEN [j \\in {0} |-> g[0]] ELSE [j \\in {0} |-> FALSE])[0]\n    /\\ TLCGet(0) = 1\n    /\\ (LET h == f IN DOMAIN h = 0..2 /\\ Dom(h) = 0..2 /\\ DOMAIN (IF TRUE THEN h ELSE <<>>) = 0..2)\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("escaped lazy function keeps cached bounds and lazy DOMAIN through LET/arg/IF");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // DOMAIN on a non-recursive function constructor does not skip entry evaluation (TLC exits 75
+    // with division by zero; tier 0 builds the constructor and refuses on the deferred entry error
+    // rather than wrongly passing)
+    let r = run_inline(
+        "eager-nonrec-domain",
+        "EagerNonrecDomain",
+        "---- MODULE EagerNonrecDomain ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == DOMAIN [i \\in 0..1 |-> 1 \\div 0] = 0..1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    );
+    assert!(
+        matches!(&r, Err(Stop::Unsupported(message)) if message.contains("\\div is 0")),
+        "expected refusal on division-by-zero non-recursive DOMAIN, got {r:?}"
+    );
+
+    // Finite higher-order subscript reduction: F(Wrap, x) -> Wrap(x) -> F(Id, x) -> Id(x) -> x
+    // terminates in TLC (exit 0, 1 distinct, 2 generated) even though F appears twice on the stack
+    // with different operator arguments (and likewise through an intermediate LET operator).
+    let r = run_inline(
+        "ho-finite-sub",
+        "HoFiniteSub",
+        "---- MODULE HoFiniteSub ----\nVARIABLE x\nId(t) == t\nF(Op(_), t) == Op(t)\nWrap(t) == F(Id, t)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(F(Wrap, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("finite higher-order subscript passes");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    let r = run_inline(
+        "ho-finite-let-sub",
+        "HoFiniteLetSub",
+        "---- MODULE HoFiniteLetSub ----\nVARIABLE x\nId(t) == t\nF(Op(_), t) == LET G(u) == Op(u) IN G(t)\nWrap(t) == F(Id, t)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(F(Wrap, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("finite higher-order subscript through LET passes");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Repeating a higher-order operator with the same operator argument is a confirmed cycle
+    // (TLC: exit 255, StackOverflowError).
+    let r = run_inline(
+        "ho-loop-sub",
+        "HoLoopSub",
+        "---- MODULE HoLoopSub ----\nVARIABLE x\nId(t) == t\nRECURSIVE Loop(_, _)\nLoop(Op(_), t) == Loop(Op, t)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(Loop(Id, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("cyclic higher-order subscript with identical op arg hits SpecError");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "expected StackOverflowError, got {:?}",
+        r.verdict
+    );
 }

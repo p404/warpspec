@@ -120,17 +120,22 @@ pub(crate) fn run(
     })
 }
 
-fn run_inner(
-    m: &Machine<'_>,
-    prog: &Program,
+fn run_inner<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     opts: &ConformOptions,
     start: Instant,
 ) -> Result<Json, ConformStop> {
     let gate = Some(&m.memory);
-    if let Some(message) = run_startup(m, prog).map_err(ConformStop::Stop)? {
-        return Err(ConformStop::Stop(Stop::Unsupported(format!(
-            "assumption failed: {message}"
-        ))));
+    if let Some(verdict) = run_startup(m, prog).map_err(ConformStop::Stop)? {
+        let msg = match verdict {
+            crate::check::Verdict::Assumption { message } => {
+                format!("assumption failed: {message}")
+            }
+            crate::check::Verdict::SpecError { message } => message,
+            other => format!("startup failed: {other:?}"),
+        };
+        return Err(ConformStop::Stop(Stop::Unsupported(msg)));
     }
     let Some(init_expr) = &prog.init else {
         return Err(ConformStop::Stop(Stop::Config(
@@ -1063,9 +1068,9 @@ fn admit_match(
     Ok(())
 }
 
-fn state_kept(
-    m: &Machine<'_>,
-    prog: &Program,
+fn state_kept<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     cur: Option<&[Value]>,
     next: &[Value],
     level: u64,
@@ -1105,10 +1110,10 @@ fn state_kept(
     out
 }
 
-fn check_init_state(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
-    temporal_plan: Option<&crate::live::Plan<'_>>,
+fn check_init_state<'p>(
+    m: &Machine<'p>,
+    props: &crate::live::ResolvedProps<'p>,
+    temporal_plan: Option<&crate::live::Plan<'p>>,
     state: &[Value],
     level: u64,
 ) -> Result<Option<(&'static str, String)>, Fault> {
@@ -1196,9 +1201,9 @@ fn check_init_state(
     out
 }
 
-fn check_step_and_state(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
+fn check_step_and_state<'a>(
+    m: &Machine<'a>,
+    props: &crate::live::ResolvedProps<'a>,
     cur: &[Value],
     next: &[Value],
     cur_level: u64,

@@ -2060,9 +2060,9 @@ fn raised_of(f: &Fault) -> Option<SendRaised> {
     }
 }
 
-fn eval_invariants(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
+fn eval_invariants<'a>(
+    m: &Machine<'a>,
+    props: &crate::live::ResolvedProps<'a>,
     t: St<'_>,
     level: u64,
 ) -> R<Option<(usize, SendBreach)>> {
@@ -2093,9 +2093,9 @@ fn eval_invariants(
     Ok(None)
 }
 
-fn eval_action_props(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
+fn eval_action_props<'a>(
+    m: &Machine<'a>,
+    props: &crate::live::ResolvedProps<'a>,
     s: &[Value],
     t: St<'_>,
     level: u64,
@@ -2134,9 +2134,9 @@ enum WorkerInModel {
     NotBoolean(Pruner, String),
 }
 
-fn worker_judge(
-    m: &Machine<'_>,
-    prog: &Program,
+fn worker_judge<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     s: &[Value],
     t: St<'_>,
     level: u64,
@@ -2184,9 +2184,9 @@ fn worker_judge(
     Ok(WorkerInModel::Kept)
 }
 
-fn worker_derived_key(
-    m: &Machine<'_>,
-    prog: &Program,
+fn worker_derived_key<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     perms: &[HashMap<Atom, Value>],
     t: Succ<'_>,
     level: u64,
@@ -2238,12 +2238,12 @@ fn worker_derived_key(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_expand_job(
-    m: &Machine<'_>,
-    prog: &Program,
-    props: &crate::live::ResolvedProps<'_>,
+fn run_expand_job<'p>(
+    m: &Machine<'p>,
+    prog: &'p Program,
+    props: &crate::live::ResolvedProps<'p>,
     perms: &[HashMap<Atom, Value>],
-    plan: Option<&Plan<'_>>,
+    plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
     start_name: &Rc<str>,
@@ -2319,12 +2319,12 @@ fn run_expand_job(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_one_parent(
-    m: &Machine<'_>,
-    prog: &Program,
-    props: &crate::live::ResolvedProps<'_>,
+fn expand_one_parent<'p>(
+    m: &Machine<'p>,
+    prog: &'p Program,
+    props: &crate::live::ResolvedProps<'p>,
     perms: &[HashMap<Atom, Value>],
-    plan: Option<&Plan<'_>>,
+    plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
     start_name: &Rc<str>,
@@ -2650,10 +2650,10 @@ fn expand_one_parent(
     }
 }
 
-fn run_init_job(
-    m: &Machine<'_>,
-    prog: &Program,
-    props: &crate::live::ResolvedProps<'_>,
+fn run_init_job<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
+    props: &crate::live::ResolvedProps<'a>,
     base_ranked: usize,
     job: &InitJob,
 ) {
@@ -2673,10 +2673,10 @@ fn run_init_job(
 
 /// Walks member `idx` of the window `job` as the coordinator's walk would, keeping each
 /// initial state it emits
-fn init_member(
-    m: &Machine<'_>,
-    prog: &Program,
-    props: &crate::live::ResolvedProps<'_>,
+fn init_member<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
+    props: &crate::live::ResolvedProps<'a>,
     base_ranked: usize,
     job: &InitJob,
     idx: usize,
@@ -2763,10 +2763,10 @@ fn init_member(
     kept
 }
 
-fn run_inv_job(
-    m: &Machine<'_>,
-    prog: &Program,
-    props: &crate::live::ResolvedProps<'_>,
+fn run_inv_job<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
+    props: &crate::live::ResolvedProps<'a>,
     atoms: &[Atom],
     base_ranked: usize,
     job: &InvJob,
@@ -2828,10 +2828,10 @@ fn run_inv_job(
     }
 }
 
-fn run_live_states_job(
-    m: &Machine<'_>,
-    prog: &Program,
-    plan: &Plan<'_>,
+fn run_live_states_job<'p>(
+    m: &Machine<'p>,
+    prog: &'p Program,
+    plan: &Plan<'p>,
     atoms: &[Atom],
     base_ranked: usize,
     job: &LiveStatesJob,

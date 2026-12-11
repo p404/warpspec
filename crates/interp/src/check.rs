@@ -167,6 +167,11 @@ pub enum Verdict {
         property: String,
         failure: warpspec_tableau::frontend::TableauError,
     },
+    /// TLC stopped with a general/stack-overflow error processing the specification before
+    /// computing initial states (exit 255)
+    SpecError {
+        message: String,
+    },
     /// `--continue` explored every reachable state and recorded one or more failure kinds
     Continued(Vec<crate::diag::ContinueFailure>),
 }
@@ -850,10 +855,12 @@ type Found = (
     Option<crate::diag::DumpReport>,
 );
 
+const SUBSCRIPT_STACK_OVERFLOW: &str = "This was a Java StackOverflowError. It was probably the result\nof an incorrect recursive function definition that caused TLC to enter\nan infinite loop when trying to compute the function or its application\nto an element in its putative domain.";
+
 /// Runs TLC's startup sequence (constant definitions, cfg substitutions, constant checks, and
-/// `ASSUME`s) on `m`; returns `Ok(Some(msg))` when an `ASSUME` fails, or `Ok(None)` when all
-/// startup checks pass.
-pub(crate) fn run_startup(m: &Machine<'_>, prog: &Program) -> Result<Option<String>, Stop> {
+/// `ASSUME`s) on `m`; returns `Ok(Some(verdict))` when a spec-processing error or `ASSUME`
+/// fails, or `Ok(None)` when all startup checks pass.
+pub(crate) fn run_startup<'a>(m: &Machine<'a>, prog: &'a Program) -> Result<Option<Verdict>, Stop> {
     let startup = prog.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
@@ -908,6 +915,11 @@ pub(crate) fn run_startup(m: &Machine<'_>, prog: &Program) -> Result<Option<Stri
                     "TLC cannot handle the temporal formula {loc}"
                 )));
             }
+            SpecConstant::SubscriptCycle => {
+                return Ok(Some(Verdict::SpecError {
+                    message: SUBSCRIPT_STACK_OVERFLOW.into(),
+                }));
+            }
         };
         return Err(Stop::Config(format!(
             "The spec is trivially false because {name} is false."
@@ -941,7 +953,7 @@ pub(crate) fn run_startup(m: &Machine<'_>, prog: &Program) -> Result<Option<Stri
             }
             Err(u) => return Err(stop(u)),
         };
-        return Ok(Some(message));
+        return Ok(Some(Verdict::Assumption { message }));
     }
     Ok(None)
 }
@@ -1008,9 +1020,9 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
     Ok(())
 }
 
-fn run_with(
-    m: &Machine<'_>,
-    prog: &Program,
+fn run_with<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     limits: Limits,
     notes: &mut Vec<String>,
 ) -> Result<Found, Stop> {
@@ -1080,6 +1092,22 @@ fn run_with(
                         failure: warpspec_tableau::frontend::TableauError::CannotHandleFormula(
                             loc.clone(),
                         ),
+                    },
+                    Stats::default(),
+                    None,
+                    None,
+                    None,
+                    prog.dump
+                        .as_ref()
+                        .map(crate::diag::empty_dump)
+                        .transpose()
+                        .map_err(stop)?,
+                ));
+            }
+            SpecConstant::SubscriptCycle => {
+                return Ok((
+                    Verdict::SpecError {
+                        message: SUBSCRIPT_STACK_OVERFLOW.into(),
                     },
                     Stats::default(),
                     None,
@@ -1369,7 +1397,7 @@ fn unreduced_liveness<'p>(
 /// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
 /// which TLC warns "contains less than two elements" and checks without symmetry, though its
 /// one member may be a permutation other than the identity
-pub(crate) fn permutations_of(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
+pub(crate) fn permutations_of<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     permutations(m, e)
 }
 
@@ -1696,7 +1724,7 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
-fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
+fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
     let members = set.members(m.budget())?;
     if members.len() < 2 {

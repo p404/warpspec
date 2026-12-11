@@ -52,6 +52,8 @@ pub(crate) struct Uses {
     /// (module, definition) -> how many leading parameters a definition brought by
     /// parameterized instances takes from them, `P(a, b)!X` two
     pub(crate) instance_params: HashMap<(String, String), usize>,
+    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
+    pub(crate) let_inst_subs: HashSet<String>,
 }
 
 /// A module's LOCAL scoping, which the generator's one namespace would read as global
@@ -829,6 +831,7 @@ fn load(
     for a in &mut m.assumes {
         a.expr = warpspec_syntax::lower::resolve_symbols(&a.expr, &user);
     }
+    expand_let_instances(sources, &mut m, uses, skipped)?;
     // TLA+ lets a LOCAL definition of an instantiated module share a name with a constant or
     // variable here, where the one namespace would read the definition for both, and a WITH
     // substitution for the constant would also take the definition's uses
@@ -848,6 +851,153 @@ fn load(
     uses.declared
         .extend(m.constants.iter().chain(&m.variables).cloned());
     out.push(m);
+    Ok(())
+}
+
+/// Expands every `LET`-scoped [`Ast::LetInstance`] in `m` into a local [`Ast::Let`] in place,
+/// after `m`'s own operator symbols have been resolved
+fn expand_let_instances(
+    sources: &Sources,
+    m: &mut Module,
+    uses: &mut Uses,
+    skipped: &mut Vec<String>,
+) -> Result<()> {
+    fn has_let_instance(a: &Ast) -> bool {
+        matches!(a, Ast::LetInstance(..))
+            || warpspec_syntax::lower::children(a)
+                .into_iter()
+                .any(has_let_instance)
+    }
+    fn has_enabled_or_fairness(a: &Ast) -> bool {
+        matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
+            || warpspec_syntax::lower::children(a)
+                .into_iter()
+                .any(has_enabled_or_fairness)
+    }
+    fn walk(
+        sources: &Sources,
+        m_name: &str,
+        a: &Ast,
+        uses: &mut Uses,
+        skipped: &mut Vec<String>,
+    ) -> Result<Ast> {
+        match a {
+            Ast::LetInstance(inst, body) => {
+                let mut subs = Vec::with_capacity(inst.subs.len());
+                for (x, e) in &inst.subs {
+                    subs.push((x.clone(), walk(sources, m_name, e, uses, skipped)?));
+                }
+                let mut inst = warpspec_syntax::lower::Instance {
+                    subs,
+                    ..(**inst).clone()
+                };
+                let body = walk(sources, m_name, body, uses, skipped)?;
+                let mut group = Vec::new();
+                if let Err(e) = load(sources, &inst.module, &mut group, uses, skipped) {
+                    if e.downcast_ref::<NotLowered>().is_none() {
+                        return Err(e);
+                    }
+                    meta::note(format!("INSTANCE {} not loaded: {e}", inst.module));
+                    skipped.push(inst.module.clone());
+                    return Ok(Ast::Let(Vec::new(), Box::new(body)));
+                }
+                if !inst.name.is_empty() {
+                    for g in &mut group {
+                        bundled::refuse_qualified_natives(g, &uses.builtin_text);
+                    }
+                }
+                let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
+                let has_vars = group.iter().any(|g| !g.variables.is_empty());
+                let expanded = if inst.params.is_empty() {
+                    pinst::check_group(&inst, &group)
+                        .and_then(|()| warpspec_syntax::lower::expand_in_let(&inst, &group))
+                } else {
+                    match pinst::variable_params(&inst, &inst.params, &group) {
+                        Ok((with_vars, ps)) => {
+                            inst = with_vars;
+                            pinst::expand(&inst, &ps, &group)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                match expanded {
+                    Ok(x)
+                        if !(has_vars
+                            && (has_enabled_or_fairness(&body)
+                                || x.defs.iter().any(|d| has_enabled_or_fairness(&d.body)))) =>
+                    {
+                        for (x_name, e) in &inst.subs {
+                            if matches!(e, Ast::Ident(y) if y == x_name) {
+                                uses.identity.push((m_name.to_string(), x_name.clone()));
+                            }
+                        }
+                        for d in x.defs.iter().take(inst.subs.len()) {
+                            uses.let_inst_subs.insert(d.name.clone());
+                        }
+                        Ok(Ast::Let(x.defs, Box::new(body)))
+                    }
+                    Ok(_) => {
+                        meta::note(format!(
+                            "INSTANCE {} in LET with ENABLED/WF/SF not expanded",
+                            inst.module
+                        ));
+                        skipped.push(inst.module.clone());
+                        Ok(Ast::Let(Vec::new(), Box::new(body)))
+                    }
+                    Err(e) => {
+                        meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
+                        skipped.push(inst.module.clone());
+                        Ok(Ast::Let(Vec::new(), Box::new(body)))
+                    }
+                }
+            }
+            _ => {
+                let mut err: Option<color_eyre::Report> = None;
+                let out = warpspec_syntax::lower::map_children(a, &mut |c| {
+                    if err.is_some() {
+                        return c.clone();
+                    }
+                    match walk(sources, m_name, c, uses, skipped) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            err = Some(e);
+                            c.clone()
+                        }
+                    }
+                });
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
+            }
+        }
+    }
+    if !m.defs.iter().any(|d| has_let_instance(&d.body))
+        && !m.assumes.iter().any(|a| has_let_instance(&a.expr))
+    {
+        return Ok(());
+    }
+    let m_name = m.name.clone();
+    let mut defs = Vec::with_capacity(m.defs.len());
+    for d in &m.defs {
+        if !has_let_instance(&d.body) {
+            defs.push(d.clone());
+            continue;
+        }
+        defs.push(Rc::new(Def {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            op_arity: d.op_arity.clone(),
+            in_recursive: d.in_recursive,
+            body: walk(sources, &m_name, &d.body, uses, skipped)?,
+        }));
+    }
+    m.defs = defs;
+    for a in &mut m.assumes {
+        if has_let_instance(&a.expr) {
+            a.expr = walk(sources, &m_name, &a.expr, uses, skipped)?;
+        }
+    }
     Ok(())
 }
 
