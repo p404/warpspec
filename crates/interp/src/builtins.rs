@@ -637,6 +637,11 @@ impl<'p> Machine<'p> {
             },
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
+                if out.has_opaque_lazy() || v.has_opaque_lazy() {
+                    return Err(Fault::unsupported(
+                        "Print of a lazy function or filter whose TLA+ text is not preserved",
+                    ));
+                }
                 self.prints
                     .borrow_mut()
                     .push(vec![out.to_string(), v.to_string()]);
@@ -644,6 +649,11 @@ impl<'p> Machine<'p> {
             }
             Bi::PrintT => {
                 let out = ev(0)?;
+                if out.has_opaque_lazy() {
+                    return Err(Fault::unsupported(
+                        "PrintT of a lazy function or filter whose TLA+ text is not preserved",
+                    ));
+                }
                 self.prints.borrow_mut().push(vec![out.to_string()]);
                 Ok(Value::TRUE)
             }
@@ -1165,6 +1175,11 @@ impl<'p> Machine<'p> {
 
     /// `S \cap T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
+        let a_unlisted = matches!(&a, Value::Lazy(l) if is_unlisted(l));
+        let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
+        if a_unlisted && b_unlisted {
+            return Ok(Value::Lazy(Rc::new(Lazy::Cap(a, b))));
+        }
         let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
         let reducible = red(&a) || red(&b);
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
@@ -1172,7 +1187,7 @@ impl<'p> Machine<'p> {
             (a, b)
         } else if red(&b) {
             (b, a)
-        } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
+        } else if (!a_unlisted && tlc_enumerable(&a)) || (b_unlisted || !tlc_enumerable(&b)) {
             (a, b)
         } else {
             (b, a)
@@ -1561,6 +1576,9 @@ pub(crate) fn permute(
 /// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
 /// infinite set is TLC's error
 fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
+    if let Value::LazyFun(id) = v {
+        return budget.lazy_eval()?.fun_materialize(id);
+    }
     let Value::Lazy(l) = &v else {
         return Ok(v);
     };

@@ -79,6 +79,33 @@ impl Cutoff {
     }
 }
 
+/// Opaque handle to a lazy function (`FcnLambdaValue`) owned by the evaluator
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LazyFunId(pub u32);
+
+/// Opaque handle to a lazy set filter (`SetPredValue`) owned by the evaluator
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LazyFilterId(pub u32);
+
+/// Evaluator callbacks for opaque lazy functions (`FcnLambdaValue`) and lazy set filters
+/// (`SetPredValue`) held inside [`Value`]
+pub trait LazyEval {
+    /// `x \in filter`: tests `x \in S` then `P(x)` as TLC's `SetPredValue.member` does
+    fn filter_member(&self, id: LazyFilterId, x: &Value) -> R<bool>;
+    /// Base set `S` of `{x \in S : P}`
+    fn filter_base(&self, id: LazyFilterId) -> R<Value>;
+    /// Lists a lazy filter to a `Value::Set` (TLC's `SetPredValue.toSetEnum`), raising
+    /// `Fault::Eval` when `S` is non-enumerable
+    fn filter_materialize(&self, id: LazyFilterId) -> R<Value>;
+    /// `DOMAIN f` for a lazy function (TLC's `FcnLambdaValue.getDomain`)
+    fn fun_domain(&self, id: LazyFunId) -> R<Value>;
+    /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
+    fn fun_select(&self, id: LazyFunId, k: &Value) -> R<Option<Value>>;
+    /// Materializes a lazy function to a concrete function value (TLC's `FcnLambdaValue.toFcnRcd`),
+    /// raising `Fault::Eval` when a domain is non-enumerable or overflows 32 bits
+    fn fun_materialize(&self, id: LazyFunId) -> R<Value>;
+}
+
 /// Time and set-size limits checked while building, listing and sorting large sets
 #[derive(Clone, Copy)]
 pub struct Budget<'a> {
@@ -88,6 +115,8 @@ pub struct Budget<'a> {
     pub max_set_size: u64,
     /// What the check may hold in memory, which a large value is admitted against
     memory: Option<&'a Gate>,
+    /// Evaluator callback for opaque lazy functions and filters, present during evaluation
+    eval: Option<&'a dyn LazyEval>,
 }
 
 impl<'a> Budget<'a> {
@@ -101,6 +130,7 @@ impl<'a> Budget<'a> {
         expired: None,
         max_set_size: DEFAULT_MAX_SET_SIZE,
         memory: None,
+        eval: None,
     };
 
     pub fn new(
@@ -116,7 +146,21 @@ impl<'a> Budget<'a> {
             expired: Some(expired),
             max_set_size,
             memory: Some(memory),
+            eval: None,
         }
+    }
+
+    /// Attaches an evaluator callback for opaque lazy functions and filters
+    pub fn with_eval(mut self, eval: &'a dyn LazyEval) -> Self {
+        self.eval = Some(eval);
+        self
+    }
+
+    /// The evaluator callback, or `Unsupported` outside evaluation
+    pub fn lazy_eval(&self) -> R<&'a dyn LazyEval> {
+        self.eval.ok_or_else(|| {
+            Fault::unsupported("evaluating an opaque lazy value outside the interpreter")
+        })
     }
 
     /// A budget enforcing only a memory gate (for tests and budgeted value builders).
@@ -400,6 +444,11 @@ impl<T: Part> Items<T> {
     pub fn has_model(&self) -> bool {
         self.0.has_model()
     }
+
+    /// Whether any entry holds an unlisted lazy set or lazy function, kept once computed
+    pub fn needs_fingerprint_norm(&self) -> bool {
+        self.0.needs_fingerprint_norm()
+    }
 }
 
 impl<T> Clone for Items<T> {
@@ -456,6 +505,8 @@ pub enum Value {
     /// Any other function, sorted by key, with the form its domain was built in, which is
     /// [`Dom::Interval`] only when its keys are consecutive integers
     Fun(Items<(Value, Value)>, Dom),
+    /// A function TLC keeps unbuilt (`FcnLambdaValue`), held as an opaque evaluator handle
+    LazyFun(LazyFunId),
     /// A set not listed
     Lazy(Rc<Lazy>),
 }
@@ -523,8 +574,12 @@ pub enum Lazy {
     Seq(Value),
     /// `S \cup T` with an infinite side, which TLC keeps unlisted to test membership in
     Cup(Value, Value),
+    /// `S \cap T` with neither side enumerable, which TLC keeps unlisted to test membership in
+    Cap(Value, Value),
     /// `S \ T` with `S` infinite, which TLC keeps unlisted to test membership in
     Diff(Value, Value),
+    /// `{x \in S : P}` kept lazy (`SetPredValue`) as an opaque evaluator handle
+    Filter(LazyFilterId),
     /// A set TLC keeps lazy until it must normalize it (`{x \in S : P}` over an `S` that is
     /// no set enumeration or interval, `S \cap T` with neither one, `S \ T` with `S` no
     /// one, and `UNION S` unless `S` enumerates set enumerations), listed as the interpreter
@@ -637,7 +692,7 @@ impl Value {
             Value::Str(_) => Kind::Str,
             Value::Model(_) => Kind::Model,
             Value::Set(_) | Value::Lazy(_) => Kind::Set,
-            Value::Seq(..) | Value::Rec(_) | Value::Fun(..) => Kind::Fcn,
+            Value::Seq(..) | Value::Rec(_) | Value::Fun(..) | Value::LazyFun(_) => Kind::Fcn,
         }
     }
 
@@ -651,7 +706,7 @@ impl Value {
             Value::Set(_) | Value::Lazy(_) => "set",
             Value::Seq(..) => "tuple",
             Value::Rec(_) => "record",
-            Value::Fun(..) => "function",
+            Value::Fun(..) | Value::LazyFun(_) => "function",
         }
     }
 
@@ -809,13 +864,42 @@ impl Value {
 
     /// Whether a value is a function, a record or a sequence
     pub fn is_fcn(&self) -> bool {
-        matches!(self, Value::Seq(..) | Value::Rec(_) | Value::Fun(..))
+        matches!(
+            self,
+            Value::Seq(..) | Value::Rec(_) | Value::Fun(..) | Value::LazyFun(_)
+        )
+    }
+
+    /// Whether this value (or any nested part) holds an unlisted lazy set or lazy function
+    /// that must be normalized when fingerprinted
+    pub fn needs_fingerprint_norm(&self) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.needs_fingerprint_norm(),
+            Value::Rec(fs) => fs.needs_fingerprint_norm(),
+            Value::Fun(kv, _) => kv.needs_fingerprint_norm(),
+            Value::LazyFun(_) => true,
+            Value::Lazy(l) => match &**l {
+                Lazy::Interval(a, b) => interval_len(*a, *b) > LIST_LIMIT,
+                Lazy::Held(xs, _) => xs.needs_fingerprint_norm(),
+                Lazy::Unreduced(_, _, Origin::Enum) => false,
+                _ => true,
+            },
+        }
     }
 
     /// The value as TLC keeps it in a state or inside another value: an interval as it is,
     /// which TLC prints as written (`1..2`), and any other lazy set listed
     pub fn normalized(mut self, budget: Budget<'_>) -> R<Value> {
         normalize_in_place(&mut self, budget)?;
+        Ok(self)
+    }
+
+    /// Lists and normalizes any lazy sets or lazy functions in `self` for fingerprinting,
+    /// raising TLC's exact `Fault::Eval` errors (such as non-enumerable sets or 32-bit
+    /// powerset overflow) when TLC's `fingerPrint()` fails
+    pub fn normalized_for_fingerprint(mut self, budget: Budget<'_>) -> R<Value> {
+        normalize_for_fingerprint(&mut self, budget)?;
         Ok(self)
     }
 
@@ -877,6 +961,7 @@ impl Value {
             Value::Fun(kv, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
                 budget.items_from(kv.len(), kv.iter().map(|(k, _)| k.clone()))?,
             )),
+            Value::LazyFun(id) => budget.lazy_eval()?.fun_domain(*id),
             v => Err(Fault::eval(format!(
                 "Attempted to compute the domain of {} {}, which is not a function",
                 v.describe(),
@@ -897,6 +982,7 @@ impl Value {
                 budget.collect(fs.iter().map(|(a, v)| (Value::Str(a.clone()), v.clone())))?
             }
             Value::Fun(kv, _) => budget.vec_of(kv)?,
+            Value::LazyFun(id) => return budget.lazy_eval()?.fun_materialize(*id)?.graph(budget),
             _ => return Ok(None),
         }))
     }
@@ -942,6 +1028,7 @@ impl Value {
                 }
                 Ok(None)
             }
+            Value::LazyFun(id) => budget.lazy_eval()?.fun_select(*id, k),
             v => Err(Fault::eval(format!(
                 "Attempted to apply {} {v} to an argument, which is not a function",
                 v.describe()
@@ -1030,6 +1117,25 @@ impl Value {
                 }
                 out.push(')');
             }
+            Value::LazyFun(id) => match mode {
+                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
+                    Ok(v) => {
+                        if holds_multi_field_record(&v) {
+                            return Err(Fault::unsupported(
+                                "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
+                            ));
+                        }
+                        v.write_as(out, Writing::Strict(budget))?
+                    }
+                    Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
+                    Err(_) => {
+                        return Err(Fault::unsupported(
+                            "ToString of an infinite lazy function, which TLC writes in its AST form",
+                        ));
+                    }
+                },
+                Writing::Diagnostic => out.push_str("<function>"),
+            },
             Value::Lazy(l) => match &**l {
                 // TLC prints an empty interval as the empty set
                 Lazy::Interval(a, b) if b < a => out.push_str("{}"),
@@ -1102,6 +1208,7 @@ impl Value {
                     ),
                 }
             }
+            Value::LazyFun(_) => json!("<function>"),
             Value::Lazy(l) => match materialize(l, Budget::OUTSIDE_EVAL) {
                 Ok(v) => v.to_json(),
                 Err(_) => {
@@ -1169,6 +1276,7 @@ impl PartialEq for Value {
             (Value::Set(a), Value::Set(b)) | (Value::Seq(a, _), Value::Seq(b, _)) => a == b,
             (Value::Rec(a), Value::Rec(b)) => a == b,
             (Value::Fun(a, _), Value::Fun(b, _)) => a == b,
+            (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
             (Value::Lazy(a), Value::Lazy(b)) => a == b,
             _ => false,
         }
@@ -1193,6 +1301,7 @@ const H_SET: u64 = 0xa54f_f53a_5f1d_36f1;
 const H_SEQ: u64 = 0x510e_527f_ade6_82d1;
 const H_REC: u64 = 0x9b05_688c_2b3e_6c1f;
 const H_FUN: u64 = 0x1f83_d9ab_fb41_bd6b;
+const H_LAZY_FUN: u64 = 0x369d_ea0f_31a5_3f85;
 const H_LAZY: u64 = 0x5be0_cd19_137e_2179;
 
 impl Value {
@@ -1209,6 +1318,7 @@ impl Value {
             Value::Seq(xs, _) => mix(H_SEQ ^ xs.content_hash()),
             Value::Rec(fs) => mix(H_REC ^ fs.content_hash()),
             Value::Fun(kv, _) => mix(H_FUN ^ kv.content_hash()),
+            Value::LazyFun(id) => mix(H_LAZY_FUN ^ u64::from(id.0)),
             Value::Lazy(l) => match &**l {
                 // as the set it lists, which equals it
                 &Lazy::Interval(a, b) => {
@@ -1242,6 +1352,34 @@ impl Value {
             Value::Set(xs) | Value::Seq(xs, _) => xs.has_model(),
             Value::Rec(fs) => fs.has_model(),
             Value::Fun(kv, _) => kv.has_model(),
+            Value::LazyFun(_) => true,
+        }
+    }
+
+    /// Whether formatting `self` with [`Self::write_tla`] or [`Self::to_json`] would emit a
+    /// placeholder (`<function>` or `<filter>`) instead of TLC's value text
+    pub fn has_opaque_lazy(&self) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+            Value::LazyFun(_) => true,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Value::has_opaque_lazy),
+            Value::Rec(fs) => fs.iter().any(|(_, v)| v.has_opaque_lazy()),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, v)| k.has_opaque_lazy() || v.has_opaque_lazy()),
+            Value::Lazy(l) => match &**l {
+                Lazy::Filter(_) => true,
+                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+                Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
+                    xs.iter().any(Value::has_opaque_lazy)
+                }
+                Lazy::Subset(s) | Lazy::Seq(s) => s.has_opaque_lazy(),
+                Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                    a.has_opaque_lazy() || b.has_opaque_lazy()
+                }
+                Lazy::RecSet(fs) => fs.iter().any(|(_, s)| s.has_opaque_lazy()),
+                Lazy::Product(ss) => ss.iter().any(Value::has_opaque_lazy),
+            },
         }
     }
 }
@@ -1269,6 +1407,7 @@ impl Value {
             (Value::Fun(a, d), Value::Fun(b, e)) => {
                 d == e && all(a, b, |x, y| x.0.identical(&y.0) && x.1.identical(&y.1))
             }
+            (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
             (Value::Lazy(a), Value::Lazy(b)) => {
                 Rc::ptr_eq(a, b)
                     || matches!((&**a, &**b), (Lazy::Interval(p, q), Lazy::Interval(r, t)) if p == r && q == t)
@@ -1286,6 +1425,10 @@ impl Part for Value {
     fn part_model(&self) -> bool {
         self.has_model()
     }
+
+    fn part_needs_fp(&self) -> bool {
+        self.needs_fingerprint_norm()
+    }
 }
 
 impl Part for (Atom, Value) {
@@ -1296,6 +1439,10 @@ impl Part for (Atom, Value) {
     fn part_model(&self) -> bool {
         self.1.has_model()
     }
+
+    fn part_needs_fp(&self) -> bool {
+        self.1.needs_fingerprint_norm()
+    }
 }
 
 impl Part for (Value, Value) {
@@ -1305,6 +1452,10 @@ impl Part for (Value, Value) {
 
     fn part_model(&self) -> bool {
         self.0.has_model() || self.1.has_model()
+    }
+
+    fn part_needs_fp(&self) -> bool {
+        self.0.needs_fingerprint_norm() || self.1.needs_fingerprint_norm()
     }
 }
 
@@ -1377,6 +1528,59 @@ fn clash(op: &str, a: &Value, b: &Value) -> Fault {
     ))
 }
 
+/// Whether TLC's `equals` and `compareTo` on `l` convert `l` before checking for a right-hand
+/// `ModelValue`
+fn left_lazy_converts_before_model(l: &Lazy) -> bool {
+    matches!(
+        l,
+        Lazy::Interval(..)
+            | Lazy::Filter(_)
+            | Lazy::Subset(_)
+            | Lazy::Cap(..)
+            | Lazy::Cup(..)
+            | Lazy::Diff(..)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+    )
+}
+
+/// Converts a left-hand lazy set before comparing it against a `ModelValue`, matching TLC's
+/// left-operand dispatch order
+fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Option<Value>> {
+    match l {
+        Lazy::Interval(..) => {
+            // TLC's `IntervalValue.toSetEnum` sizes the interval first, failing past 2^31 - 1
+            let _ = tlc_size(a, budget)?;
+            Ok(None)
+        }
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
+        Lazy::Subset(_) => {
+            let _ = tlc_size(a, budget)?;
+            materialize(l, budget).map(Some)
+        }
+        Lazy::Cap(..)
+        | Lazy::Cup(..)
+        | Lazy::Diff(..)
+        | Lazy::FunSet(..)
+        | Lazy::RecSet(_)
+        | Lazy::Product(_) => {
+            if definitely_non_enumerable(a, budget)? {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {a}, which is not enumerable"
+                )));
+            }
+            materialize(l, budget).map(Some)
+        }
+        Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::Unreduced(..)
+        | Lazy::Held(..) => Ok(None),
+    }
+}
+
 /// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
 pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     match (a, b) {
@@ -1390,6 +1594,31 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             match (model_type(x), model_type(y)) {
                 (Some(s), Some(t)) if s != t => Err(clash("compare", a, b)),
                 _ => Ok(x.cmp(y)),
+            }
+        }
+        // TLC's `FcnLambdaValue.compareTo` materializes `this` before inspecting `obj`, so
+        // comparing `[n \in Nat |-> n]` against an untyped model value raises, whereas the
+        // reverse dispatches `ModelValue.compareTo` and returns `Less`
+        (Value::LazyFun(id), _) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            cmp(&mat, b, budget)
+        }
+        // TLC's `SetPredValue.compareTo` converts `this` before inspecting `obj`
+        (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
+            let Lazy::Filter(id) = **l else {
+                unreachable!()
+            };
+            let mat = budget.lazy_eval()?.filter_materialize(id)?;
+            cmp(&mat, b, budget)
+        }
+        (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
+            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
+                return cmp(&mat, b, budget);
+            }
+            if model_type(m).is_none() {
+                Ok(Ordering::Greater)
+            } else {
+                Err(clash("compare", a, b))
             }
         }
         (Value::Model(m), _) if model_type(m).is_none() => Ok(Ordering::Less),
@@ -1439,6 +1668,10 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 }
             }
             Ok(Ordering::Equal)
+        }
+        (_, Value::LazyFun(id)) if a.is_fcn() => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            cmp(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
             mixed(a, b)?;
@@ -1549,6 +1782,31 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
                 _ => Ok(false),
             }
         }
+        // TLC's `FcnLambdaValue.equals` materializes `this` before inspecting `obj`, so
+        // `[n \in Nat |-> n] = M` raises even when `M` is an untyped model value, whereas
+        // `M = [n \in Nat |-> n]` dispatches `ModelValue.equals` and returns `FALSE`
+        (Value::LazyFun(id), _) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            eq(&mat, b, budget)
+        }
+        // TLC's `SetPredValue.equals` converts `this` before inspecting `obj`
+        (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
+            let Lazy::Filter(id) = **l else {
+                unreachable!()
+            };
+            let mat = budget.lazy_eval()?.filter_materialize(id)?;
+            eq(&mat, b, budget)
+        }
+        (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
+            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
+                return eq(&mat, b, budget);
+            }
+            if model_type(m).is_none() {
+                Ok(false)
+            } else {
+                Err(clash("check equality of", a, b))
+            }
+        }
         (Value::Model(m), _) | (_, Value::Model(m)) => {
             if model_type(m).is_none() {
                 Ok(false)
@@ -1595,6 +1853,10 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
                 }
             }
             Ok(true)
+        }
+        (_, Value::LazyFun(id)) if a.is_fcn() => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            eq(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
             mixed(a, b)?;
@@ -1675,6 +1937,18 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         Value::Lazy(l) => is_unlisted(l),
         _ => false,
     };
+    if let Value::Lazy(x) = a
+        && let Lazy::Filter(id) = **x
+    {
+        let ma = budget.lazy_eval()?.filter_materialize(id)?;
+        return eq(&ma, b, budget);
+    }
+    if let Value::Lazy(y) = b
+        && let Lazy::Filter(id) = **y
+    {
+        let mb = budget.lazy_eval()?.filter_materialize(id)?;
+        return eq(a, &mb, budget);
+    }
     match (a, b) {
         (Value::Lazy(x), Value::Lazy(y)) if unlisted(a) || unlisted(b) => match (&**x, &**y) {
             (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) | (Lazy::Strings, Lazy::Strings) => {
@@ -1802,7 +2076,8 @@ pub fn is_unlisted(l: &Lazy) -> bool {
         }
         Lazy::Product(ss) => ss.iter().any(unlisted) && !ss.iter().any(is_empty),
         Lazy::Cup(a, b) => !a.is_set() || !b.is_set() || unlisted(a) || unlisted(b),
-        Lazy::Diff(..) => true,
+        Lazy::Cap(a, b) => !a.is_set() || !b.is_set() || (unlisted(a) && unlisted(b)),
+        Lazy::Diff(..) | Lazy::Filter(_) => true,
         Lazy::Unreduced(..) | Lazy::Held(..) => false,
     }
 }
@@ -1880,6 +2155,24 @@ pub fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
             every
         }
         Lazy::Cup(a, b) => finite_val(a, budget)? && finite_val(b, budget)?,
+        Lazy::Cap(a, b) => {
+            if !finite_val(a, budget)? && !finite_val(b, budget)? {
+                return Err(Fault::eval(format!(
+                    "Attempted to check if the set {} is finite.",
+                    Value::Lazy(Rc::new(l.clone()))
+                )));
+            }
+            true
+        }
+        Lazy::Filter(id) => {
+            let base = budget.lazy_eval()?.filter_base(*id)?;
+            if !finite_val(&base, budget)? {
+                return Err(Fault::eval(format!(
+                    "Attempted to check if expression of form {{x \\in S : p(x)}} is a finite set, but cannot check if S:\n{base}\nis finite."
+                )));
+            }
+            true
+        }
         Lazy::Unreduced(..) | Lazy::Held(..) => true,
         Lazy::Diff(a, b) => {
             if finite_val(a, budget)? {
@@ -1913,7 +2206,9 @@ fn is_empty(v: &Value) -> bool {
             | Lazy::Strings
             | Lazy::Subset(_)
             | Lazy::Seq(_)
-            | Lazy::Diff(..) => false,
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::Filter(_) => false,
         },
         _ => false,
     }
@@ -1931,7 +2226,7 @@ fn nonempty(v: &Value) -> bool {
             Lazy::RecSet(fs) => fs.iter().all(|(_, s)| nonempty(s)),
             Lazy::FunSet(d, r) => is_empty(d) || nonempty(r),
             Lazy::Cup(a, b) => nonempty(a) || nonempty(b),
-            Lazy::Diff(..) => false,
+            Lazy::Cap(..) | Lazy::Diff(..) | Lazy::Filter(_) => false,
             Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => !xs.is_empty(),
         },
         _ => false,
@@ -1974,9 +2269,9 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
         // TLC normalizes the set to write it, which -maxSetSize bounds
         Lazy::Unreduced(..) => listed(out),
         Lazy::Held(xs, _) => written(&Value::Set(xs.clone()), out),
-        // TLC lists a union or difference to write it, which fails when a side it must
-        // list is infinite
-        Lazy::Cup(..) | Lazy::Diff(..) => {
+        // TLC lists a union, intersection or difference to write it, which fails when a side
+        // it must list is infinite
+        Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Diff(..) => {
             if !finite(l, budget)? {
                 return Err(Fault::eval(format!(
                     "Attempted to enumerate {}, which TLC cannot list, to compute ToString",
@@ -1985,6 +2280,20 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
             }
             listed(out)
         }
+        Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
+            Ok(v) => {
+                if holds_multi_field_record(&v) {
+                    return Err(Fault::unsupported(
+                        "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
+                    ));
+                }
+                v.write_as(out, Writing::Strict(budget))
+            }
+            Err(Fault::Unsupported(w)) => Err(Fault::Unsupported(w)),
+            Err(_) => Err(Fault::unsupported(
+                "ToString of an infinite lazy filter, which TLC writes in its AST form",
+            )),
+        },
         Lazy::Subset(s) => {
             if tlc_size(s, budget)? < TLC_LISTED_SUBSET_BASE {
                 return listed(out);
@@ -2140,6 +2449,20 @@ pub fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => Err(Fault::eval(
             format!("Attempted to compute the number of elements in {v}, which TLC cannot list"),
         )),
+        Lazy::Cap(..) => {
+            if is_unlisted(l) {
+                Err(Fault::eval(format!(
+                    "Attempted to compute the number of elements in {v}, which TLC cannot list"
+                )))
+            } else {
+                Ok(materialize(l, budget)?.members(budget)?.len() as u64)
+            }
+        }
+        Lazy::Filter(id) => Ok(budget
+            .lazy_eval()?
+            .filter_materialize(*id)?
+            .members(budget)?
+            .len() as u64),
         Lazy::Subset(s) => match tlc_size(s, budget)? {
             n if n >= 31 => Err(over()),
             n => Ok(1 << n),
@@ -2242,9 +2565,20 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         Lazy::Cup(a, b) if !is_unlisted(l) => {
             Ok(tlc_is_empty(a, budget)? && tlc_is_empty(b, budget)?)
         }
-        // TLC asks a union or difference for its first member, which may list a side
-        // that is infinite or may not, depending on how TLC built it
-        Lazy::Cup(..) | Lazy::Diff(..) => Err(Fault::maybe_eval(format!(
+        Lazy::Filter(id) => {
+            let base = budget.lazy_eval()?.filter_base(*id)?;
+            if !walkable(&base) {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {{x \\in S : p(x)}} when S:\n{base}\nis not enumerable"
+                )));
+            }
+            Err(Fault::maybe_eval(format!(
+                "checking whether {v} is empty, which TLC answers by listing it"
+            )))
+        }
+        // TLC asks a union, intersection or difference for its first member, which may list a
+        // side that is infinite or may not, depending on how TLC built it
+        Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Diff(..) => Err(Fault::maybe_eval(format!(
             "checking whether {v} is empty, which TLC answers by listing it"
         ))),
     }
@@ -2285,7 +2619,9 @@ impl Lazy {
             }
             Lazy::Product(ss) => infix(out, &ss.iter().collect::<Vec<_>>(), " \\X "),
             Lazy::Cup(a, b) => infix(out, &[a, b], " \\cup "),
+            Lazy::Cap(a, b) => infix(out, &[a, b], " \\cap "),
             Lazy::Diff(a, b) => infix(out, &[a, b], " \\ "),
+            Lazy::Filter(_) => out.push_str("<filter>"),
             Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => Value::Set(xs.clone()).write_tla(out),
             l => Value::Lazy(Rc::new(l.clone())).write_tla(out),
         }
@@ -2424,9 +2760,9 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     let Value::Lazy(l) = v else {
         return Ok(());
     };
-    match **l {
+    match &**l {
         Lazy::Interval(a, b) => {
-            let n = interval_len(a, b);
+            let n = interval_len(*a, *b);
             if n > LIST_LIMIT {
                 return Err(Fault::unsupported(format!(
                     "keeping the interval {a}..{b} of {n} members, more than the interpreter lists"
@@ -2438,7 +2774,21 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         // where it lists it
         Lazy::Held(..) | Lazy::Unreduced(_, _, Origin::Enum) => return Ok(()),
         Lazy::Unreduced(_, Walk::Elements, Origin::Union(_)) => return Err(union_walk_refused(v)),
+        // Keep infinite, non-enumerable, and opaque lazy sets lazy inside containers until
+        // fingerprint time, matching TLC's lazy value representation
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Filter(_) | Lazy::Diff(..) => {
+            return Ok(());
+        }
+        _ if is_unlisted(l) => return Ok(()),
         _ => {}
+    }
+    if !matches!(&**l, Lazy::Unreduced(..) | Lazy::Cup(..)) {
+        match lazy_len(l, budget) {
+            Ok(Some(n)) if n > LIST_LIMIT => return Ok(()),
+            Ok(None) => return Ok(()),
+            Ok(Some(_)) => {}
+            Err(_) => {}
+        }
     }
     let listed = materialize(l, budget).map_err(|f| match f {
         Fault::Eval(why)
@@ -2471,6 +2821,202 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     Ok(())
 }
 
+/// Whether TLC's `elements()` / `toSetEnum()` definitely fails with a runtime error on `v`
+/// (as opposed to being a huge finite set that exceeds `LIST_LIMIT`)
+fn definitely_non_enumerable(v: &Value, budget: Budget<'_>) -> R<bool> {
+    match v {
+        Value::Set(_) => Ok(false),
+        Value::Lazy(l) => match &**l {
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(true),
+            Lazy::Interval(..) | Lazy::Unreduced(..) | Lazy::Held(..) => Ok(false),
+            Lazy::Filter(id) => {
+                let base = budget.lazy_eval()?.filter_base(*id)?;
+                definitely_non_enumerable(&base, budget)
+            }
+            Lazy::Subset(s) => definitely_non_enumerable(s, budget),
+            Lazy::FunSet(d, r) => {
+                if is_empty(d) {
+                    return Ok(false);
+                }
+                if is_empty(r) && nonempty(d) {
+                    return Ok(false);
+                }
+                Ok(definitely_non_enumerable(d, budget)? || definitely_non_enumerable(r, budget)?)
+            }
+            Lazy::RecSet(fs) => {
+                if fs.iter().any(|(_, s)| is_empty(s)) {
+                    return Ok(false);
+                }
+                for (_, s) in fs {
+                    if definitely_non_enumerable(s, budget)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Lazy::Product(ss) => {
+                if ss.iter().any(is_empty) {
+                    return Ok(false);
+                }
+                for s in ss {
+                    if definitely_non_enumerable(s, budget)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Lazy::Cup(a, b) => {
+                Ok(definitely_non_enumerable(a, budget)? || definitely_non_enumerable(b, budget)?)
+            }
+            Lazy::Cap(a, b) => {
+                Ok(definitely_non_enumerable(a, budget)? && definitely_non_enumerable(b, budget)?)
+            }
+            Lazy::Diff(a, _) => definitely_non_enumerable(a, budget),
+        },
+        _ => Ok(true),
+    }
+}
+
+/// Normalizes `v` in place for TLC state/VIEW fingerprinting: recursively lists lazy sets
+/// and materializes lazy functions, raising TLC's exact `Fault::Eval` errors when TLC's
+/// `fingerPrint()` fails (infinite/non-enumerable values, 32-bit powerset overflow, etc.)
+fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
+    if !v.needs_fingerprint_norm() {
+        return Ok(());
+    }
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+        Value::Set(xs) => {
+            let mut out = budget.vec_of(xs)?;
+            for x in &mut out {
+                budget.tick()?;
+                normalize_for_fingerprint(x, budget)?;
+            }
+            *v = Value::set_unsized(out, budget, false)?;
+            Ok(())
+        }
+        Value::Seq(xs, dom) => {
+            let dom = *dom;
+            let mut out = budget.vec_of(xs)?;
+            for x in &mut out {
+                budget.tick()?;
+                normalize_for_fingerprint(x, budget)?;
+            }
+            *v = Value::Seq(budget.items(out)?, dom);
+            Ok(())
+        }
+        Value::Rec(fs) => {
+            let mut out = budget.vec_of(fs)?;
+            for (_, x) in &mut out {
+                budget.tick()?;
+                normalize_for_fingerprint(x, budget)?;
+            }
+            *v = Value::Rec(budget.items(out)?);
+            Ok(())
+        }
+        Value::Fun(kv, dom) => {
+            let dom = *dom;
+            let mut out = budget.vec_of(kv)?;
+            for (k, x) in &mut out {
+                budget.tick()?;
+                normalize_for_fingerprint(k, budget)?;
+                normalize_for_fingerprint(x, budget)?;
+            }
+            unsorted(
+                try_sort_by(&mut out, budget, |a, b| cmp(&a.0, &b.0, budget)),
+                "a function's keys",
+            )?;
+            *v = fun_sorted(out, dom, budget)?;
+            Ok(())
+        }
+        Value::LazyFun(id) => {
+            let mut built = budget.lazy_eval()?.fun_materialize(*id)?;
+            normalize_for_fingerprint(&mut built, budget)?;
+            *v = built;
+            Ok(())
+        }
+        Value::Lazy(l) => {
+            let l = l.clone();
+            match &*l {
+                Lazy::Interval(a, b) => {
+                    let n = interval_len(*a, *b);
+                    if n > LIST_LIMIT {
+                        return Err(Fault::unsupported(format!(
+                            "keeping the interval {a}..{b} of {n} members, more than the interpreter lists"
+                        )));
+                    }
+                    return Ok(());
+                }
+                Lazy::Held(xs, held) => {
+                    let mut out = budget.vec_of(xs)?;
+                    let held = held.clone();
+                    for x in &mut out {
+                        budget.tick()?;
+                        normalize_for_fingerprint(x, budget)?;
+                    }
+                    *v = Value::Lazy(Rc::new(Lazy::Held(budget.items(out)?, held)));
+                    return Ok(());
+                }
+                Lazy::Unreduced(_, _, Origin::Enum) => return Ok(()),
+                Lazy::Unreduced(_, Walk::Elements, Origin::Union(_)) => {
+                    return Err(union_walk_refused(v));
+                }
+                // TLC's UserValue inherits Value.fingerPrint which fails immediately
+                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
+                    return Err(Fault::eval(format!(
+                        "TLC has found a state in which the value of a variable contains {v}"
+                    )));
+                }
+                Lazy::Filter(id) => {
+                    let mut listed = budget.lazy_eval()?.filter_materialize(*id)?;
+                    normalize_for_fingerprint(&mut listed, budget)?;
+                    let Value::Set(xs) = listed else {
+                        unreachable!("a lazy filter lists to a set");
+                    };
+                    let held = v.clone();
+                    *v = Value::Lazy(Rc::new(Lazy::Held(xs, held)));
+                    return Ok(());
+                }
+                // TLC's SubsetValue.toSetEnum allocates `new ValueVec(this.size())` first,
+                // raising a 32-bit overflow error when the base has >= 31 elements or is
+                // non-enumerable
+                Lazy::Subset(_) => {
+                    let _ = tlc_size(v, budget)?;
+                }
+                _ => {
+                    if definitely_non_enumerable(v, budget)? {
+                        return Err(Fault::eval(format!(
+                            "Attempted to enumerate {v}, which is not enumerable"
+                        )));
+                    }
+                }
+            }
+            let mut listed = materialize(&l, budget)?;
+            normalize_for_fingerprint(&mut listed, budget)?;
+            let Value::Set(xs) = listed else {
+                unreachable!("a lazy set lists to a set");
+            };
+            // TLC walks a union it holds side by side, as written and with repeats, where the
+            // interpreter walks what it keeps sorted: the two must be one walk
+            if let Lazy::Cup(a, b) = &*l {
+                let (ma, mb) = (a.members_for_enum(budget)?, b.members_for_enum(budget)?);
+                let as_written = ma.iter().chain(mb.iter());
+                if ma.len() + mb.len() != xs.len() || as_written.zip(xs.iter()).any(|(p, q)| p != q)
+                {
+                    return Err(Fault::unsupported(format!(
+                        "the union {} kept inside a value or state, which TLC walks as written and with \
+                         repeats, not sorted",
+                        v
+                    )));
+                }
+            }
+            let held = v.clone();
+            *v = Value::Lazy(Rc::new(Lazy::Held(xs, held)));
+            Ok(())
+        }
+    }
+}
+
 /// The refusal of walking or keeping `v`, a lazy `UNION` whose walk has repeats or is out of
 /// order: TLC walks a `UnionValue` member by member until it converts it in place to its
 /// sorted listing, after which a walk follows the listing, and the interpreter does not
@@ -2499,19 +3045,21 @@ pub fn unsorted_enum(v: &Value) -> Option<&Items<Value>> {
 /// the interpreter, holding every record sorted, does not keep
 pub fn holds_multi_field_record(v: &Value) -> bool {
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
+            false
+        }
         Value::Rec(fs) => fs.len() > 1 || fs.iter().any(|(_, x)| holds_multi_field_record(x)),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_multi_field_record),
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, x)| holds_multi_field_record(k) || holds_multi_field_record(x)),
         Value::Lazy(l) => match &**l {
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
             // TLC sorts a record set's fields as it builds it (`SetOfRcdsValue`) and lists
             // its members normalized
             Lazy::RecSet(fs) => fs.iter().any(|(_, x)| holds_multi_field_record(x)),
             Lazy::Subset(x) | Lazy::Seq(x) => holds_multi_field_record(x),
-            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 holds_multi_field_record(a) || holds_multi_field_record(b)
             }
             Lazy::Product(xs) => xs.iter().any(holds_multi_field_record),
@@ -2527,7 +3075,9 @@ pub fn holds_multi_field_record(v: &Value) -> bool {
 /// which TLC sorts, and so fails, to fingerprint or compare `v`
 pub fn holds_unsorted(v: &Value) -> bool {
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
+            false
+        }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unsorted),
         Value::Rec(fs) => fs.iter().any(|(_, x)| holds_unsorted(x)),
         Value::Fun(kv, _) => kv
@@ -2546,7 +3096,7 @@ pub fn holds_unsorted(v: &Value) -> bool {
 /// set it lists, but not one a held set was built from, which TLC walks without listing
 pub fn fingerprinted(v: &Value) {
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
         Value::Rec(fs) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
         Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
@@ -2590,7 +3140,13 @@ pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
                 .members_for_enum(budget)?
                 .len() as u64,
         ),
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Diff(..) => None,
+        Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::Cap(..)
+        | Lazy::Diff(..)
+        | Lazy::Filter(_) => None,
         Lazy::Subset(s) => match set_len(s, budget)? {
             Some(n) if n < 63 => Some(1u64 << n),
             _ => None,
@@ -2699,6 +3255,36 @@ pub fn materialize(l: &Lazy, budget: Budget<'_>) -> R<Value> {
 fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
     if let Lazy::Held(xs, _) = l {
         return Ok(Value::Set(xs.clone()));
+    }
+    if let Lazy::Filter(id) = l {
+        return budget.lazy_eval()?.filter_materialize(*id);
+    }
+    if let Lazy::Cap(a, b) = l {
+        if !a.is_set() || !b.is_set() {
+            let _ = a.members_for_enum(budget)?;
+            let _ = b.members_for_enum(budget)?;
+        }
+        if is_unlisted(l) {
+            let mut s = String::new();
+            l.write_unlisted(&mut s);
+            return Err(Fault::unsupported(format!(
+                "listing the non-enumerable or very large set {s}"
+            )));
+        }
+        let a_unlisted = matches!(a, Value::Lazy(al) if is_unlisted(al));
+        let (small, other) = if a_unlisted { (b, a) } else { (a, b) };
+        let ms = small.members_for_enum(budget)?;
+        let mut out = Vec::new();
+        for x in ms.iter() {
+            budget.tick()?;
+            if member(x, other, budget).map_err(Fault::demote_module)? {
+                budget.push(&mut out, x.clone())?;
+                if check_bound {
+                    budget.check_set_size(out.len() as u64)?;
+                }
+            }
+        }
+        return Value::set_unsized(out, budget, false);
     }
     if let Lazy::Unreduced(xs, walk, _) = l {
         // TLC's toSetEnum lists each member its walk meets into a ValueVec, which
@@ -2890,7 +3476,14 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
                 }
             }
         }
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
+        Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::Cup(..)
+        | Lazy::Cap(..)
+        | Lazy::Diff(..)
+        | Lazy::Filter(_) => {
             unreachable!("lazy_len counts no unlisted set")
         }
         Lazy::Unreduced(..) | Lazy::Held(..) => {
@@ -2985,6 +3578,13 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(true)
         }
         Lazy::FunSet(d, r) => {
+            if let Value::LazyFun(id) = x {
+                let mat = budget
+                    .lazy_eval()?
+                    .fun_materialize(*id)
+                    .map_err(Fault::demote_module)?;
+                return lazy_member(&mat, l, s, budget);
+            }
             if !x.is_fcn() {
                 return wrong();
             }
@@ -2999,6 +3599,13 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(true)
         }
         Lazy::RecSet(fs) => match x {
+            Value::LazyFun(id) => {
+                let mat = budget
+                    .lazy_eval()?
+                    .fun_materialize(*id)
+                    .map_err(Fault::demote_module)?;
+                lazy_member(&mat, l, s, budget)
+            }
             Value::Rec(xs) => {
                 if xs.len() != fs.len() {
                     return Ok(false);
@@ -3030,12 +3637,25 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         },
         Lazy::Cup(a, b) => Ok(member(x, a, budget).map_err(Fault::demote_module)?
             || member(x, b, budget).map_err(Fault::demote_module)?),
+        Lazy::Cap(a, b) => Ok(member(x, a, budget).map_err(Fault::demote_module)?
+            && member(x, b, budget).map_err(Fault::demote_module)?),
         Lazy::Diff(a, b) => Ok(member(x, a, budget).map_err(Fault::demote_module)?
             && !member(x, b, budget).map_err(Fault::demote_module)?),
+        Lazy::Filter(id) => budget
+            .lazy_eval()?
+            .filter_member(*id, x)
+            .map_err(Fault::demote_module),
         Lazy::Unreduced(xs, walk, origin) => unreduced_member(x, xs, *walk, origin, s, budget),
         // TLC tests a member against the set it holds, never against the listing
         Lazy::Held(_, held) => member(x, held, budget),
         Lazy::Product(ss) => match x {
+            Value::LazyFun(id) => {
+                let mat = budget
+                    .lazy_eval()?
+                    .fun_materialize(*id)
+                    .map_err(Fault::demote_module)?;
+                lazy_member(&mat, l, s, budget)
+            }
             Value::Seq(xs, _) => {
                 if xs.len() != ss.len() {
                     return Ok(false);
@@ -3055,6 +3675,10 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             _ => wrong(),
         },
         Lazy::Seq(s) => match x {
+            Value::LazyFun(id) => {
+                let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+                lazy_member(&mat, l, s, budget)
+            }
             Value::Seq(xs, _) => {
                 for v in xs.iter() {
                     if !member(v, s, budget)? {
@@ -3160,6 +3784,25 @@ fn unreduced_member(
 /// `a \subseteq b`, enumerating `a` first so an empty `a` accepts any `b` as TLC's
 /// `EnumerableValue.isSubsetEq` does
 pub fn subseteq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
+    // TLC's SubsetValue.isSubsetEq tests `SUBSET S \subseteq SUBSET T` as `S \subseteq T`
+    // without listing either powerset, where S is a set TLC can walk (any but `Nat`, `Int`,
+    // `STRING` and `Seq(S)`); a set held inside a value is the SubsetValue TLC built
+    let built_subset = |v: &Value| -> Option<Value> {
+        let Value::Lazy(l) = v else { return None };
+        match &**l {
+            Lazy::Subset(s) => Some(s.clone()),
+            Lazy::Held(_, Value::Lazy(h)) => match &**h {
+                Lazy::Subset(s) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    if let (Some(s), Some(t)) = (built_subset(a), built_subset(b))
+        && walkable(&s)
+    {
+        return subseteq(&s, &t, budget);
+    }
     if let Value::Lazy(l) = a
         && let Lazy::Interval(p, q) = **l
     {
@@ -3184,6 +3827,16 @@ pub fn subseteq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         }
     }
     Ok(true)
+}
+
+/// Whether TLC holds `v` as an `Enumerable` set, one it can walk: any set but the
+/// `UserValue`s `Nat`, `Int`, `STRING` and `Seq(S)`
+fn walkable(v: &Value) -> bool {
+    match v {
+        Value::Set(_) => true,
+        Value::Lazy(l) => !matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
+        _ => false,
+    }
 }
 
 /// Whether each member of the nonempty interval `p..q` is in `s`, told from `s`'s

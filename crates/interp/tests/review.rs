@@ -1620,12 +1620,22 @@ fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() 
             "{name}"
         );
     }
-    // TLC keeps the product in the state unlisted and fails to fingerprint it, with
-    // 1 generated and 0 distinct, which the interpreter does not reproduce, so it declines
-    match run_with("StateProductBound", "StateProductBound", &bound11) {
-        Err(Stop::MaybeEval(why)) => assert!(why.contains("too many elements (>11)"), "{why}"),
-        other => panic!("StateProductBound: expected MaybeEval, got {other:?}"),
-    }
+    // TLC keeps the product in the state unlisted and fails to fingerprint it with
+    // 1 generated, 0 distinct, 0 queued, depth 1 (exit 75)
+    let r = run_with("StateProductBound", "StateProductBound", &bound11)
+        .expect("StateProductBound checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InitError {
+                message,
+                at: InitStep::State(InitTotals::SoFar),
+            } if message.contains("too many elements (>11)")
+        ),
+        "StateProductBound: {:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 0, 0, 1));
     // TLC walks an interval past the bound without listing it: (1..12) \subseteq Nat passes
     let r = run_with("RangeBound", "RangeBound", &bound11).expect("RangeBound checks");
     assert_eq!(r.verdict, Verdict::Passed);
@@ -2260,5 +2270,504 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
         "expected StackOverflowError, got {:?}",
         r.verdict
+    );
+}
+
+fn check_inline(name: &str, tla: &str, cfg_src: &str, opts: &Options) -> Result<Report, Stop> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-interp-lazy-{name}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sp = dir.join(format!("{name}.tla"));
+    let cp = dir.join(format!("{name}.cfg"));
+    std::fs::write(&sp, tla).expect("write spec");
+    std::fs::write(&cp, cfg_src).expect("write cfg");
+    let res = check(&sp, &cp, opts, Limits::default());
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn lazy_functions_except_domain_and_primed_capture_match_tlc() {
+    let tla = r#"---- MODULE LazyFunOps ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+f1[i \in Int] == i + 2
+f3[i, j \in Int, <<k, l>> \in Int \X Int, m \in {5, 7, 8}] ==
+    i + 2*j + 3*k + 4*l + 5*m
+f4[i, j \in Int] == [a |-> i, b |-> j]
+fp[i \in Nat] == x' + x + 2*i
+
+Init == x = 1 /\ y = 1
+Next ==
+    \/ /\ x = 1 /\ x' = 2
+       /\ fp[1] = 5
+       /\ fp[x'] = 7
+       /\ [fp EXCEPT ![x'] = x' + x + 3][2] = 6
+       /\ [fp EXCEPT ![2] = x' + x + 3][x'] = 6
+       /\ y' = 1
+    \/ UNCHANGED <<x, y>>
+
+Inv ==
+    LET r == [a |-> f1, b |-> f4]
+        nested == [i \in Nat |-> [j \in Nat |-> 2*i + j]]
+        multi == [i \in Nat, j \in STRING |-> <<i + 1, j>>]
+    IN /\ r.a[3] = 5
+       /\ f3[1, 2, <<3, 4>>, 5] = 55
+       /\ f3[<<1, 2, <<3, 4>>, 5>>] = 55
+       /\ [nested EXCEPT ![5][3] = @ + 1, ![5][3] = @ + 2][5][3] = 16
+       /\ [nested EXCEPT ![5][4] = @ + 2, ![5][3] = @ + 1][5][4] = 16
+       /\ [f1 EXCEPT ![3] = [i \in Int |-> @ + i], ![3][6] = 44][3][6] = 44
+       /\ [f1 EXCEPT ![3] = [i \in Int |-> @ + i], ![3][6] = 44][3][7] = 12
+       /\ [f4 EXCEPT ![3, 4].b = 17, ![3, 4].a = 18, ![<<3, 4>>].b = @ + 5][3, 4].b = 22
+       /\ [f4 EXCEPT ![3, 4].b = 17, ![3, 4].a = 18][3, 4].a = 18
+       /\ [multi EXCEPT ![22, "d"] = @[1]][22, "d"] = 23
+       /\ [multi EXCEPT ![22, "c"] = 15][22, "b"] = <<23, "b">>
+       /\ 5 \in DOMAIN f1
+       /\ {1, 2, 3} \in DOMAIN [T \in SUBSET Int |-> T \cup {1}]
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let r = check_inline("LazyFunOps", tla, cfg, &Options::default()).expect("LazyFunOps checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (2, 4, 2)
+    );
+}
+
+#[test]
+fn lazy_filters_and_infinite_set_ops_match_tlc() {
+    let tla = r#"---- MODULE LazyFilterOps ----
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = TRUE
+Next == UNCHANGED x
+Inv ==
+    LET S1 == [l1 : Int, l2 : [{1, 2} -> {i \in Int : i > 5}]]
+        S2(j) == [l1 : {1, 3}, l2 : {f \in [{1, 2} -> 1..10] : f[1] > j /\ f[2] > j}]
+        C == Int \cap Nat
+    IN /\ ({1, 2, 3, 4} \cap {i \in Int : i > 2}) = {3, 4}
+       /\ ({1, 2, 3, 4} \ {i \in Int : i > 2}) = {1, 2}
+       /\ ~({1, 2, 3} \subseteq {i \in Int : i < 3})
+       /\ [l1 |-> 1, l2 |-> [i \in {1, 2} |-> i + 5]] \in S1
+       /\ [l1 |-> 1, l2 |-> [i \in {1, 2} |-> i + 4]] \notin S1
+       /\ (S2(5) \subseteq S1)
+       /\ ~(S2(4) \subseteq S1)
+       /\ <<1, 2>> \in Seq({n \in Int : n < 22})
+       /\ <<1, 2>> \notin Seq({n \in Int : n > 22})
+       /\ 3 \in C /\ -1 \notin C
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let r = check_inline("LazyFilterOps", tla, cfg, &Options::default()).expect("LazyFilterOps");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn infinite_state_values_under_view_pass_serial_and_parallel() {
+    let tla = r#"---- MODULE InfiniteView ----
+EXTENDS Integers
+VARIABLES nat, sub, fcn, pred, i, k
+Init == /\ nat = Nat
+        /\ sub = SUBSET Nat
+        /\ fcn = [n \in Nat |-> n]
+        /\ pred = {n \in Nat : n > 0}
+        /\ i = 0
+        /\ k \in 1..8
+Next == /\ i < 3
+        /\ i' = i + 1
+        /\ UNCHANGED <<nat, sub, fcn, pred, k>>
+View == <<i, k>>
+Inv == /\ 1 \in nat /\ -1 \notin nat
+       /\ {0, 1} \in sub /\ {-1} \notin sub
+       /\ fcn[42] = 42
+       /\ 1 \in pred /\ 0 \notin pred
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for workers in [1, 2] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_inline("InfiniteView", tla, cfg, &opts)
+            .unwrap_or_else(|e| panic!("InfiniteView workers={workers}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (32, 32, 4)
+        );
+    }
+}
+
+#[test]
+fn fingerprint_time_listing_raises_on_unfingerprintable_states_and_skips_pruned() {
+    // SUBSET(SUBSET(1..36)) overflows TLC's 32-bit SubsetValue.size() when fingerprinting Init
+    let fp_init = r#"---- MODULE FpOverflowInit ----
+EXTENDS Integers
+VARIABLE x
+Init == x = SUBSET (SUBSET (1..36))
+Next == UNCHANGED x
+====
+"#;
+    let r = check_inline(
+        "FpOverflowInit",
+        fp_init,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("FpOverflowInit checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InitError {
+                message,
+                at: InitStep::State(InitTotals::SoFar),
+            } if message.contains("Overflow")
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 0, 0, 1));
+
+    // Infinite values (Nat, LazyFun, LazyFilter) in Init without VIEW fail fingerprinting
+    for (tag, expr) in [
+        ("Nat", "Nat"),
+        ("Fun", "[n \\in Nat |-> n]"),
+        ("Filter", "{n \\in Nat : n > 0}"),
+    ] {
+        let tla = format!(
+            "---- MODULE FpInf{tag} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = {expr}\nNext == UNCHANGED x\n====\n"
+        );
+        let r = check_inline(
+            &format!("FpInf{tag}"),
+            &tla,
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+        )
+        .unwrap_or_else(|e| panic!("FpInf{tag}: {e:?}"));
+        assert!(
+            matches!(
+                &r.verdict,
+                Verdict::InitError {
+                    at: InitStep::State(InitTotals::SoFar),
+                    ..
+                }
+            ),
+            "FpInf{tag}: {:?}",
+            r.verdict
+        );
+        assert_eq!(totals(&r), (None, 1, 0, 0, 1), "FpInf{tag}");
+    }
+
+    // A pruned successor holding Nat is never fingerprinted, so the check passes
+    let pruned = r#"---- MODULE FpPrunedNat ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x = 0 /\ x' = 1 /\ y' = Nat
+Keep == x = 0
+====
+"#;
+    let r = check_inline(
+        "FpPrunedNat",
+        pruned,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+    )
+    .expect("FpPrunedNat checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn subset_subseteq_subset_avoids_powerset_enumeration() {
+    let tla = r#"---- MODULE SubsetEqLazy ----
+EXTENDS Integers
+VARIABLE b
+Init == b = TRUE
+Next == b' = /\ (SUBSET (1..23) \subseteq SUBSET (1..42))
+             /\ ~(SUBSET (1..42) \subseteq SUBSET (1..23))
+             /\ (SUBSET (2..42) \subseteq SUBSET (1..42))
+             /\ (SUBSET {1} \subseteq SUBSET Int)
+             /\ (SUBSET {1} \subseteq SUBSET Nat)
+Inv == b = TRUE
+====
+"#;
+    let r = check_inline(
+        "SubsetEqLazy",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+    )
+    .expect("SubsetEqLazy checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+
+    // TLC refuses `SUBSET Nat \subseteq SUBSET Int` because `Nat` is not `Enumerable`;
+    // warpspec must not silently accept it as TRUE
+    let non_enum = r#"---- MODULE SubsetEqNat ----
+EXTENDS Integers
+VARIABLE b
+Init == b = (SUBSET Nat \subseteq SUBSET Int)
+Next == UNCHANGED b
+====
+"#;
+    let r = check_inline(
+        "SubsetEqNat",
+        non_enum,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    );
+    assert!(
+        !matches!(
+            r,
+            Ok(Report {
+                verdict: Verdict::Passed,
+                ..
+            })
+        ),
+        "SUBSET Nat \\subseteq SUBSET Int must not pass: {r:?}"
+    );
+}
+
+#[test]
+fn lazy_equality_and_ordering_preserve_tlc_left_operand_dispatch() {
+    // TLC dispatches `=` and `compareTo` on the left operand: an untyped model value on the
+    // right does NOT short-circuit `FcnLambdaValue`, `SetPredValue`, `SubsetValue`, or
+    // `SetCapValue`, whereas an untyped model value on the left returns FALSE without
+    // materializing the right operand
+    let left_fails = [
+        ("FunNeqModel", "[n \\in Nat |-> n] # M"),
+        ("FilterNeqModel", "{n \\in Nat : n > 0} # M"),
+        ("SubsetNeqModel", "(SUBSET Nat) # M"),
+        ("CapNeqModel", "(Int \\cap Nat) # M"),
+        ("IntvOverflowNeqModel", "(0..2147483647) # M"),
+    ];
+    for (tag, expr) in left_fails {
+        let tla = format!(
+            "---- MODULE LazyEq{tag} ----\nEXTENDS Naturals, Integers\nCONSTANT M\nASSUME {expr}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+        );
+        let r = check_inline(
+            &format!("LazyEq{tag}"),
+            &tla,
+            "CONSTANT M = M\nINIT Init\nNEXT Next\n",
+            &Options::default(),
+        )
+        .unwrap_or_else(|e| panic!("LazyEq{tag}: {e:?}"));
+        assert!(
+            matches!(r.verdict, Verdict::Assumption { .. }),
+            "LazyEq{tag} must fail assumption like TLC, got {:?}",
+            r.verdict
+        );
+    }
+
+    // Reversed operand order dispatches `ModelValue.equals` and passes without materializing
+    let right_passes = r#"---- MODULE ModelEqLazyRight ----
+EXTENDS Naturals, Integers
+CONSTANT M
+ASSUME M # [n \in Nat |-> n]
+ASSUME M # {n \in Nat : n > 0}
+ASSUME M # (SUBSET Nat)
+ASSUME M # (Int \cap Nat)
+ASSUME M # (0..2147483647)
+VARIABLE x
+Init == x = 0
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "ModelEqLazyRight",
+        right_passes,
+        "CONSTANT M = M\nINIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("ModelEqLazyRight checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn counterexample_trace_or_print_with_opaque_lazy_value_refuses_placeholder() {
+    // Under VIEW, a state can carry an infinite lazy function or lazy filter. When an
+    // invariant fails on that state, warpspec must stop with Unsupported instead of emitting
+    // `<function>` or `<filter>` placeholders in the counterexample trace
+    let cases = [
+        ("Fun", "[n \\in Nat |-> n]"),
+        ("Filter", "{n \\in Nat : n > 0}"),
+    ];
+    for (tag, val) in cases {
+        let tla = format!(
+            "---- MODULE LazyTrace{tag} ----\nEXTENDS Naturals\nVARIABLES i, f\nInit == i = 0 /\\ f = {val}\nNext == i < 2 /\\ i' = i + 1 /\\ UNCHANGED f\nView == i\nInv == i < 1\n====\n"
+        );
+        let res = check_inline(
+            &format!("LazyTrace{tag}"),
+            &tla,
+            "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &Options::default(),
+        );
+        assert!(
+            matches!(res, Err(Stop::Unsupported(_))),
+            "LazyTrace{tag} must refuse placeholder trace, got {res:?}"
+        );
+
+        // PrintT of an infinite lazy function or filter must also refuse instead of printing
+        // `<function>` or `<filter>`
+        let print_tla = format!(
+            "---- MODULE LazyPrint{tag} ----\nEXTENDS Naturals, TLC\nASSUME PrintT({val})\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+        );
+        let print_res = check_inline(
+            &format!("LazyPrint{tag}"),
+            &print_tla,
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+        );
+        assert!(
+            matches!(print_res, Err(Stop::Unsupported(_))),
+            "LazyPrint{tag} must refuse placeholder PrintT, got {print_res:?}"
+        );
+    }
+}
+
+#[test]
+fn parallel_view_with_lazy_cap_state_does_not_panic_in_wire_skip() {
+    // Reproduces multi-worker wire encoding/skipping of `Lazy::Cap` (`Int \cap Nat`) in a
+    // state under VIEW with >32 initial states and an invariant referencing both variables
+    let tla = r#"---- MODULE ParLazyCapView ----
+EXTENDS Naturals, Integers
+VARIABLES x, s
+Init == x \in 0..39 /\ s = (Int \cap Nat)
+Next == x < 40 /\ x' = x + 1 /\ s' = IF x % 2 = 0 THEN (Int \cap Nat) ELSE s
+View == x
+Inv == x \in s
+====
+"#;
+    for workers in [1u32, 4] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_inline(
+            "ParLazyCapView",
+            tla,
+            "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("ParLazyCapView workers={workers}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "workers={workers}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (41, 80, 2),
+            "workers={workers}"
+        );
+    }
+}
+
+#[test]
+fn lazy_fun_field_access_tlceval_short_except_and_large_non_reducible_domain_match_tlc() {
+    // Field access (`f.hello`) on `FcnLambdaValue` materializes via `toRcd()` in TLC and fails
+    // on an infinite domain instead of selecting `"hello"`
+    let rec_access = r#"---- MODULE LazyFunField ----
+EXTENDS Naturals
+f == [s \in STRING |-> s]
+VARIABLE x
+Init == x = f.hello
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "LazyFunField",
+        rec_access,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("LazyFunField reports TLC error");
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "LazyFunField must fail like TLC: {:?}",
+        r.verdict
+    );
+
+    // `TLCEval` materializes `FcnLambdaValue` and fails on an infinite domain
+    let tlc_eval = r#"---- MODULE LazyFunTlcEval ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = (TLCEval([n \in Nat |-> n])[0])
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "LazyFunTlcEval",
+        tlc_eval,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("LazyFunTlcEval reports TLC error");
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "LazyFunTlcEval must fail like TLC: {:?}",
+        r.verdict
+    );
+
+    // Short tuple key in multi-argument `EXCEPT` fails like TLC's `FcnLambdaValue.select`
+    let short_except = r#"---- MODULE LazyFunShortExcept ----
+EXTENDS Naturals
+f == [a \in Nat, b \in Nat |-> a + b]
+g == [f EXCEPT ![<<1>>] = 0]
+VARIABLE x
+Init == x = g[1, 2]
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "LazyFunShortExcept",
+        short_except,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("LazyFunShortExcept reports TLC error");
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "LazyFunShortExcept must fail like TLC: {:?}",
+        r.verdict
+    );
+
+    // Large non-reducible domain exceeding `-maxSetSize` stays lazy in TLC (`FcnLambdaValue`)
+    let large_dom = r#"---- MODULE LazyFunLargeDom ----
+EXTENDS Naturals
+f == [g \in [1..2 -> 1..2000] |-> 0]
+h == [f EXCEPT ![<<1, 1>>] = 42]
+VARIABLE x
+Init == x = (<<1, 1>> \in DOMAIN f /\ h[<<1, 1>>] = 42 /\ h[<<1, 2>>] = 0)
+Next == x' = x
+Inv == x = TRUE
+====
+"#;
+    let r = check_inline(
+        "LazyFunLargeDom",
+        large_dom,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+    )
+    .expect("LazyFunLargeDom passes like TLC");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
     );
 }

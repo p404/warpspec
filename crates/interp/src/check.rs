@@ -1563,7 +1563,7 @@ impl ValShape {
                 Self::Fun(m)
             }
             Value::Set(xs) => Self::Set(Box::new(Self::all(xs.iter()))),
-            Value::Lazy(_) => Self::Bad,
+            Value::Lazy(_) | Value::LazyFun(_) => Self::Bad,
         }
     }
 
@@ -1659,7 +1659,7 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
             }
             kv.iter().all(|(_, x)| value_orbit_safe(x, type_changing))
         }
-        Value::Lazy(_) => false,
+        Value::Lazy(_) | Value::LazyFun(_) => false,
     }
 }
 
@@ -1966,11 +1966,15 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
             *dom,
             budget,
         )?,
+        Value::LazyFun(id) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            permute(&mat, p, budget)?
+        }
         // an interval holds no model value, and a state keeps it as written
         Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
         // TLC permutes the set enumeration it lists any other set to
         Value::Lazy(_) => {
-            let listed = v.clone().normalized(budget)?;
+            let listed = v.clone().normalized_for_fingerprint(budget)?;
             let xs = listed.listed().expect("a set kept in a state is listed");
             permute(&Value::set_sorted(xs.clone()), p, budget)?
         }
@@ -2082,12 +2086,21 @@ enum InModel {
     NotBoolean(Pruner, String),
 }
 
+/// Result of fingerprinting a state in [`Search::derived_key`]: an optional separate
+/// deduplication key (`VIEW` or `SYMMETRY` orbit) and an optional normalized copy of the
+/// state's variables when fingerprinting listed lazy values in place
+struct DerivedKey {
+    key: Option<Value>,
+    state: Option<List<Value>>,
+}
+
 impl<'m, 'p> Search<'m, 'p> {
     /// The key state `t`, at TLC level `level`, is told apart by when it is not the state
     /// itself: its VIEW, which reads that level, or under SYMMETRY the least of its
     /// permutations, with the state when building the key built it. TLC fingerprints the
-    /// value the key is taken from, listing the filters it holds
-    fn derived_key(&self, t: State<'_>, level: u64) -> R<Option<(Value, Option<List<Value>>)>> {
+    /// value the key is taken from, listing any lazy values it holds
+    fn derived_key(&self, t: State<'_>, level: u64) -> R<DerivedKey> {
+        let budget = self.m.budget();
         let sorts = |v: &Value| -> R<()> {
             if value::holds_unsorted(v) {
                 return Err(Fault::maybe_eval(format!(
@@ -2103,19 +2116,48 @@ impl<'m, 'p> Search<'m, 'p> {
             let key = self
                 .m
                 .eval(v, &None, &Ctx::succ(None, t.st()))?
-                .normalized(self.m.budget())?;
+                .normalized_for_fingerprint(budget)?;
             sorts(&key)?;
             value::fingerprinted(&key);
-            return Ok(Some((key, None)));
+            return Ok(DerivedKey {
+                key: Some(key),
+                state: None,
+            });
         }
         t.values().try_for_each(sorts)?;
         if self.perms.is_empty() {
+            if t.values().any(Value::needs_fingerprint_norm) {
+                let mut norm = Vec::with_capacity(self.prog.vars.len());
+                for v in t.values() {
+                    let nv = v.clone().normalized_for_fingerprint(budget)?;
+                    sorts(&nv)?;
+                    value::fingerprinted(&nv);
+                    norm.push(nv);
+                }
+                return Ok(DerivedKey {
+                    key: None,
+                    state: Some(List::from(norm)),
+                });
+            }
             // TLC fingerprints the state, which lists the filters it holds
             t.values().for_each(value::fingerprinted);
-            return Ok(None);
+            return Ok(DerivedKey {
+                key: None,
+                state: None,
+            });
         }
-        let built = t.to_list();
-        let orbit = min_orbit(&built, &self.perms, self.m.budget())?;
+        let built = if t.values().any(Value::needs_fingerprint_norm) {
+            let mut norm = Vec::with_capacity(self.prog.vars.len());
+            for v in t.values() {
+                let nv = v.clone().normalized_for_fingerprint(budget)?;
+                sorts(&nv)?;
+                norm.push(nv);
+            }
+            List::from(norm)
+        } else {
+            t.to_list()
+        };
+        let orbit = min_orbit(&built, &self.perms, budget)?;
         if let Some(v) = &self.prog.view {
             check_view_symmetry_order(self.prog, &built, &orbit)?;
             // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
@@ -2131,7 +2173,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let key_res = self
                 .m
                 .eval(v, &None, &Ctx::succ(None, St::Full(&orbit.state)))
-                .and_then(|val| val.normalized(self.m.budget()));
+                .and_then(|val| val.normalized_for_fingerprint(budget));
             if let Some(prev) = saved_trace {
                 *self.m.trace_prefix.borrow_mut() = prev;
             }
@@ -2139,23 +2181,30 @@ impl<'m, 'p> Search<'m, 'p> {
             let key = key_res?;
             sorts(&key)?;
             value::fingerprinted(&key);
-            return Ok(Some((key, Some(built))));
+            return Ok(DerivedKey {
+                key: Some(key),
+                state: Some(built),
+            });
         }
         // Without a VIEW, TLC fingerprints every variable of `minvals`, listing filters held
         // in the state
         built.iter().for_each(value::fingerprinted);
         // one entry a variable
         let best = Value::tuple(Items::small_shared(orbit.state));
-        Ok(Some((best, Some(built))))
+        Ok(DerivedKey {
+            key: Some(best),
+            state: Some(built),
+        })
     }
 
     /// The whole key built state `t` at TLC level `level` is told apart by: its
     /// [`Self::derived_key`], or the state itself
     fn key(&self, t: &List<Value>, level: u64) -> R<Value> {
-        Ok(match self.derived_key(State::Built(t), level)? {
-            Some((k, _)) => k,
+        let dk = self.derived_key(State::Built(t), level)?;
+        Ok(match dk.key {
+            Some(k) => k,
             // one entry a variable
-            None => Value::tuple(Items::small_shared(t.clone())),
+            None => Value::tuple(Items::small_shared(dk.state.unwrap_or_else(|| t.clone()))),
         })
     }
 
@@ -2165,36 +2214,37 @@ impl<'m, 'p> Search<'m, 'p> {
     fn admit(
         &mut self,
         t: State<'_>,
-        derived: Option<(Value, Option<List<Value>>)>,
+        derived: DerivedKey,
         parent: Option<u32>,
         action: impl FnOnce() -> Option<Label>,
         level: u64,
     ) -> R<Admitted> {
-        let hash = match &derived {
-            Some((k, _)) => k.hash64(),
-            None => t.hash64(),
+        let effective = match &derived.state {
+            Some(built) => State::Built(built),
+            None => t,
+        };
+        let hash = match &derived.key {
+            Some(k) => k.hash64(),
+            None => effective.hash64(),
         };
         let (nodes, seen) = (&self.nodes, &self.seen);
-        let found = match &derived {
-            Some((k, _)) => seen.table.find(hash, |&j| seen.keys[j as usize] == *k),
+        let found = match &derived.key {
+            Some(k) => seen.table.find(hash, |&j| seen.keys[j as usize] == *k),
             None => seen
                 .table
-                .find(hash, |&j| t.same_as(&nodes[j as usize].state)),
+                .find(hash, |&j| effective.same_as(&nodes[j as usize].state)),
         };
         if let Some(&j) = found {
             return Ok(Admitted::Seen(j));
         }
-        let state = match &derived {
-            Some((_, Some(built))) => self.pool.state(State::Built(built)),
-            _ => self.pool.state(t),
-        };
+        let state = self.pool.state(effective);
         let id = self.keep(Node {
             state,
             parent,
             action: action(),
             level,
         })?;
-        if let Some((k, _)) = derived {
+        if let Some(k) = derived.key {
             self.seen.keys.push_within_capacity(k);
         }
         let Search { nodes, seen, .. } = self;
@@ -2648,7 +2698,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
                     let partial = f.partial.unwrap();
                     let last = (Rc::from(partial.vars), None, false);
-                    let t = self.render_with(&[], Some(&last), Head::InitIncomplete);
+                    let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
                         let mut snap = self.stats.clone();
                         snap.depth = self.depth();
@@ -3079,7 +3129,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
             if self.cont.is_some() {
-                let trace = self.render(&self.path(&At::Kept(i)), Head::Deadlock);
+                let trace = self.render(&self.path(&At::Kept(i)), Head::Deadlock)?;
                 let d = self.nodes[i as usize].level;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
@@ -3154,7 +3204,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let trace = self.render(
                     &steps,
                     Head::Property(PropertyKind::SafetyTemporal, &property),
-                );
+                )?;
                 return Ok(Some((
                     Verdict::PropertyViolated {
                         kind: PropertyKind::SafetyTemporal,
@@ -4275,8 +4325,9 @@ impl<'m, 'p> Search<'m, 'p> {
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
-        let at = match kept {
+        let (at, t) = match kept {
             Some(derived) => {
+                let norm = derived.state.clone();
                 self.room(Some(level))?;
                 let admitted = self.admit(State::Built(&t), derived, None, || None, 1)?;
                 let Admitted::New(id) = admitted else {
@@ -4286,13 +4337,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Some(g) = &mut self.live {
                     g.init_state(self.m, id, &self.nodes[id as usize].state)?;
                 }
-                At::Kept(id)
+                (At::Kept(id), norm.unwrap_or(t))
             }
-            None => At::Pruned {
-                parent: None,
-                state: t.clone(),
-                action: None,
-            },
+            None => (
+                At::Pruned {
+                    parent: None,
+                    state: t.clone(),
+                    action: None,
+                },
+                t,
+            ),
         };
         if self.checks == Checks::Temporal {
             return Ok(Initial::Checked(None));
@@ -4314,7 +4368,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
                         let step = (t.clone(), None, matches!(at, At::Pruned { .. }));
-                        let trace = self.render(&[step], Head::Violated(&name));
+                        let trace = self.render(&[step], Head::Violated(&name))?;
                         if let Some(cont) = &mut self.cont {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
@@ -4454,9 +4508,11 @@ impl<'m, 'p> Search<'m, 'p> {
             Seen(u32),
             Kept(u32),
         }
+        let mut norm_t: Option<List<Value>> = None;
         let went = if kept {
             self.room(Some(next_level))?;
             let derived = self.derived_key(State::Held(t), depth)?;
+            norm_t = derived.state.clone();
             let admitted = self.admit(
                 State::Held(t),
                 derived,
@@ -4510,16 +4566,21 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Went::Pruned
         };
+        let eff_st = match &norm_t {
+            Some(v) => St::Full(v),
+            None => t.st(),
+        };
+        let eff_list = || norm_t.clone().unwrap_or_else(|| t.to_list());
         let at = |went: &Went| match *went {
             Went::Kept(id) => At::Kept(id),
             Went::Pruned => At::Pruned {
                 parent: Some(i),
-                state: t.to_list(),
+                state: eff_list(),
                 action: Some(act.label()),
             },
             Went::Seen(_) => At::Seen {
                 parent: i,
-                state: t.to_list(),
+                state: eff_list(),
                 action: act.label(),
             },
         };
@@ -4534,17 +4595,17 @@ impl<'m, 'p> Search<'m, 'p> {
                     for (k, inv) in self.props.invariants.iter().enumerate() {
                         self.m.level.set(depth);
                         let name = &inv.name;
-                        match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, t.st())) {
+                        match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, eff_st)) {
                             Ok(Value::Bool(true)) => {}
                             Ok(Value::Bool(false)) => {
                                 let name = name.clone();
                                 let mut steps = self.path(&At::Kept(i));
                                 steps.push((
-                                    t.to_list(),
+                                    eff_list(),
                                     Some(act.label()),
                                     matches!(went, Went::Pruned),
                                 ));
-                                let trace = self.render(&steps, Head::Violated(&name));
+                                let trace = self.render(&steps, Head::Violated(&name))?;
                                 if let Some(cont) = &mut self.cont {
                                     cont.record(
                                         crate::diag::ContinueKind::Invariant(name),
@@ -4580,7 +4641,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                         }
                     }
-                } else if let Some((k, breach)) = self.invariants(t.st(), depth)? {
+                } else if let Some((k, breach)) = self.invariants(eff_st, depth)? {
                     if let Some(w) = &mut self.dump {
                         w.stop();
                     }
@@ -4593,7 +4654,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 None
             };
             let prop_res = self
-                .properties(PropertyKind::Action, Some(s), t.st(), depth - 1)
+                .properties(PropertyKind::Action, Some(s), eff_st, depth - 1)
                 .map(|opt| opt.map(|k| Failure::Property(PropertyKind::Action, k, at(&went))));
             if let Some(rec) = popped
                 && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
@@ -4608,7 +4669,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // atoms are evaluated in `expand_parent_seq` once the whole parent passes safety and
         // deadlock checks, matching TLC (`ModelChecker.doNext`).
         if let (Went::Kept(to) | Went::Seen(to), Some(g)) = (went, &mut self.live) {
-            g.edge(self.m, i, to, act.label(), || t.to_list())?;
+            g.edge(self.m, i, to, act.label(), eff_list)?;
         }
         Ok(None)
     }
@@ -4762,10 +4823,12 @@ impl<'m, 'p> Search<'m, 'p> {
             self.room(None)?;
         }
         // TLC checks the invariants of a successor the constraints prune every time
+        let mut t = t;
         let unseen = !kept || {
             let derived = self
                 .derived_key(State::Built(&t), depth + 1)
                 .map_err(placed)?;
+            let norm = derived.state.clone();
             let admitted = self.admit(
                 State::Built(&t),
                 derived,
@@ -4773,6 +4836,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 || Some(label.clone()),
                 depth + 1,
             )?;
+            if let Some(norm) = norm {
+                t = norm;
+            }
             matches!(admitted, Admitted::New(_))
         };
         if unseen {
@@ -4785,7 +4851,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         let name = self.props.invariants[k].name.clone();
                         let mut steps = self.path(&At::Kept(i));
                         steps.push((t.clone(), Some(label), !kept));
-                        let trace = self.render(&steps, Head::Violated(&name));
+                        let trace = self.render(&steps, Head::Violated(&name))?;
                         if let Some(cont) = &mut self.cont {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
@@ -4860,14 +4926,14 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(match f {
             Failure::Deadlock(i) => {
                 let path = self.path(&At::Kept(i));
-                (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)))
+                (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)?))
             }
             Failure::Invariant(k, at, breach) => {
                 let name = self.props.invariants[k].name.clone();
                 let path = self.path(&at);
                 match breach {
                     Breach::Error { message, raised } => {
-                        let t = self.render(&path, Head::InvariantError(&name));
+                        let t = self.render(&path, Head::InvariantError(&name))?;
                         (
                             Verdict::InvariantError {
                                 invariant: name,
@@ -4884,7 +4950,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         )
                     }
                     Breach::False => {
-                        let t = self.render(&path, Head::Violated(&name));
+                        let t = self.render(&path, Head::Violated(&name))?;
                         (Verdict::Violated { invariant: name }, Some(t))
                     }
                 }
@@ -4900,7 +4966,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                 };
                 let property = parts[k].name.clone();
-                let t = self.render(&self.path(&at), Head::Property(kind, &property));
+                let t = self.render(&self.path(&at), Head::Property(kind, &property))?;
                 (Verdict::PropertyViolated { kind, property }, Some(t))
             }
             Failure::Next(b) => {
@@ -4911,7 +4977,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let last = b
                     .successor
                     .map(|(vars, label)| (vars, Some(label), constraint));
-                let t = self.render_with(&path, last.as_ref(), head);
+                let t = self.render_with(&path, last.as_ref(), head)?;
                 (
                     Verdict::NextError {
                         action,
@@ -4931,7 +4997,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Failure::Liveness { from, atom, raised } => {
                 let path = self.path(&At::Kept(from));
-                let t = self.render(&path, Head::Liveness(&atom, raised == Raised::Assert));
+                let t = self.render(&path, Head::Liveness(&atom, raised == Raised::Assert))?;
                 (
                     Verdict::LivenessError {
                         atom,
@@ -5348,13 +5414,13 @@ impl<'m, 'p> Search<'m, 'p> {
             .copied()
     }
 
-    fn render(&self, path: &[Step], head: Head<'_>) -> Trace {
+    fn render(&self, path: &[Step], head: Head<'_>) -> R<Trace> {
         self.render_with(path, None, head)
     }
 
     /// [`Self::render`], with `last` after `path`: the state computing it failed on,
     /// `None` where Init or Next left a variable unassigned, as TLC traces it
-    fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> Trace {
+    fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
         let rows: Vec<Row<'_>> = path
             .iter()
             .map(|(s, label, pruned)| Row {
@@ -5466,7 +5532,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 text.push_str(&format!("State {}: <{action}>\n", i + 1));
             }
-            let (shown, vars, tla) = show_state(self.prog, s.iter().copied());
+            let (shown, vars, tla) = show_state(self.prog, s.iter().copied())?;
             text.push_str(&shown);
             text.push_str("\n\n");
             let mut step = json!({
@@ -5488,10 +5554,10 @@ impl<'m, 'p> Search<'m, 'p> {
             "trace": steps,
             "violation": {"kind": kind, "name": name},
         }));
-        Trace {
+        Ok(Trace {
             text: text.trim_end().to_string(),
             json,
-        }
+        })
     }
 }
 
@@ -5500,7 +5566,7 @@ impl<'m, 'p> Search<'m, 'p> {
 pub(crate) fn show_state<'v>(
     prog: &Program,
     s: impl IntoIterator<Item = Option<&'v Value>>,
-) -> (String, Json, Json) {
+) -> R<(String, Json, Json)> {
     let mut text = String::new();
     let mut vars = Map::new();
     let mut tla = Map::new();
@@ -5515,7 +5581,14 @@ pub(crate) fn show_state<'v>(
         // TLC shows a variable Next left unassigned as null
         let mut shown = String::new();
         match v {
-            Some(v) => v.write_tla(&mut shown),
+            Some(v) => {
+                if v.has_opaque_lazy() {
+                    return Err(Fault::unsupported(
+                        "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+                    ));
+                }
+                v.write_tla(&mut shown);
+            }
             None => shown.push_str("null"),
         }
         text.push_str(var);
@@ -5524,7 +5597,7 @@ pub(crate) fn show_state<'v>(
         vars.insert(var.clone(), v.map_or(Json::Null, |v| v.to_json()));
         tla.insert(var.clone(), Json::String(shown));
     }
-    (text, Json::Object(vars), Json::Object(tla))
+    Ok((text, Json::Object(vars), Json::Object(tla)))
 }
 
 #[derive(Clone, Copy)]
