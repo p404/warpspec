@@ -131,7 +131,14 @@ pub struct Program {
     pub(crate) constraints: Vec<Expr>,
     /// The CONSTRAINTs' conjuncts, in the order TLC asks them
     pub(crate) conjuncts: Vec<crate::early::Conjunct>,
+    /// How many leading entries of `conjuncts` come from user `CONSTRAINT`s (before `_POSSIBLE`)
+    pub(crate) user_conjuncts: usize,
     pub(crate) action_constraints: Vec<Expr>,
+    /// How many leading entries of `action_constraints` come from user `ACTION_CONSTRAINT`s
+    /// (before `_POSSIBLE`)
+    pub(crate) user_action_constraints: usize,
+    /// Whether the cfg names `_POSSIBLE` predicates, whose `_Track` the constraints end with
+    pub(crate) possible: bool,
     pub(crate) view: Option<Expr>,
     /// Whether Init, Next, the VIEW, the fairness or a temporal PROPERTY reaches one of TLC's
     /// runtime operators, whose effects or values depend on when TLC evaluates them
@@ -622,12 +629,24 @@ fn value_err(f: Fault) -> Stop {
     unsupported(f.message().to_string())
 }
 
-/// Loads the spec `spec` under the cfg `cfg`
-pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
+/// Which interpreter runner is loading the spec, which governs whether `_POSSIBLE` is admitted
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadMode {
+    /// Breadth-first search (`check::run`), which tracks `_POSSIBLE` predicates during search
+    /// and reports per-worker register snapshots (except under `--continue` or `--simulate`)
+    Bfs,
+    /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses
+    Simulate,
+    /// Trace conformance (`conform::run`), which does not check `_POSSIBLE` witnesses
+    Conform,
+}
+
+/// Loads the spec `spec` under the cfg `cfg` for `mode`
+pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
     let cfg_name = cfg_path.display().to_string();
     let cfg_text = std::fs::read_to_string(cfg_path)
         .map_err(|e| config(format!("cannot read {cfg_name}: {e}")))?;
-    load_inner(spec, &cfg_name, &cfg_text, opts, None, None)
+    load_inner(spec, &cfg_name, &cfg_text, opts, mode, None, None)
 }
 
 /// Loads `snapshot` for a parallel worker thread from an immutable in-memory snapshot (using
@@ -643,6 +662,7 @@ pub(crate) fn load_for_worker(
         &snapshot.cfg_name,
         &snapshot.cfg_text,
         &snapshot.opts,
+        LoadMode::Bfs,
         Some(interner_names),
         Some(&snapshot.modules),
     )
@@ -676,6 +696,7 @@ fn load_inner(
     cfg_name: &str,
     cfg_text: &str,
     opts: &Options,
+    mode: LoadMode,
     interner_names: Option<&[String]>,
     snapshot_modules: Option<&[(String, String)]>,
 ) -> L<Program> {
@@ -685,7 +706,13 @@ fn load_inner(
             None => config(d.to_string()),
         }
     })?;
-    let library = if let Some(mods) = snapshot_modules {
+    // only plain breadth-first search evaluates `_POSSIBLE` witnesses and reports their counts;
+    // conformance, simulation, and `--continue` must refuse `_POSSIBLE` rather than skip witness checks
+    let allow_possible = mode == LoadMode::Bfs && !opts.continue_search && !opts.simulate_mode;
+    if !allow_possible && !cfg.possible.is_empty() {
+        return Err(unsupported("the cfg's _POSSIBLE"));
+    }
+    let base_library = if let Some(mods) = snapshot_modules {
         // Worker mode: resolve imports strictly from the coordinator's captured module texts
         // plus bundled modules, never re-reading user directories on disk.
         let lib = bundled::all().fold(
@@ -706,6 +733,12 @@ fn load_inner(
         bundled::all().fold(Library::with_path(path), |lib, (n, src)| {
             lib.with_module(n, src)
         })
+    };
+    // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
+    // extending the root module and `_Possible`, whose operators wrap them
+    let library = match cfg.possible.is_empty() {
+        true => base_library.clone(),
+        false => base_library.clone().beside(POSSIBLE_MODULE),
     };
     let checked = check_file(spec, &library);
     if !checked.accepted() {
@@ -805,6 +838,9 @@ fn load_inner(
         instance_params: HashMap::new(),
         let_inst_subs: HashSet::new(),
     };
+    if !cfg.possible.is_empty() {
+        load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
+    }
     load_module(&mut scope, checked.root(), &mut out)?;
     let scoping = scope.scoping;
     let apart = scope.apart;
@@ -843,20 +879,35 @@ fn load_inner(
 
     let interner = match interner_names {
         Some(names) => Interner::with_order(names.iter().cloned()),
-        None => Interner::with_order(
-            cfg_names(&cfg)
+        None => {
+            // TLC parses and interns the spec's tokens and string literals before
+            // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
+            // names must come after the spec's own interned strings
+            let spec_names = warpspec_syntax::tlc_interned_names(spec, &base_library);
+            let possible_names = (!cfg.possible.is_empty())
+                .then(|| warpspec_syntax::tlc_interned_names(spec, &library))
                 .into_iter()
-                .chain(warpspec_syntax::tlc_interned_names(spec, &library)),
-        ),
+                .flatten();
+            Interner::with_order(
+                cfg_names(&cfg)
+                    .into_iter()
+                    .chain(spec_names)
+                    .chain(possible_names),
+            )
+        }
     };
     // TLC puts a standard module's Java methods into its cfg table over the root's own
     // definitions of the same names when an INSTANCE loads the module, which the one
     // namespace does not model
-    let instantiates_java = sources.values().filter_map(|m| m.as_ref().ok()).any(|m| {
-        m.instantiated_modules()
-            .into_iter()
-            .any(|i| STANDARD.contains(&i) && !PROOF.contains(&i))
-    });
+    let instantiates_java = sources
+        .iter()
+        .filter(|(name, _)| name.as_str() != POSSIBLE_MODULE)
+        .filter_map(|(_, m)| m.as_ref().ok())
+        .any(|m| {
+            m.instantiated_modules()
+                .into_iter()
+                .any(|i| STANDARD.contains(&i) && !PROOF.contains(&i))
+        });
     if instantiates_java
         && let Some(n) = out
             .iter()
@@ -2133,6 +2184,12 @@ impl<'a> Loader<'a> {
         let mut at = 0u32;
         let root = self.modules.len().saturating_sub(1);
         for (mi, m) in self.modules.iter().enumerate() {
+            // `_Possible` is TLC's built-in tracking module, loaded after startup when the cfg
+            // names a `_POSSIBLE` predicate; its `LOCAL INSTANCE TLCExt` copies are never
+            // startup-folded by TLC
+            if m.name == POSSIBLE_MODULE {
+                continue;
+            }
             let subs: Vec<&Substitution> = copies
                 .iter()
                 .filter(|c| {
@@ -2649,13 +2706,8 @@ impl<'a> Loader<'a> {
                 "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
             ));
         }
-        for (what, set) in [
-            ("_POSSIBLE", !cfg.possible.is_empty()),
-            ("_PERIODIC", cfg.periodic.is_some()),
-        ] {
-            if set {
-                return Err(unsupported(format!("the cfg's {what}")));
-            }
+        if cfg.periodic.is_some() {
+            return Err(unsupported("the cfg's _PERIODIC"));
         }
         let named = |what: &str, n: &cfg::Name| -> L<OpId> {
             match self.cfg_def(n.as_str()) {
@@ -3040,6 +3092,9 @@ impl<'a> Loader<'a> {
             constant_checks.extend(startup_check(CheckKind::ActionConstraint, n, id));
             action_constraints.push(Expr::Call(id, Vec::new()));
         }
+        let user_constraints = constraints.len();
+        let user_action_constraints = action_constraints.len();
+        self.possible(cfg, &levels, &mut constraints, &mut action_constraints)?;
         let view = cfg
             .view
             .as_ref()
@@ -3242,6 +3297,8 @@ impl<'a> Loader<'a> {
             record_order(&all, &self.interner)
         };
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
+        // each appended `_Track` call is a single unsplit conjunct
+        let user_conjuncts = conjuncts.len() - (constraints.len() - user_constraints);
         let spec_info = SpecInfo {
             inits: spec_init_names.and_then(|ns| {
                 ns.iter()
@@ -3298,8 +3355,8 @@ impl<'a> Loader<'a> {
                 .any(|p| matches!(p, PropPart::Live { .. } | PropPart::Opaque { .. })))
             .then_some(Vec::new()),
             variables: self.var_names.is_empty().then_some(Vec::new()),
-            actionconstraints: cfg.action_constraints.is_empty().then_some(Vec::new()),
-            constraints: cfg.constraints.is_empty().then_some(Vec::new()),
+            actionconstraints: action_constraints.is_empty().then_some(Vec::new()),
+            constraints: constraints.is_empty().then_some(Vec::new()),
         };
 
         let mut prop_locs = HashMap::new();
@@ -3439,7 +3496,10 @@ impl<'a> Loader<'a> {
             fairness,
             constraints,
             conjuncts,
+            user_conjuncts,
             action_constraints,
+            user_action_constraints,
+            possible: !cfg.possible.is_empty(),
             view,
             live_runtime,
             symmetry,
@@ -3482,6 +3542,111 @@ impl<'a> Loader<'a> {
                 end_col: range.end_col,
             },
         })
+    }
+
+    /// The cfg's `_POSSIBLE` predicates as TLC's `SpecProcessor.processConfigPossible` adds
+    /// them: each P, an operator without parameters below temporal level, becomes
+    /// `_Track(P, "P")` of TLC's `_Possible` module, which counts where P held in the named
+    /// register `"s:_possible"`, appended to the CONSTRAINTs when P is at most a state
+    /// predicate and to the ACTION_CONSTRAINTs otherwise, so it is evaluated where those are
+    fn possible(
+        &self,
+        cfg: &Config,
+        levels: &[Level],
+        constraints: &mut Vec<Expr>,
+        action_constraints: &mut Vec<Expr>,
+    ) -> L<()> {
+        if cfg.possible.is_empty() {
+            return Ok(());
+        }
+        // the loader loads `_Possible` beside the root module whenever the cfg names a
+        // predicate, so its exported operators must belong to `_Possible` alone; otherwise
+        // TLC's generated module extending both fails semantic analysis
+        for name in POSSIBLE_EXPORTS {
+            match self.def_named(name) {
+                Some((id, _)) if self.origins[id as usize].0 == POSSIBLE_MODULE => {}
+                _ => {
+                    return Err(unsupported(format!(
+                        "the cfg's _POSSIBLE beside a definition of {name} in the spec"
+                    )));
+                }
+            }
+        }
+        let track = self
+            .def_named(POSSIBLE_TRACK)
+            .expect("checked in POSSIBLE_EXPORTS")
+            .0;
+        let root_locals: HashSet<&str> = self
+            .modules
+            .iter()
+            .rev()
+            .find(|m| m.name != POSSIBLE_MODULE)
+            .and_then(|m| self.parsed.get(&m.name))
+            .map(|m| {
+                m.units
+                    .iter()
+                    .filter_map(|u| match u {
+                        warpspec_syntax::ast::Unit::Def(d) if d.local => Some(&*d.name.name),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (i, n) in cfg.possible.iter().enumerate() {
+            if cfg.possible[..i].iter().any(|p| p.name == n.name) {
+                return Err(Stop::Spec(format!(
+                    "{}: _POSSIBLE names {n} twice",
+                    warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED
+                )));
+            }
+            if root_locals.contains(n.as_str()) {
+                return Err(Stop::Spec(format!(
+                    "{}: _POSSIBLE names {n}, which the root module defines LOCAL",
+                    warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED
+                )));
+            }
+            // TLC replaces a constant, and a definition it computes at startup, by its value,
+            // which it then refuses; a definition whose computation fails stays one
+            if self.consts.contains_key(&n.name) {
+                return Err(config(format!("The possible {n} cannot be a constant.")));
+            }
+            let Some((id, d)) = self.cfg_def(n.as_str()) else {
+                if self.modules.iter().any(|m| m.constants.contains(&n.name)) {
+                    return Err(config(format!("The possible {n} cannot be a constant.")));
+                }
+                if self.proof {
+                    return Err(unsupported(format!(
+                        "the _POSSIBLE {n} named in the cfg, which a standard module the interpreter skips may define"
+                    )));
+                }
+                return Err(config(format!(
+                    "The possible {n} specified in the configuration file\nis not defined in the specification."
+                )));
+            };
+            if !d.params.is_empty() {
+                return Err(config(format!(
+                    "TLC requires possible not to take any argument, but one was given: {n}"
+                )));
+            }
+            let pred = Expr::Call(id, Vec::new());
+            let name = Expr::Lit(Value::Str(self.interner.atom(&n.name)));
+            let tracked = Expr::Call(track, vec![pred, name]);
+            match levels[id as usize] {
+                Level::Constant => {
+                    return Err(unsupported(format!(
+                        "the _POSSIBLE {n}, a constant TLC refuses once it computed it at startup, or tracks on each state when that fails"
+                    )));
+                }
+                Level::State => constraints.push(tracked),
+                Level::Action => action_constraints.push(tracked),
+                Level::Temporal => {
+                    return Err(config(format!(
+                        "The possible of {n} is equal to a temporal formula; only state- and action-level predicates are supported"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The ordered items (initial predicates and `[][Next]_v`), the next-state action, and the
@@ -4582,6 +4747,17 @@ pub(crate) enum RecordOrder {
     MayDiffer(String),
 }
 
+/// TLC's module of the `_POSSIBLE` operators, which it loads beside the root module when the
+/// cfg names a predicate
+const POSSIBLE_MODULE: &str = "_Possible";
+
+/// The operator of [`POSSIBLE_MODULE`] that counts where a predicate held
+const POSSIBLE_TRACK: &str = "_Track";
+
+/// Non-LOCAL operators exported by [`POSSIBLE_MODULE`], which clash in TLC's synthetic module
+/// extending both the root module and `_Possible`
+const POSSIBLE_EXPORTS: [&str; 4] = [POSSIBLE_TRACK, "_Counts", "_CheckName", "_PrintCounts"];
+
 /// Bundled definitions whose records reach no caller as they were built: SVG's shapes pass
 /// their literals and `@@` chains to its Merge, which builds a function TLC holds normalized
 const MERGED_LITERALS: &[(&str, &str)] = &[
@@ -4973,6 +5149,7 @@ mod tests {
                 effects: EffectPolicy::Perform,
                 ..Options::default()
             },
+            LoadMode::Bfs,
         );
         let _ = std::fs::remove_dir_all(&dir);
         res
@@ -5210,5 +5387,82 @@ mod tests {
             "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("TLCGet VIEW is accepted by TLC");
+    }
+
+    #[test]
+    fn non_bfs_modes_refuse_possible() {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec_interp_non_bfs_possible_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let spec = dir.join("M.tla");
+        let cfg = dir.join("M.cfg");
+        std::fs::write(
+            &spec,
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nNever == x = 1\n====\n",
+        )
+        .expect("write spec");
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n_POSSIBLE Never\n").expect("write cfg");
+
+        let conform_err = crate::conform(
+            &spec,
+            &cfg,
+            &Options::default(),
+            &crate::ConformOptions {
+                log_text: "{\"x\": 0}\n".into(),
+                hidden: 0,
+                stutter: false,
+                invariants: true,
+                max_frontier: 16,
+                nearest: 0,
+                behavior: false,
+            },
+            crate::Limits::default(),
+        )
+        .expect_err("conform must refuse _POSSIBLE");
+        assert!(
+            matches!(
+                conform_err,
+                crate::ConformStop::Stop(Stop::Unsupported(ref m)) if m.contains("_POSSIBLE")
+            ),
+            "{conform_err:?}"
+        );
+
+        let sim_err = crate::simulate(
+            &spec,
+            &cfg,
+            &Options::default(),
+            &crate::SimOptions {
+                traces: 1,
+                depth: 2,
+                seed: 1,
+                replay: None,
+                refuse_draws: false,
+                file: None,
+                workers: 1,
+                per_worker: None,
+            },
+            crate::Limits::default(),
+        )
+        .expect_err("simulate must refuse _POSSIBLE");
+        assert!(
+            matches!(sim_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            "{sim_err:?}"
+        );
+
+        let cont_opts = Options {
+            continue_search: true,
+            ..Options::default()
+        };
+        let cont_err = crate::check(&spec, &cfg, &cont_opts, crate::Limits::default())
+            .expect_err("--continue must refuse _POSSIBLE");
+        assert!(
+            matches!(cont_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            "{cont_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
