@@ -1675,12 +1675,6 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 o => o,
             })
         }
-        // TLC's SubsetValue.compareTo compares two powersets by their bases without listing either
-        (Value::Lazy(x), Value::Lazy(y))
-            if let (Lazy::Subset(s), Lazy::Subset(t)) = (&**x, &**y) =>
-        {
-            cmp(s, t, budget)
-        }
         // TLC's UserValue.compareTo orders Nat < Int, equal same-kind UserValues, and Seq(S) by S
         (Value::Lazy(x), Value::Lazy(y))
             if matches!(
