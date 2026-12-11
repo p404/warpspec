@@ -1617,7 +1617,7 @@ mod tests {
 
     use super::*;
     use crate::list::List;
-    use crate::load::{Options, load};
+    use crate::load::{LoadMode, Options, load};
     use crate::memory::MemoryLimit;
     use crate::value::Cutoff;
 
@@ -1637,7 +1637,8 @@ mod tests {
         )
         .expect("write spec");
         std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
-        let prog = load(&spec, &cfg, &Options::default()).expect("load minimal spec");
+        let prog =
+            load(&spec, &cfg, &Options::default(), LoadMode::Bfs).expect("load minimal spec");
         let _ = std::fs::remove_dir_all(&dir);
 
         let cutoff = Cutoff {

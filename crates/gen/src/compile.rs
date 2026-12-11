@@ -3912,7 +3912,7 @@ fn unchanged_in_next(g: &Gen, next_ast: &Ast, next_env: &Env) -> HashSet<String>
                 }
                 // ENABLED evaluates primes in its own scope without assigning outer primed vars
                 Ast::Temporal("ENABLED", _) if !under_prime => Some(()),
-                Ast::Temporal(_, _) => None,
+                Ast::LetInstance(_, _) | Ast::Temporal(_, _) => None,
             }
         }
     }
