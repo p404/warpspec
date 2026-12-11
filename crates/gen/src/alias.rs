@@ -36,8 +36,16 @@ use warpspec_trace::Val;
 use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
-    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, StepLevels, V, lookup, lookup_scoped,
+    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
 };
+
+/// The ALIAS's error where a check TLC raises fails evaluating it
+const ALIAS_CHECK_FAILS: &str =
+    "evaluating the ALIAS fails here: an Assert is FALSE, or a CASE has no true condition";
+
+/// Why the ALIAS is refused where a check of it is not constant
+const ALIAS_BEYOND: &str =
+    "its value depends on more than the state's variables and their successors";
 
 /// The levels of a trace step's state and of the state it steps to, as TLC numbers the
 /// states it prints: the next state of a trace's last state is the state itself
@@ -338,16 +346,16 @@ impl<'a> Alias<'a> {
                 self.name
             )));
         };
-        let consts = |s: &BTreeMap<String, CV>| -> BTreeMap<String, V> {
-            s.iter()
-                .map(|(k, v)| (k.clone(), V::C(v.clone())))
-                .collect()
-        };
+        // each variable read as the model read it (`Gen::read_printed`); the ALIAS refuses
+        // where it reads one whose places the model's reps do not follow
+        let cur = g.read_printed_state(cur);
+        let next = g.read_printed_state(next);
         // the unprimed variables read `over`, as B's do in `A \cdot B`, and the primed ones
         // read the successor's values as assigned
         let mut cx = Cx {
-            over: Some(Rc::new(consts(cur))),
-            assigns: consts(next),
+            over: Some(Rc::new(cur)),
+            assigns: next.vals,
+            unreadable_next: Rc::new(next.unreadable),
             level: Some(levels.cur),
             step_levels: StepLevels {
                 now: 0,
@@ -355,7 +363,20 @@ impl<'a> Alias<'a> {
             },
             ..Default::default()
         };
-        let v = match shaped(g, &mut cx, &None, &def.body, 0, false) {
+        let v = shaped(g, &mut cx, &None, &def.body, 0, false);
+        // a check that stops the evaluation comes before the value or later error the staging
+        // went on to
+        match first_stop(&cx.checks) {
+            Some(FirstStop::Raises(_)) => return Ok(Aliased::EvalError(ALIAS_CHECK_FAILS.into())),
+            Some(FirstStop::Unsure(_)) => return Err(self.refusal(ALIAS_BEYOND)),
+            Some(FirstStop::Placeholder(c)) => {
+                return Err(self.refusal(&format!(
+                    "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
+                )));
+            }
+            None => {}
+        }
+        let v = match v {
             Ok(v) => v,
             Err(m) => {
                 return match crate::cv::eval_message(&m) {
@@ -373,16 +394,9 @@ impl<'a> Alias<'a> {
             match (const_bool(code.code()), kind) {
                 (Some(true), _) => {}
                 (Some(false), Kind::Error(_) | Kind::Assert) => {
-                    return Ok(Aliased::EvalError(
-                        "evaluating the ALIAS fails here: an Assert is FALSE, or a CASE has no true condition"
-                            .into(),
-                    ));
+                    return Ok(Aliased::EvalError(ALIAS_CHECK_FAILS.into()));
                 }
-                _ => {
-                    return Err(self.refusal(
-                        "its value depends on more than the state's variables and their successors",
-                    ));
-                }
+                _ => return Err(self.refusal(ALIAS_BEYOND)),
             }
         }
         let Some(fields) = v.clone().fields() else {
@@ -729,6 +743,33 @@ fn is_interval<'a>(g: &Gen<'a>, env: &Env<'a>, b: &'a Bound, depth: u32) -> bool
     !b.tuple && walk(g, env, &b.set, depth)
 }
 
+/// What stops an evaluation over a known state first, in evaluation order: the staging goes
+/// on past a failed check, so the value or later error it reaches is not TLC's
+pub enum FirstStop<'c> {
+    /// A check of this kind raising TLC's error fails
+    Raises(Kind),
+    /// A check raising TLC's error is not constant, so whether TLC raises it is unknown
+    Unsure(&'c crate::stage::Cond),
+    /// The model stops on its own limit where the staging went on with a placeholder
+    /// (`Kind::early_overflow`), such as a membership test in a set whose TLC form the
+    /// generator does not know: what TLC evaluates past it is unknown
+    Placeholder(&'c crate::stage::Cond),
+}
+
+/// The first check in `checks` that stops an evaluation over a known state, if any
+pub fn first_stop(checks: &[(crate::stage::Cond, Kind)]) -> Option<FirstStop<'_>> {
+    let (c, k) = checks
+        .iter()
+        .find(|(c, k)| (k.raises() || k.early_overflow()) && const_bool(c.code()) != Some(true))?;
+    Some(if k.early_overflow() {
+        FirstStop::Placeholder(c)
+    } else if const_bool(c.code()).is_none() {
+        FirstStop::Unsure(c)
+    } else {
+        FirstStop::Raises(*k)
+    })
+}
+
 /// The value of a check's condition the stager wrote over constants: `true` and `false`
 /// joined by `!`, `&`, `|`, `&&`, `||` and parentheses; None for anything that reads the
 /// state at run time
@@ -809,7 +850,7 @@ fn global_body<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
 }
 
 /// `v` as a constant, when every part of it is one
-fn fold(v: V) -> Option<CV> {
+pub fn fold(v: V) -> Option<CV> {
     Some(match v {
         V::C(c) => c,
         V::Rec(fs) => CV::rec(
@@ -825,6 +866,11 @@ fn fold(v: V) -> Option<CV> {
         V::Tup(xs) => CV::Tup(xs.into_iter().map(fold).collect::<Option<_>>()?),
         V::Elems(xs) => CV::set(xs.into_iter().map(fold).collect::<Option<_>>()?),
         V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
+        // a set read from a state variable is its members, as the trace prints it
+        V::X(sx) => match *sx {
+            SetX::Tagged { set, .. } => fold(*set)?,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -1017,6 +1063,19 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
         }
     }
     Ok(out)
+}
+
+/// Reads each state variable as `req["stored_sets"]`, the record of how TLC holds the sets
+/// it stores that the model's generation wrote, says, so an evaluation over a printed state,
+/// which lists every set, reads it as the model did. A request without one comes from a check
+/// no generation settled, whose printed sets are read as listed
+pub fn hold_stored_sets(g: &Gen, req: &Value) -> color_eyre::Result<()> {
+    if let Some(sets) = req.get("stored_sets").filter(|s| !s.is_null()) {
+        let sets: warpspec_trace::gen_meta::StoredSets = serde_json::from_value(sets.clone())
+            .map_err(|e| color_eyre::eyre::eyre!("the request's stored_sets: {e}"))?;
+        g.hold_stored_sets(&sets, &model_values(g));
+    }
+    Ok(())
 }
 
 /// The model values the cfg gives the constants, which a trace prints by name; a model value

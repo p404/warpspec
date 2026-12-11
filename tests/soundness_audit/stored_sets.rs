@@ -7,8 +7,10 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::counts;
-use crate::support::{check_all_modes, tier0_on};
+use crate::harness::{AUTO_COLD, counts};
+use crate::support::{
+    BACKENDS, between, check, check_all_modes, modes, stopped_counts, tier0_on, tlc, write_module,
+};
 
 /// The cfg every case here is checked with
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n t = A_t\n";
@@ -394,14 +396,352 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
             |at, code, v| errs_at_first_interval(at, code, v, STOP),
         );
     }
-    // both successors of the initial state fail the invariant, which TLC reports with exit 75
-    // as its second failure stops it while it fingerprints; the run stops at the first, as
-    // TLC's error and trace, with the exit of an invariant's error
+    // both successors of the initial state fail the invariant: TLC reports the first, with
+    // its trace, and exits 75 as its replay of the expansion raises the second one's error,
+    // in an `s` that is the interval `1..3` though the run prints it listed
     let name = "NextMemberIntervals";
     let tla = module(name, "s = 1..2", r"s' \in {1..2, 1..3}");
     check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        errs_at_first_interval(at, code, v, INV_ERROR)
+        errs_at_first_interval(at, code, v, (75, "error", "evaluation"));
+        // TLC: 2 states generated, 3 distinct states found, depth 2
+        assert_eq!(stopped_counts(v), (3, 2, 2), "{at}: {v}");
     });
+}
+
+/// The evaluations after a check rebuild a state from its printed text, which lists every
+/// set, and read each variable as the model holds it. `LazyCupReplay` stores the constant
+/// lazy `(SUBSET {1}) \cup (SUBSET {2})`, which a printed state cannot carry: TLC's replay
+/// raises testing `2` against it (exit 75), where reading it listed skipped to the later
+/// Assert (exit 14), so the run stops rather than guess. An ALIAS reads a variable holding
+/// an interval, and the primed `s'` of a function keyed by a set, as the model holds them:
+/// TLC prints `{1, 2}` for `s \cup {}` and `{{1}}` for `DOMAIN s'`. TLC 2.19's answers, from
+/// `tla2tools.jar`
+#[test]
+fn a_printed_state_is_read_as_the_model_holds_its_sets() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let name = "LazyCupReplay";
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES v, s\n{}\n====\n",
+        r#"Init == v = 0 /\ s = (SUBSET {1}) \cup (SUBSET {2})
+Next == v = 0 /\ v' \in {1, 2} /\ UNCHANGED s
+Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+    });
+
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
+    for (name, init, alias, shown) in [
+        (
+            "AliasInterval",
+            "s = 1..2",
+            r"A == [shown |-> s \cup {}, v |-> v]",
+            ["{1, 2}", "{1, 2}"],
+        ),
+        (
+            "AliasSetKeyed",
+            r"s = [k \in {{1}} |-> SUBSET {1}]",
+            r"A == [shown |-> DOMAIN s', v |-> v]",
+            ["{{1}}", "{{1}}"],
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\n{alias}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            // tier 0 prints an interval as TLC does, `1..2`, which the ALIAS's evaluation does
+            // not read back yet: it reports the ALIAS's error and prints the variables
+            if name == "AliasInterval" && at.contains(AUTO_COLD) {
+                assert!(v["alias"]["error"].is_string(), "{at}: {v}");
+                return;
+            }
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            for (state, shown) in trace.iter().zip(shown) {
+                assert_eq!(state["tla"]["shown"], shown, "{at}: {v}");
+            }
+        });
+    }
+
+    // ENABLED inside an ALIAS over a state holding an interval, a SUBSET, or a nested
+    // SUBSET accepts the tagged constant state without discarding its set representation
+    for (name, init, alias) in [
+        (
+            "AliasEnabledInterval",
+            "s = 1..2",
+            r"A == [ok |-> ENABLED (v' = v + 1), v |-> v]",
+        ),
+        (
+            "AliasEnabledSubset",
+            r"s = SUBSET {1}",
+            r"A == [ok |-> ENABLED (v' = v + 1 /\ {1} \in s), v |-> v]",
+        ),
+        (
+            "AliasEnabledNestedSubset",
+            r"s = [a |-> SUBSET {1}]",
+            r"A == [ok |-> ENABLED (v' = v + 1 /\ {1} \in s.a), v |-> v]",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\n{alias}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            // tier 0 prints an interval as `1..2`, which `--eval-alias` does not parse yet
+            if name == "AliasEnabledInterval" && at.contains(AUTO_COLD) {
+                assert!(v["alias"]["error"].is_string(), "{at}: {v}");
+                return;
+            }
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(
+                trace[0]["tla"],
+                json!({"ok": "TRUE", "v": "0"}),
+                "{at}: {v}"
+            );
+            assert_eq!(
+                trace[1]["tla"],
+                json!({"ok": "TRUE", "v": "1"}),
+                "{at}: {v}"
+            );
+        });
+    }
+
+    // reading a SUBSET variable inside ENABLED keeps its SubsetValue tag: testing a model
+    // value against it raises TLC's evaluation error (`_ALIASEvalError`) rather than FALSE
+    let name = "AliasEnabledSubsetTypeError";
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANTS m\nVARIABLES v, s\nInit == v = 0 /\\ s = SUBSET {{1}}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\nA == [ok |-> ENABLED (v' = 1 /\\ m \\in s), v |-> v]\n====\n"
+    );
+    let m_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\nCONSTANTS\n  m = m\n";
+    check_all_modes(dir.path(), name, &tla, m_cfg, |at, code, v| {
+        if at.contains(AUTO_COLD) {
+            return;
+        }
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["result"], "violation", "{at}: {v}");
+        assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert!(trace[0]["tla"]["_ALIASEvalError"].is_string(), "{at}: {v}");
+    });
+}
+
+/// Where the model stops on its own limit reading a variable that holds the constant lazy
+/// `(SUBSET {1}) \cup (SUBSET {2})`, every evaluation over a printed state stops there too,
+/// rather than go on past it as the staging's placeholder says. TLC raises testing `2`
+/// against that set in Next (`LazyNext`) and in the CONSTRAINT (`LazyConstraint`), exit 75,
+/// where going on took the `ELSE` branch to an integer past 32 bits (exit 255). TLC's ALIAS
+/// (`LazyAlias`) finds `{} \in s` and prints `x = TRUE` (exit 12), where going on reached
+/// the `Assert`: it refuses the ALIAS and prints the variables. The same holds where the
+/// first check that fails raises TLC's error: testing the model value `m` against `SUBSET {1}`
+/// in Next (`SubsetNext`) and in the CONSTRAINT (`SubsetConstraint`) raises it in TLC (exit
+/// 75), before the `ELSE` branch's overflow. A VIEW (`ViewSubset`) lists a set read from a
+/// variable, as TLC prints it once fingerprinted. TLC 2.19's answers, from `tla2tools.jar`
+#[test]
+fn an_evaluation_over_a_printed_state_stops_where_the_model_does() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let lazy = r"s = (SUBSET {1}) \cup (SUBSET {2})";
+    let next = r"Next == v = 0 /\ s' = s /\ v' = IF 2 \in s THEN 1 ELSE 2147483647 + 1";
+    let constraint = r"Next == v < 2 /\ s' = s /\ v' = v + 1
+C == IF v = 0 THEN TRUE ELSE IF 2 \in s THEN TRUE ELSE 2147483647 + 1 > 0";
+    let (subset, m) = (r"s = SUBSET {1}", "CONSTANTS\n  m = m\n");
+    let model = |body: &str| body.replace(r"2 \in s", r"m \in s");
+    for (name, cfg, init, body) in [
+        (
+            "LazyNext",
+            format!("INIT Init\nNEXT Next\n{m}"),
+            lazy,
+            next.to_string(),
+        ),
+        (
+            "LazyConstraint",
+            format!("INIT Init\nNEXT Next\nCONSTRAINT C\n{m}"),
+            lazy,
+            constraint.to_string(),
+        ),
+        (
+            "SubsetNext",
+            format!("INIT Init\nNEXT Next\n{m}"),
+            subset,
+            model(next),
+        ),
+        (
+            "SubsetConstraint",
+            format!("INIT Init\nNEXT Next\nCONSTRAINT C\n{m}"),
+            subset,
+            model(constraint),
+        ),
+    ] {
+        let tla = format!(
+            "EXTENDS Integers\nCONSTANTS m\nVARIABLES v, s\nInit == v = 0 /\\ {init}\n{body}"
+        );
+        write_module(d, name, &tla);
+        let cfg_path = d.join(format!("{name}.cfg"));
+        std::fs::write(&cfg_path, cfg).expect("write the cfg");
+        for backend in BACKENDS {
+            for (mode, extra) in ["exact", "compact", "spill"].iter().zip(modes(d, name)) {
+                // tier 0 runs no compact or spilled search, and gives the evaluations after
+                // its check no record of how it holds a variable's sets, so they read
+                // `SUBSET {1}` listed there yet
+                if backend == AUTO_COLD && (*mode != "exact" || init == subset) {
+                    continue;
+                }
+                let mut extra = extra.clone();
+                extra.push("--tlc-ints".into());
+                let (code, v) = check(&d.join(format!("{name}.tla")), &cfg_path, backend, &extra);
+                let at = format!("{name} {backend} {mode}");
+                assert_eq!(code, Some(75), "{at}: {v}");
+                assert_eq!(v["result"], "error", "{at}: {v}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            }
+        }
+    }
+
+    let name = "LazyAlias";
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLES v, s\nInit == v = 0 /\\ {lazy}\n{}\n====\n",
+        r#"Next == v = 0 /\ v' = 1 /\ s' = s
+Inv == v = 0
+A == [v |-> v, x |-> IF {} \in s THEN TRUE ELSE Assert(FALSE, "unexpected")]"#
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
+    check_all_modes(d, name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["result"], "violation", "{at}: {v}");
+        let why = v["alias"]["error"].as_str().unwrap_or_default();
+        assert!(why.contains("stops on its own limit"), "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert_eq!(
+            trace[1]["tla"],
+            json!({"v": "1", "s": "{{}, {1}, {2}}"}),
+            "{at}: {v}"
+        );
+    });
+
+    let name = "ViewSubset";
+    write_module(
+        d,
+        name,
+        r"VARIABLES v, s
+Init == v = 0 /\ s = SUBSET {1}
+Next == v = 0 /\ v' = 1 /\ s' = s
+Inv == v = 0
+V == [v |-> v, s |-> s]",
+    );
+    std::fs::write(
+        d.join(format!("{name}.cfg")),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n",
+    )
+    .expect("write the cfg");
+    for backend in BACKENDS {
+        let (code, out) = tlc(d, backend, &["-view", name]);
+        assert_eq!(code, Some(12), "{backend}: {out}");
+        let trace = between(&out, "State 1:", "states generated");
+        assert!(
+            trace.contains("[v |-> 0, s |-> {{}, {1}}]")
+                && trace.contains("[v |-> 1, s |-> {{}, {1}}]"),
+            "{backend}: {out}"
+        );
+    }
+}
+
+/// `s` holds `SUBSET {1}` at a key the model does not follow, so a printed state cannot read
+/// it as the model holds it, but neither does the model unless it reads `s`. An ALIAS
+/// (`UnreadAlias`) and a VIEW (`UnreadView`) over `v` alone print as TLC does (exit 12), and an
+/// invariant over `v` alone raises its Assert on a successor the CONSTRAINT prunes
+/// (`UnreadPruned`), exit 14, rather than refuse. TLC 2.19's answers, from `tla2tools.jar`
+#[test]
+fn a_variable_an_evaluation_never_reads_does_not_stop_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let vars = r"EXTENDS Integers, TLC
+VARIABLES v, s
+TypeOK == v \in 0..10000
+Init == v = 0 /\ s = [x \in {0} |-> SUBSET {1}]";
+    let next = r"Next == v < 10000 /\ v' = v + 1 /\ s' = [x \in {v} |-> SUBSET {1}]
+Inv == v /= 1";
+    let name = "UnreadAlias";
+    let tla = format!("---- MODULE {name} ----\n{vars}\n{next}\nA == [v |-> v]\n====\n");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nALIAS A\n";
+    check_all_modes(d, name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        let shown: Vec<&Value> = trace.iter().map(|s| &s["tla"]).collect();
+        assert_eq!(shown, [&json!({"v": "0"}), &json!({"v": "1"})], "{at}: {v}");
+    });
+
+    let name = "UnreadView";
+    write_module(d, name, &format!("{vars}\n{next}\nV == v"));
+    std::fs::write(
+        d.join(format!("{name}.cfg")),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nVIEW V\n",
+    )
+    .expect("write the cfg");
+    for backend in BACKENDS {
+        let (code, out) = tlc(d, backend, &["-view", name]);
+        assert_eq!(code, Some(12), "{backend}: {out}");
+        let trace = between(&out, "State 1:", "states generated");
+        let values: Vec<&str> = trace.lines().filter(|l| !l.starts_with("State")).collect();
+        assert_eq!(values[..2], ["0", "1"], "{backend}: {out}");
+    }
+
+    let name = "UnreadPruned";
+    let tla = format!(
+        "---- MODULE {name} ----\n{vars}\n{}\n====\n",
+        r#"Next == (v = 0 /\ v' = 1 /\ s' = [x \in {0} |-> SUBSET {1}])
+     \/ (v = 2 /\ v' = 3 /\ s' = [x \in {v} |-> SUBSET {1}])
+InvPruned == IF v = 0 THEN TRUE ELSE Assert(FALSE, "boom")
+C == v = 0"#
+    );
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT TypeOK\nINVARIANT InvPruned\n";
+    check_all_modes(d, name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(14), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+    });
+
+    // in `A \cdot B`, A overwrites the unreadable source variable `s` with a known value
+    // that B reads before overflowing 32-bit integers: `--explain-error` clears the source
+    // state's unreadable entries when switching to A's intermediate state, so B reports
+    // TLC's integer overflow (exit 255) rather than refusing on the source state's `s`
+    let name = "UnreadCdot";
+    write_module(
+        d,
+        name,
+        &format!(
+            "{vars}\n{}",
+            r#"A == v = 0 /\ v' = 1 /\ s' = [x \in {0} |-> {1}]
+B == v = 1 /\ v' = (IF s[0] = {1} THEN 2147483647 + 1 ELSE 2) /\ s' = s
+Next == (A \cdot B) \/ (v = 2 /\ v' = 3 /\ s' = [x \in {v} |-> SUBSET {1}])"#
+        ),
+    );
+    let cfg_path = d.join(format!("{name}.cfg"));
+    std::fs::write(&cfg_path, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n").expect("write the cfg");
+    for backend in BACKENDS {
+        for (mode, extra) in ["exact", "compact", "spill"].iter().zip(modes(d, name)) {
+            if backend == AUTO_COLD && *mode != "exact" {
+                continue;
+            }
+            let mut extra = extra.clone();
+            extra.push("--tlc-ints".into());
+            let (code, v) = check(&d.join(format!("{name}.tla")), &cfg_path, backend, &extra);
+            let at = format!("{name} {backend} {mode}");
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "int_overflow", "{at}: {v}");
+        }
+    }
 }
 
 /// A variable whose stored set representations join to `TaggedSet::Unknown` (such as `{}`

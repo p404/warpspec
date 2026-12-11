@@ -2609,6 +2609,7 @@ fn compile_staged(
         wide_forks,
         unrolled_members: g.unrolled_members.get(),
         subset_walk: g.subset_walk.get(),
+        stored_sets: g.stored_sets(),
     };
     notes.extend(g.builtins.take_notes());
     let report = Report {

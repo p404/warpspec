@@ -19,16 +19,15 @@
 //! `TupleValue` or a function over `1..n`) it does not show, are refused rather than printed
 //! some other way, and the CLI then stops rather than print the state's variables
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
 use warpspec_syntax::lower::{Ast, Def};
 
-use crate::alias::{Aliased, const_bool, print};
+use crate::alias::{Aliased, FirstStop, const_bool, first_stop, fold, print};
 use crate::const_eval::to_tlc_string;
 use crate::cv::CV;
-use crate::stage::{Cx, Gen, V};
+use crate::stage::{Cx, Gen, Over, V};
 
 /// The cfg's VIEW, as `-view` prints a state through it
 pub struct View {
@@ -94,12 +93,9 @@ impl View {
     }
 
     fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, Unprinted> {
-        let over: Rc<BTreeMap<String, V>> = Rc::new(
-            state
-                .iter()
-                .map(|(k, v)| (k.clone(), V::C(v.clone())))
-                .collect(),
-        );
+        // each variable read as the model read it, its sets held as TLC holds them; the VIEW
+        // refuses where it reads one whose places the model's reps do not follow
+        let over = Rc::new(g.read_printed_state(state.iter().map(|(k, v)| (k, v))));
         let v = self.eval(g, &over)?;
         let body = &self.def.body;
         let p = Printer { g, over };
@@ -144,7 +140,7 @@ impl View {
         }
     }
 
-    fn eval(&self, g: &Gen, over: &Rc<BTreeMap<String, V>>) -> Result<CV, Unprinted> {
+    fn eval(&self, g: &Gen, over: &Rc<Over>) -> Result<CV, Unprinted> {
         let name = &self.name;
         let cannot =
             |why: &str| Unprinted::Refused(format!("-view: VIEW {name} cannot be printed: {why}"));
@@ -152,13 +148,26 @@ impl View {
             over: Some(over.clone()),
             ..Default::default()
         };
-        let v =
-            g.ev(&mut cx, &None, &self.def.body).map_err(|m| {
-                match crate::cv::eval_message(&m) {
-                    Some(m) => Unprinted::Fails(m.to_string()),
-                    None => cannot(&m),
-                }
-            })?;
+        let v = g.ev(&mut cx, &None, &self.def.body);
+        // a check that stops the evaluation comes before the value or later error the staging
+        // went on to
+        match first_stop(&cx.checks) {
+            Some(FirstStop::Placeholder(c)) => {
+                return Err(cannot(&format!(
+                    "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
+                )));
+            }
+            Some(FirstStop::Raises(_) | FirstStop::Unsure(_)) => {
+                return Err(cannot(
+                    "evaluating it fails or depends on more than the state, where TLC's printing stops",
+                ));
+            }
+            None => {}
+        }
+        let v = v.map_err(|m| match crate::cv::eval_message(&m) {
+            Some(m) => Unprinted::Fails(m.to_string()),
+            None => cannot(&m),
+        })?;
         if let Some(m) = cx.failed.take() {
             return Err(Unprinted::Fails(m));
         }
@@ -171,12 +180,8 @@ impl View {
                 "evaluating it fails or depends on more than the state, where TLC's printing stops",
             ));
         }
-        match v {
-            V::C(c) => Ok(c),
-            _ => Err(cannot(
-                "its value depends on more than the state's variables",
-            )),
-        }
+        // a set read from a variable is its members, as the trace prints it
+        fold(v).ok_or_else(|| cannot("its value depends on more than the state's variables"))
     }
 }
 
@@ -267,7 +272,7 @@ fn normalized(v: &CV) -> Option<String> {
 /// What prints a VIEW's value over one state as TLC evaluated it
 struct Printer<'g, 'a> {
     g: &'g Gen<'a>,
-    over: Rc<BTreeMap<String, V>>,
+    over: Rc<Over>,
 }
 
 impl Printer<'_, '_> {

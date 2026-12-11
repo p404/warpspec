@@ -29,9 +29,11 @@ pub mod dynv;
 mod map;
 mod member;
 mod nested;
+mod stored;
 use member::{Members, Search};
 pub(crate) use nested::NestedReps;
 use nested::join_nested;
+pub(crate) use stored::Over;
 mod rec;
 mod set_build;
 mod words;
@@ -1277,10 +1279,17 @@ pub struct Cx {
     /// the TLC evaluation error that ends the branch: its later conjuncts are never evaluated,
     /// and the slot stops the run once its guards so far hold
     pub failed: Option<String>,
-    /// in the second action of `A \\cdot B`: the state A produced, which B's unprimed
-    /// variables read (`src` is then None, so nothing staged over the first state is reused);
-    /// also a known state staged as constants (`--eval-alias`, `--explain-error`)
-    pub over: Option<Rc<BTreeMap<String, V>>>,
+    /// index in `checks` of the check pushed for `failed`, so `--explain-error` tells an
+    /// earlier failing check apart from `failed`'s own
+    pub failed_check: Option<usize>,
+    /// Variables of a known unprimed state staged as constants (the first action's state in
+    /// `A \\cdot B`, or a printed state in `--eval-alias`, `--explain-error`, `VIEW`,
+    /// `_POSSIBLE`), paired with any variables of that state that could not be read as the
+    /// model holds them
+    pub over: Option<Rc<Over>>,
+    /// Primed variables of a printed next state that could not be read as the model holds
+    /// them, which `assigns` leaves out: reading one refuses
+    pub unreadable_next: Rc<BTreeMap<String, String>>,
     /// in the second action of `A \\cdot B`, which may not compose again
     pub cdot_second: bool,
     /// The index in `checks` from which they are raised inside an action composition
@@ -3831,6 +3840,19 @@ fn div_floor(x: i64, y: i64) -> Option<i64> {
 
 pub fn is_const(v: &V) -> bool {
     matches!(v, V::C(_))
+}
+
+/// Whether `v` holds no runtime expression — only constants and constant aggregates whose
+/// sets may carry how TLC holds them (`SetX::Tagged`), as [`Gen::read_printed`] builds
+fn is_known_const(v: &V) -> bool {
+    match v {
+        V::C(_) => true,
+        V::Rec(fs) => fs.iter().all(|(_, x)| is_known_const(x)),
+        V::Fun(kv) => kv.iter().all(|(_, x)| is_known_const(x)),
+        V::Tup(xs) => xs.iter().all(is_known_const),
+        V::X(sx) => matches!(sx.as_ref(), SetX::Tagged { set, .. } if is_known_const(set)),
+        _ => false,
+    }
 }
 
 /// Folds an aggregate whose parts are all constant into a constant
@@ -14328,6 +14350,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if cx.primed {
             cx.used_prime = true;
             cx.invalidate_held(v);
+            if let Some(why) = cx.unreadable_next.get(v) {
+                return Err(why.clone());
+            }
             return cx
                 .assigns
                 .get(v)
@@ -14343,7 +14368,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .ok_or_else(|| format!("{v} read before Init assigns it"));
         }
         if let Some(o) = &cx.over {
-            let x = o.get(v).cloned().ok_or_else(|| {
+            if let Some(why) = o.unreadable.get(v) {
+                return Err(why.clone());
+            }
+            let x = o.vals.get(v).cloned().ok_or_else(|| {
                 format!(
                     "{v} read in the second action of \\cdot, which the first leaves unassigned"
                 )
@@ -27852,14 +27880,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if !self
                 .vars
                 .iter()
-                .all(|v| cx.assigns.get(v).is_some_and(is_const))
+                .all(|v| cx.assigns.get(v).is_some_and(is_known_const))
             {
                 return Err("ENABLED in Init before it assigns every variable a constant".into());
             }
-            Some(Rc::new(cx.assigns.clone()))
+            Some(Rc::new(Over::vals(cx.assigns.clone())))
         } else {
             match &cx.over {
-                Some(o) if o.values().all(is_const) => Some(o.clone()),
+                Some(o) if o.vals.values().all(is_known_const) => Some(o.clone()),
                 Some(_) => return Err("ENABLED in the second action of \\cdot".into()),
                 None => None,
             }
@@ -28033,7 +28061,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             // B reads the state A built as its unprimed variables, one level deeper, and
             // nothing staged over the current state; errors in B stay guarded by `at`
-            let over = cx.over.replace(Rc::new(br.assigns.clone()));
+            let over = cx.over.replace(Rc::new(Over::vals(br.assigns.clone())));
             let src = cx.src.take();
             let memo = std::mem::take(&mut cx.memo);
             let levels = cx.step_levels;
@@ -28638,6 +28666,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             primed: cx.primed,
             assigns: cx.assigns.clone(),
             over: cx.over.clone(),
+            unreadable_next: cx.unreadable_next.clone(),
             fresh: cx.fresh.clone(),
             level: cx.level,
             ..Default::default()

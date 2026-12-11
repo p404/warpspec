@@ -19,9 +19,9 @@ use std::rc::Rc;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
-use crate::alias::{const_bool, model_values, parse_value};
+use crate::alias::{FirstStop, const_bool, first_stop, model_values, parse_value};
 use crate::cv::{CV, EvalErrorKind};
-use crate::stage::{Cx, Gen, Kind, Raise, V};
+use crate::stage::{Cx, Gen, Kind, Over, Raise, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 
@@ -125,10 +125,14 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         other => bail!("unknown site {other:?}"),
     };
     let models = model_values(&g);
-    // a variable the runner could not print is null: it is left out of the state, so the
+    // the state lists every set, so each variable is read as the model read it, through how
+    // the model's generation found TLC holds its sets
+    crate::alias::hold_stored_sets(&g, &req)?;
+    // a variable the runner could not print is null, and one whose places the model's reps do
+    // not follow cannot be read as the model did: each is left out of the state, so the
     // staging refuses the check only where it reads it
     let mut unknown: Vec<String> = Vec::new();
-    let mut parse_state = |field: &str| -> Result<BTreeMap<String, V>> {
+    let mut parse_state = |field: &str| -> Result<Over> {
         let s = req[field]
             .as_object()
             .ok_or_else(|| eyre!("no {field} in {}", input.display()))?;
@@ -139,22 +143,40 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                 g.vars
             );
         }
-        let mut out = BTreeMap::new();
+        let mut cvs = BTreeMap::new();
+        let mut unreadable = BTreeMap::new();
         for v in &g.vars {
+            let named = || match field {
+                "state" => v.clone(),
+                _ => format!("{field}.{v}"),
+            };
             if s[v].is_null() {
-                unknown.push(match field {
-                    "state" => v.clone(),
-                    _ => format!("{field}.{v}"),
-                });
+                unknown.push(named());
+                unreadable.insert(v.clone(), format!("{} could not be printed", named()));
                 continue;
             }
             let text = s[v]
                 .as_str()
                 .ok_or_else(|| eyre!("{v} is not given as TLA+ text or null"))?;
-            let cv = parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?;
-            out.insert(v.clone(), V::C(cv));
+            cvs.insert(
+                v.clone(),
+                parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?,
+            );
         }
-        Ok(out)
+        let mut over = g.read_printed_state(&cvs);
+        for (v, why) in std::mem::take(&mut over.unreadable) {
+            let named = match field {
+                "state" => v.clone(),
+                _ => format!("{field}.{v}"),
+            };
+            unreadable.insert(
+                v,
+                format!("{named} cannot be read as the model holds it: {why}"),
+            );
+            unknown.push(named);
+        }
+        over.unreadable = unreadable;
+        Ok(over)
     };
     let state = parse_state("state")?;
     let level = req["level"]
@@ -220,7 +242,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             None,
             None,
             Some(format!(
-                "the state's {} could not be printed, which the check may read: {m}",
+                "the state's {} could not be printed or read as the model holds it, which the check may read: {m}",
                 unknown.join(", ")
             )),
         ),
@@ -243,16 +265,27 @@ fn from_err(m: String) -> Found {
     }
 }
 
-/// First failed raising check in `checks`, if any, preserving evaluation order
+/// The refusal where the model stops on its own limit evaluating `what` at check `c`, before
+/// any error TLC raises there or later: TLC's error may lie at `c`, so which comes first is
+/// unknown
+fn stopped_first(what: &str, c: &crate::stage::Cond) -> Found {
+    Found::Refused(format!(
+        "the model stops on its own limit evaluating {what} there, where TLC may raise an error first: {c}"
+    ))
+}
+
+/// What the first check in `checks` that stops the invariant's evaluation gives, if any,
+/// preserving evaluation order ([`first_stop`])
 fn failed_check(checks: &[(crate::stage::Cond, Kind)]) -> Option<Found> {
-    let (c, k) = checks
-        .iter()
-        .find(|(c, k)| k.raises() && const_bool(c.code()) != Some(true))?;
-    if const_bool(c.code()).is_none() {
-        return Some(Found::Refused(format!(
-            "a check of the invariant is not constant: {c}"
-        )));
-    }
+    let k = match first_stop(checks)? {
+        FirstStop::Placeholder(c) => return Some(stopped_first("the invariant", c)),
+        FirstStop::Unsure(c) => {
+            return Some(Found::Refused(format!(
+                "a check of the invariant is not constant: {c}"
+            )));
+        }
+        FirstStop::Raises(k) => k,
+    };
     let (message, kind) = match k {
         Kind::Assert => (
             "The first argument of Assert evaluated to FALSE".to_string(),
@@ -287,7 +320,7 @@ fn next_error<'a>(
     (next, next_env): crate::act::Scoped<'a>,
     state_constraints: &[&'a Ast],
     action_constraints: &[&'a Ast],
-    state: BTreeMap<String, V>,
+    state: Over,
     level: i64,
 ) -> Found {
     let state = Rc::new(state);
@@ -311,6 +344,11 @@ fn next_error<'a>(
     // the ACTION_CONSTRAINTs and fingerprints it before Next builds the next, so a later
     // branch's error never comes before an earlier successor's
     for mut b in brs {
+        // a placeholder in a guard picks the branches the staging follows, so it decides
+        // before the guards do
+        if let Some(FirstStop::Placeholder(c)) = first_stop(&b.checks) {
+            return stopped_first("Next", c);
+        }
         // the guards the branch evaluated before it ended, all constants over a known state
         let mut held = true;
         for c in b.pre.iter().chain(&b.post) {
@@ -326,19 +364,25 @@ fn next_error<'a>(
         if !held {
             continue;
         }
-        if let Some(m) = b.failed {
-            return Found::Error {
-                message: m,
-                kind: EvalErrorKind::Core,
-            };
-        }
-        if b.checks
+        // a failed check recorded before the error that ended the branch (excluding the check
+        // pushed for `b.failed` itself) ran first
+        let earlier = match b.failed_check {
+            Some(i) => &b.checks[..i.min(b.checks.len())],
+            None => &b.checks[..],
+        };
+        if earlier
             .iter()
             .any(|(c, k)| k.raises() && const_bool(c.code()) == Some(false))
         {
             return Found::Refused(
                 "Next raises an error whose message the staging does not keep".into(),
             );
+        }
+        if let Some(m) = b.failed {
+            return Found::Error {
+                message: m,
+                kind: EvalErrorKind::Core,
+            };
         }
         // A's successor in `A \cdot B` is not explored, so no constraint applies
         if b.ghost {
@@ -364,7 +408,7 @@ fn next_error<'a>(
 fn successor_error<'a>(
     g: &Gen<'a>,
     b: &mut Cx,
-    state: &Rc<BTreeMap<String, V>>,
+    state: &Rc<Over>,
     state_constraints: &[&'a Ast],
     action_constraints: &[&'a Ast],
     level: i64,
@@ -389,6 +433,7 @@ fn successor_error<'a>(
     b.memo_clear();
     b.checks.clear();
     b.failed = None;
+    b.failed_check = None;
     match holds(g, b, action_constraints, "an ACTION_CONSTRAINT") {
         Ok(true) => {}
         Ok(false) => return None,
@@ -414,24 +459,29 @@ fn successor_error<'a>(
 /// the first that is false; what to report where one raises an error or is not constant
 fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<bool, Found> {
     for &c in cs {
-        let v = g.ev(cx, &None, c).map_err(from_err)?;
+        let v = g.ev(cx, &None, c);
+        // a check that stops the evaluation, recorded rather than decided, comes before the
+        // value or later error the staging went on to
+        match first_stop(&cx.checks) {
+            Some(FirstStop::Placeholder(chk)) => return Err(stopped_first(what, chk)),
+            Some(FirstStop::Unsure(chk)) => {
+                return Err(Found::Refused(format!(
+                    "a check of {what} is not constant: {chk}"
+                )));
+            }
+            Some(FirstStop::Raises(_)) => {
+                return Err(Found::Refused(format!(
+                    "{what} raises an error whose message the staging does not keep"
+                )));
+            }
+            None => {}
+        }
+        let v = v.map_err(from_err)?;
         if let Some(m) = cx.failed.take() {
             return Err(Found::Error {
                 message: m,
                 kind: EvalErrorKind::Core,
             });
-        }
-        // a check that raises TLC's error where it fails, recorded rather than decided
-        if let Some((chk, _)) = cx
-            .checks
-            .iter()
-            .find(|(chk, k)| k.raises() && const_bool(chk.code()) != Some(true))
-        {
-            return Err(Found::Refused(if const_bool(chk.code()).is_none() {
-                format!("a check of {what} is not constant: {chk}")
-            } else {
-                format!("{what} raises an error whose message the staging does not keep")
-            }));
         }
         // TLC expects a Boolean, and a value that is none is its error
         match g.expect_bool(cx, v).map_err(from_err)? {
@@ -449,12 +499,7 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
 }
 
 /// The error the CONSTRAINT raises on the generated successor `state`, at `level`
-fn constraint_error<'a>(
-    g: &Gen<'a>,
-    constraints: &[&'a Ast],
-    state: BTreeMap<String, V>,
-    level: i64,
-) -> Found {
+fn constraint_error<'a>(g: &Gen<'a>, constraints: &[&'a Ast], state: Over, level: i64) -> Found {
     let mut cx = Cx {
         over: Some(Rc::new(state)),
         level: Some(level),
@@ -472,13 +517,14 @@ fn constraint_error<'a>(
 fn action_constraint_error<'a>(
     g: &Gen<'a>,
     constraints: &[&'a Ast],
-    from: BTreeMap<String, V>,
-    state: BTreeMap<String, V>,
+    from: Over,
+    state: Over,
     level: i64,
 ) -> Found {
     let mut cx = Cx {
         over: Some(Rc::new(from)),
-        assigns: state,
+        assigns: state.vals,
+        unreadable_next: Rc::new(state.unreadable),
         level: Some(level),
         when: rt::When::Next,
         ..Default::default()
@@ -490,12 +536,7 @@ fn action_constraint_error<'a>(
 }
 
 /// The error invariant `body` raises on `state`, at `level`
-fn invariant_error<'a>(
-    g: &Gen<'a>,
-    body: &'a Ast,
-    state: BTreeMap<String, V>,
-    level: i64,
-) -> Found {
+fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> Found {
     let mut cx = Cx {
         over: Some(Rc::new(state)),
         level: Some(level),
