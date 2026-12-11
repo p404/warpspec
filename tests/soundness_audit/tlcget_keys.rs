@@ -149,3 +149,78 @@ fn an_invalid_key_fails_a_postcondition() {
         }
     }
 }
+
+/// Selecting a simulate-only `TLCGet("config")` field such as `sched` in BFS fails assumption
+/// evaluation with exit 10 (matching TLC) rather than refusing generation, and `POSTCONDITION`
+/// calling `TLCSet(42, TLCGet("generated"))` passes with exit 0 across backends
+#[test]
+fn tlcget_config_nonexistent_field_and_postcondition_tlcset() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (sched_tla, sched_cfg) = write_spec(
+        dir.path(),
+        "CfgSched",
+        r#"---- MODULE CfgSched ----
+EXTENDS TLC
+VARIABLE x
+ASSUME TLCGet("config").sched = "random"
+Init == x = 0
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+    );
+    let (post_tla, post_cfg) = write_spec(
+        dir.path(),
+        "PostTlcSet",
+        r#"---- MODULE PostTlcSet ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Post == TLCSet(42, TLCGet("generated"))
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
+    );
+    let extra = ["--tlc-ints".to_string()];
+    for backend in BACKENDS {
+        let (code, v) = check(&sched_tla, &sched_cfg, backend, &extra);
+        let at = format!("CfgSched {backend}: {v}");
+        assert_eq!(code, Some(10), "{at}");
+        assert_eq!(v["result"], "error", "{at}");
+        assert_eq!(v["error"]["kind"], "assumption", "{at}");
+
+        let (code, v) = check(&post_tla, &post_cfg, backend, &extra);
+        let at = format!("PostTlcSet {backend}: {v}");
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(v["stats"]["distinct"], 3, "{at}");
+        assert_eq!(v["stats"]["generated"], 3, "{at}");
+    }
+
+    // Named-register writes in POSTCONDITION must be immediately visible to TLCGet("all:named")
+    // in the same POSTCONDITION (both overwriting an ASSUME register and creating a new key),
+    // matching TLC's AbstractChecker.setAllValues across all CPU backends
+    let (post_named_tla, post_named_cfg) = write_spec(
+        dir.path(),
+        "PostNamedAll",
+        r#"---- MODULE PostNamedAll ----
+EXTENDS Naturals, TLC
+ASSUME TLCSet("s:k", 0)
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCSet("s:k", 1) /\ TLCSet("s:new", 7) /\ TLCGet("all:named")["s:k"][1] = 1 /\ TLCGet("all:named")["s:new"][1] = 7
+====
+"#,
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&post_named_tla, &post_named_cfg, backend, &extra);
+        let at = format!("PostNamedAll {backend}: {v}");
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(v["stats"]["distinct"], 1, "{at}");
+        assert_eq!(v["stats"]["generated"], 2, "{at}");
+    }
+}
