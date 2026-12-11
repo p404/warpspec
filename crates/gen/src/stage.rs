@@ -823,18 +823,22 @@ pub enum Kind {
 /// each the same code
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Raise {
-    /// TLC's evaluator raises it as a runtime exception (`util.Assert.fail`), such as a
-    /// function applied outside its domain or a CHOOSE with no witness: exit 75. A check
-    /// whose error the generator cannot trace to a standard module's operator says this too
+    /// TLC's evaluator raises it as a runtime exception (`util.Assert.fail` or
+    /// `FingerprintException`), such as a function applied outside its domain, a CHOOSE with
+    /// no witness, or a body error wrapped by `FcnLambdaValue.toFcnRcd`: exit 75
     Core,
     /// A standard module's operator raises it as an `EvalException` with the module's code
-    /// (`tlc2.module`), such as `\div` by zero, an integer past TLC's 32 bits, `Tail(<<>>)` or
-    /// `Len` of a function that is no sequence: exit 255
+    /// (`tlc2.module`), such as `\div` by zero, an integer past TLC's 32 bits, `Tail(<<>>)`,
+    /// `Len` of a function that is no sequence, or membership in `Nat`/`Int`/`STRING`/`Seq`:
+    /// exit 255
     Module,
     /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`): exit
     /// 151 on an initial state's liveness atom, exit 75 in `Next`, exit 255 on non-initial
     /// liveness atoms
     Undefined,
+    /// An evaluation error whose class (core exit 75 vs standard-module exit 255) the
+    /// generator cannot prove statically; BFS settles it with tier 0 or fails closed
+    Unknown,
 }
 
 /// Where TLC raises an error a filter's predicate raises, by the form TLC holds the filter in.
@@ -1221,6 +1225,50 @@ impl std::fmt::Display for Stmt {
         write!(f, "let {}: {} = {};", self.name, self.ty, self.expr)
     }
 }
+/// The TLC evaluation error that ended a staged branch, keeping its message and TLC exception
+/// class together so explain and witness passes never re-parse or default the class
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchFailure {
+    pub message: String,
+    pub kind: crate::cv::EvalErrorKind,
+}
+
+impl BranchFailure {
+    pub fn core(message: String) -> Self {
+        Self {
+            message,
+            kind: crate::cv::EvalErrorKind::Core,
+        }
+    }
+
+    pub fn from_eval(m: &str) -> Option<Self> {
+        Some(Self {
+            message: crate::cv::eval_message(m)?.to_string(),
+            kind: crate::cv::EvalErrorKind::of(m),
+        })
+    }
+
+    pub fn into_eval_error(self) -> String {
+        match self.kind {
+            crate::cv::EvalErrorKind::Module => crate::cv::module_error(self.message),
+            crate::cv::EvalErrorKind::Core | crate::cv::EvalErrorKind::Assert => {
+                crate::cv::eval_error(self.message)
+            }
+        }
+    }
+
+    pub fn check_kind(&self) -> Kind {
+        match self.kind {
+            crate::cv::EvalErrorKind::Assert => Kind::Assert,
+            crate::cv::EvalErrorKind::Module => Kind::Error(Raise::Module),
+            crate::cv::EvalErrorKind::Core if is_unassigned_prime_msg(&self.message) => {
+                Kind::Error(Raise::Undefined)
+            }
+            crate::cv::EvalErrorKind::Core => Kind::Error(Raise::Core),
+        }
+    }
+}
+
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
 #[derive(Clone, Default)]
 pub struct Cx {
@@ -1289,9 +1337,23 @@ pub struct Cx {
     pub check_owner: CheckOwner,
     /// While set, checks are appended unmerged, so truncating `checks` undoes them
     pub no_merge: bool,
-    /// How many checks were raised through `check`, and how many were pushed past it
+    /// How many checks were raised through `check`, how many of those are TLC errors/asserts,
+    /// and how many were pushed past `check`
     pub raised: usize,
+    pub raised_errors: usize,
     pub unlogged: usize,
+    /// While `Some(n)`, `Kind::Error(Raise::Module)` checks raised into `cx.checks` or outer
+    /// logs `i < n` are demoted to `Kind::Error(Raise::Core)` (TLC composite-set membership
+    /// wrapping inner exceptions in `FingerprintException`)
+    pub(crate) demote_module_since: Option<usize>,
+    /// While `Some(n)`, any raising check (`Kind::Error(_)` or `Kind::Assert`) raised into
+    /// `cx.checks` or outer logs `i < n` is demoted to `Kind::Error(Raise::Core)` (TLC
+    /// eager `FcnLambdaValue.toFcnRcd` wrapping body exceptions in `FingerprintException`)
+    pub(crate) demote_all_since: Option<usize>,
+    /// Evaluating under TLC's `FastTool` (no `setSource`, used for `-continue`'s own invariant
+    /// error class), where `FcnLambdaValue.toFcnRcd` does not wrap `Assert` in
+    /// `FingerprintException`
+    pub(crate) fast_tool: bool,
     /// How many `Kind::Truncated` checks were raised, so a guard can tell it read a value an
     /// Append past a CONSTRAINT cap cut short
     pub truncs: usize,
@@ -1342,7 +1404,7 @@ pub struct Cx {
     pub fn_depth: usize,
     /// the TLC evaluation error that ends the branch: its later conjuncts are never evaluated,
     /// and the slot stops the run once its guards so far hold
-    pub failed: Option<String>,
+    pub failed: Option<BranchFailure>,
     /// index in `checks` of the check pushed for `failed`, so `--explain-error` tells an
     /// earlier failing check apart from `failed`'s own
     pub failed_check: Option<usize>,
@@ -1481,6 +1543,20 @@ pub(crate) struct BranchSetReps {
     nested: HashMap<String, NestedReps>,
 }
 
+/// Whether TLC's `Tool.eval` eagerly materializes a `[x \in S |-> e]` constructor (`toFcnRcd`
+/// while `hasSource()` holds) or leaves it as a lazy `FcnLambdaValue`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DomEagerness {
+    /// Every bound set is statically known to be `Reducible` (`SetEnumValue` or
+    /// `IntervalValue`), so TLC calls `toFcnRcd()` immediately with `hasSource() == true`
+    Eager,
+    /// At least one bound set is statically known to be lazy (non-`Reducible`, e.g. `SUBSET`),
+    /// so TLC returns a lazy `FcnLambdaValue` whose `CallStackTool` copy drops `source`
+    Lazy,
+    /// No bound is known lazy, but at least one bound's reducibility is unknown statically
+    Unknown,
+}
+
 impl Cx {
     /// The effective predicate scope of scopes entered since `depth`
     pub(crate) fn pred_raise_since(&self, depth: usize) -> PredRaise {
@@ -1509,6 +1585,24 @@ impl Cx {
         r
     }
 
+    /// Demotes `kind` according to active `demote_all_since` / `demote_module_since` scopes.
+    /// `log_ix` is `None` for `self.checks` (outside every log) and `Some(i)` for `self.logs[i]`,
+    /// so inner memoized logs pushed after a scope began keep the undemoted check kind
+    pub(crate) fn demote_kind(&self, kind: Kind, log_ix: Option<usize>) -> Kind {
+        let in_all = self
+            .demote_all_since
+            .is_some_and(|s| log_ix.is_none_or(|i| i < s));
+        if in_all && kind.raises() {
+            return Kind::Error(Raise::Core);
+        }
+        let in_module = self
+            .demote_module_since
+            .is_some_and(|s| log_ix.is_none_or(|i| i < s));
+        if in_module && kind == Kind::Error(Raise::Module) {
+            return Kind::Error(Raise::Core);
+        }
+        kind
+    }
     /// Starts `stage` of a slot's build: the checks raised from here on are its own, and
     /// none merges into an earlier stage's, which runs elsewhere
     pub(crate) fn enter_stage(&mut self, stage: CheckStage) {
@@ -6356,13 +6450,107 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // an error decided on a value cut short is one TLC may not raise, as it reads the
         // whole value: the cut stops the run first
         if kind.raises() {
+            cx.raised_errors += 1;
             cx.raise_cuts_read_by(&ok);
         }
         self.log_check(cx, &ok, raw);
         // a check that one of its own guards states holds wherever it is evaluated
         if cx.conds.is_empty() || !cx.conds.contains(&ok) {
             let guard = self.conds_guard(cx);
-            self.add_check(cx, guard, ok, kind, false);
+            let check_kind = cx.demote_kind(kind, None);
+            self.add_check(cx, guard, ok, check_kind, false);
+        }
+    }
+
+    /// Evaluates `f` inside a TLC composite set's `member()` (`SUBSET`, `FuncSet`, `RecSet`,
+    /// `Product`, `Cup`, `Diff`, `\subseteq`), demoting standard-module errors to core
+    /// (`Raise::Core`, exit 75) while keeping inner memoized logs undemoted
+    pub(crate) fn demote_module<T>(&self, cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R<T>) -> R<T> {
+        let prev = cx.demote_module_since;
+        cx.demote_module_since = prev.or(Some(cx.logs.len()));
+        let r = f(cx);
+        cx.demote_module_since = prev;
+        r.map_err(crate::cv::demote_module_err)
+    }
+
+    /// How eagerly TLC evaluates `[x \in S |-> e]`'s body when constructing it outside a direct
+    /// application (`!EvalControl.isKeepLazy`)
+    pub(crate) fn func_dom_eagerness(
+        &self,
+        cx: &Cx,
+        env: &Env<'a>,
+        bounds: &'a [Bound],
+        sets: &[V],
+    ) -> DomEagerness {
+        let mut all_eager = true;
+        for (b, s) in bounds.iter().zip(sets) {
+            let syn = self.set_rep_in(cx, env, &b.set);
+            if self.v_set_rep(s) == SetRep::Lazy || syn == Some(SetRep::Lazy) {
+                return DomEagerness::Lazy;
+            }
+            let known_reducible = syn.is_some_and(SetRep::reducible)
+                || matches!(
+                    s,
+                    V::X(sx)
+                        if matches!(
+                            &**sx,
+                            SetX::Tagged {
+                                rep: TaggedSet::Interval | TaggedSet::EnumOrInterval,
+                                ..
+                            }
+                        )
+                );
+            if !known_reducible {
+                all_eager = false;
+            }
+        }
+        if all_eager {
+            DomEagerness::Eager
+        } else {
+            DomEagerness::Unknown
+        }
+    }
+
+    /// Evaluates a `[x \in S |-> e]` body when materializing the function:
+    /// - `Eager`: TLC's `Tool.eval` calls `FcnLambdaValue.toFcnRcd()` while `hasSource()` holds
+    ///   (except under `FastTool`), wrapping every body exception (`Module`, `Assert`, `Core`,
+    ///   `Undefined`) in `FingerprintException` (exit 75, `Raise::Core`)
+    /// - `Lazy` / `Unknown`: TLC may defer or skip body evaluation, or force it without
+    ///   `source`, so any body error is refused rather than misclassified
+    pub(crate) fn with_func_body<T>(
+        &self,
+        cx: &mut Cx,
+        eagerness: DomEagerness,
+        f: impl FnOnce(&mut Cx) -> R<T>,
+    ) -> R<T> {
+        match eagerness {
+            DomEagerness::Eager => {
+                if cx.fast_tool {
+                    return f(cx);
+                }
+                let prev = cx.demote_all_since;
+                cx.demote_all_since = prev.or(Some(cx.logs.len()));
+                let r = f(cx);
+                cx.demote_all_since = prev;
+                r.map_err(crate::cv::demote_all_err)
+            }
+            DomEagerness::Lazy | DomEagerness::Unknown => {
+                let raised_before = cx.raised_errors;
+                match f(cx) {
+                    Ok(v) if cx.raised_errors == raised_before => Ok(v),
+                    Ok(_) => Err(
+                        "an error in a function constructor whose domain may be lazy in TLC, \
+                         which TLC evaluates only where it is forced"
+                            .into(),
+                    ),
+                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Err(format!(
+                        "an error in a function constructor whose domain may be lazy in TLC, \
+                         which TLC evaluates only where it is forced: {}",
+                        crate::cv::unmarked(&m)
+                    )),
+                    Err(m) => Err(m),
+                }
+            }
         }
     }
 
@@ -6401,17 +6589,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // checks raised inside predicate scopes entered during this staging belong to it
             // and keep those scopes' mapping, while scopes active before it began map them
             // again at each reuse
-            let kind = cx.pred_raise_since(cx.logs[i].scope_depth).kind(kind);
+            let log_kind = cx.demote_kind(
+                cx.pred_raise_since(cx.logs[i].scope_depth).kind(kind),
+                Some(i),
+            );
             let inner = cx.conds[cx.logs[i].base..].to_vec();
             cx.logs[i].count += 1;
-            let key = (ok.to_string(), kind);
+            let key = (ok.to_string(), log_kind);
             match cx.logs[i].ix.get(&key).copied() {
                 // raised again under the same conds, it fails only where its entry, which runs
                 // first, already does, so it changes nothing, in any order
                 Some(j) if cx.logs[i].entries[j].0 == inner => {}
                 Some(j)
                     if cx.logs[i].merges_into(j)
-                        && (!cx.no_merge || cx.logs[i].same_kind_since(j, kind)) =>
+                        && (!cx.no_merge || cx.logs[i].same_kind_since(j, log_kind)) =>
                 {
                     // either set of conds raises it: one cond, their disjunction
                     let conj = |c: &[String]| {
@@ -6429,7 +6620,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     };
                     cx.logs[i].entries[j].0 = either;
                 }
-                _ => cx.logs[i].push((inner, key.0, kind)),
+                _ => cx.logs[i].push((inner, key.0, log_kind)),
             }
         }
         cx.raised += 1;
@@ -6516,12 +6707,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Records a check whose code already carries its guards, past the memo's log
     fn push_check(&self, cx: &mut Cx, c: String, kind: Kind) {
         cx.unlogged += 1;
-        self.add_check(cx, None, c, kind, false);
+        let check_kind = cx.demote_kind(kind, None);
+        if check_kind.raises() {
+            cx.raised_errors += 1;
+        }
+        self.add_check(cx, None, c, check_kind, false);
     }
 
     /// As [`Self::push_check`], returning the check's index in `cx.checks`
     fn push_check_ix(&self, cx: &mut Cx, c: String, kind: Kind) -> usize {
-        let key = (c.clone(), kind.class());
+        let check_kind = cx.demote_kind(kind, None);
+        let key = (c.clone(), check_kind.class());
         let before = cx.checks.len();
         self.push_check(cx, c, kind);
         if cx.checks.len() > before {
@@ -8940,7 +9136,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// on an argument that is no integer
     fn int_in(&self, cx: &mut Cx, v: V, not_int: impl FnOnce() -> Kind) -> R<V> {
         if let V::H(h) = &v {
-            return Ok(self.h_int(cx, h));
+            return Ok(self.h_int_with(cx, h, not_int()));
         }
         let V::E(u, c) = &v else { return Ok(v) };
         // an inferred universe nothing is stored into yet, as a sequence's elements are while
@@ -9601,7 +9797,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Cardinality(s)
     pub fn card(&self, cx: &mut Cx, s: &V) -> R<V> {
         if let V::H(h) = s {
-            let n = self.h_call(cx, "i64", "card", h);
+            let n = self.h_call_raising(cx, "i64", "card", h, Raise::Module);
             return Ok(self.ti(cx, n, Some((0, i32::MAX as i64))));
         }
         match s {
@@ -11696,6 +11892,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// x \in a described runtime set
     fn mem_x(&self, cx: &mut Cx, x: &V, sx: &SetX) -> R<V> {
+        if let SetX::Guarded(_) = sx {
+            return self.mem_guarded(cx, x, sx);
+        }
+        if let SetX::Tagged { set, rep } = sx {
+            return self.mem_tagged(cx, x, set, *rep);
+        }
+        // TLC's composite runtime sets (Cup, Cap, Diff, Subset, Product, FuncSet, RecSet,
+        // Filter) catch inner exceptions and wrap them in FingerprintException (exit 75)
+        self.demote_module(cx, |cx| self.mem_x_composite(cx, x, sx))
+    }
+
+    fn mem_x_composite(&self, cx: &mut Cx, x: &V, sx: &SetX) -> R<V> {
         use V::*;
         if let SetX::Cap(a, b) = sx {
             let in_a = self.mem(cx, x, a)?;
@@ -11723,9 +11931,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
             let not_b = self.not(cx, in_b)?;
             return self.and(cx, in_a, not_b);
-        }
-        if let SetX::Guarded(_) = sx {
-            return self.mem_guarded(cx, x, sx);
         }
         if let Map { .. } = x {
             return self.map_in_x(cx, x, sx);
@@ -11801,12 +12006,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// values are tested in order up to the first outside, so no later test raises an error
     fn mem_fcn_set(&self, cx: &mut Cx, x: &V, set: FcnSet) -> R<V> {
         use V::*;
-        // TLC's error where it is reached, unless membership is quiet (`holds`)
-        let stop = |cx: &mut Cx| Ok(self.shapeless(cx, x));
+        let is_seq = matches!(set, FcnSet::Seq(_));
+        // TLC's error where it is reached, unless membership is quiet (`holds`): Seq(S) throws
+        // a standard-module EvalException (exit 255), while Product/Fcns/Rcds throw core (75)
+        let stop_raise = if is_seq { Raise::Module } else { Raise::Core };
+        let stop = |cx: &mut Cx| Ok(self.shapeless_raising(cx, x, stop_raise));
         match x {
             Seq(t, code, repr) => return self.seq_in_fcn_set(cx, t, code, repr, set),
             C(c) if c.graph().is_none() && self.raising() => {
-                return c.outside_fn_set().map(|b| C(CV::Bool(b)));
+                return if is_seq {
+                    c.outside_seq_set()
+                } else {
+                    c.outside_fn_set()
+                }
+                .map(|b| C(CV::Bool(b)));
             }
             C(c) if c.graph().is_none() => return Ok(C(CV::Bool(false))),
             // a constant `<<>>` may stand for an empty function of another form, whose
@@ -11841,7 +12054,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(C(CV::Bool(false)));
                 }
                 let vs = in_order(&g);
-                self.mem_all(cx, vs.iter().zip(ss))
+                self.demote_module(cx, |cx| self.mem_all(cx, vs.iter().zip(ss)))
             }
             FcnSet::Product(_) if dom.ints => Ok(C(CV::Bool(false))),
             FcnSet::Rcds(fs) if dom.record => {
@@ -11852,10 +12065,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         _ => None,
                     })
                     .collect();
-                self.mem_rec_fields(cx, &rf, fs)
+                self.demote_module(cx, |cx| self.mem_rec_fields(cx, &rf, fs))
             }
             FcnSet::Seq(_) | FcnSet::Product(_) | FcnSet::Rcds(_) => stop(cx),
-            FcnSet::Fcns(d, c) => {
+            FcnSet::Fcns(d, c) => self.demote_module(cx, |cx| {
                 let keys = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
                 let same = match d {
                     C(d) => match crate::cv::fn_domain_eq(&keys, d, &self.order) {
@@ -11869,7 +12082,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 let vals = self.test_reached(cx, &same, |cx| self.mem_func_vals(cx, &g, c))?;
                 self.and(cx, same, vals)
-            }
+            }),
         }
     }
 
@@ -11880,7 +12093,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         use V::C;
         let (_, _, cap) = Self::seq_parts(t);
         match set {
-            FcnSet::Product(ss) => self.seq_in(cx, t, code, ss),
+            FcnSet::Product(ss) => self.demote_module(cx, |cx| self.seq_in(cx, t, code, ss)),
             FcnSet::Seq(e) => {
                 let len = self.seq_len(cx, t, code);
                 let mut acc = C(CV::Bool(true));
@@ -11913,7 +12126,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     match crate::cv::fn_domain_eq(&dom, d, &self.order) {
                         Ok(true) => {
                             let sets = vec![c.clone(); n];
-                            let hit = self.seq_in(cx, t, code, &sets)?;
+                            let hit =
+                                self.demote_module(cx, |cx| self.seq_in(cx, t, code, &sets))?;
                             acc = self.or(cx, acc, hit)?;
                         }
                         Ok(false) => {}
@@ -12119,7 +12333,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// x \subseteq y: every element x may hold is in y. An error TLC raises testing it is
     /// a check of the state that evaluates it, so it stops that state, not the generator
     pub fn subseteq(&self, cx: &mut Cx, x: &V, y: &V) -> R<V> {
-        match self.subseteq_raising(cx, x, y) {
+        match self.demote_module(cx, |cx| self.subseteq_raising(cx, x, y)) {
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && self.raising() => {
                 self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 Ok(V::C(CV::Bool(false)))
@@ -12691,11 +12905,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 // TLC's empty interval tests nothing
                 (_, Sym::Interval(lo, hi)) if hi < lo => C(CV::Bool(false)),
-                // TLC stops on a value of another kind
+                // Nat, Int, STRING throw a standard-module EvalException (exit 255); Interval
+                // throws a core error (exit 75)
+                (_, Sym::Int | Sym::Nat | Sym::Str) => self.shapeless_raising(cx, x, Raise::Module),
                 _ => self.shapeless(cx, x),
             },
-            // TLC tests the sets in order up to the first that holds x
-            Sym::Cup(ss) => {
+            // TLC tests the sets in order up to the first that holds x, wrapping inner
+            // exceptions in FingerprintException (exit 75)
+            Sym::Cup(ss) => self.demote_module(cx, |cx| {
                 let mut acc = C(CV::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;
@@ -12703,16 +12920,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         self.test_reached(cx, &reached, |cx| self.mem(cx, x, &C(s.clone())))?;
                     acc = self.or(cx, acc, inside)?;
                 }
-                acc
-            }
+                Ok(acc)
+            })?,
             // TLC tests membership in a lazy set without listing it
             Sym::Unlisted(inner) => self.mem(cx, x, &C(inner.clone()))?,
-            Sym::Diff(a, b) => {
+            Sym::Diff(a, b) => self.demote_module(cx, |cx| {
                 let inside = self.mem(cx, x, &C(a.clone()))?;
                 let out = self.test_reached(cx, &inside, |cx| self.mem(cx, x, &C(b.clone())))?;
                 let out = self.not(cx, out)?;
-                self.and(cx, inside, out)?
-            }
+                self.and(cx, inside, out)
+            })?,
             Sym::Perms(_) => {
                 return Err(format!(
                     "membership of a runtime value in {}, which is too large to list",
@@ -12788,7 +13005,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let fs: Vec<(String, V)> =
                     fs.iter().map(|(n, s)| (n.clone(), C(s.clone()))).collect();
                 match x {
-                    Var(..) => self.var_in_rec_set(cx, x, &fs)?,
+                    Var(..) => self.demote_module(cx, |cx| self.var_in_rec_set(cx, x, &fs))?,
                     _ => self.mem_fcn_set(cx, x, FcnSet::Rcds(&fs))?,
                 }
             }
@@ -18828,7 +19045,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     c.clone()
                 };
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 Ok(V::C(CV::Int(1)))
             }
             Err(m)
@@ -20239,9 +20456,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ("IsABag", [b]) if self.natives.contains("IsABag") => self.is_a_bag(cx, b),
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
             ("Not", [n]) if self.natives.contains("Not") => self.bit_not(cx, n),
-            // an interned value is finite, and Cardinality raises TLC's error on a non-set
+            // an interned value is finite, and IsFiniteSet raises FiniteSets' module error on a
+            // non-set
             ("IsFiniteSet", [V::H(h)]) => {
-                self.h_call(cx, "i64", "card", h);
+                self.h_call_raising(cx, "i64", "card", h, Raise::Module);
                 Ok(V::C(CV::Bool(true)))
             }
             ("IsFiniteSet", [x]) => Ok(V::C(CV::Bool(self.is_finite_v(x)?))),
@@ -21905,7 +22123,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ok(raw) => raw,
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                 let ok = self.not(cx, inside)?;
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 return Ok(V::Seq(t.clone(), c.to_string(), repr.clone()));
             }
             Err(m) => return Err(m),
@@ -23667,7 +23885,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(upd) => self.select(cx, hit, upd, old),
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                         let ok = self.not(cx, hit.clone())?;
-                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                        self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                         Ok(old)
                     }
                     Err(m) => Err(m),
@@ -25029,7 +25247,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let hi_v = if matches!(lo_v, V::C(CV::Int(1))) {
                 let n = self.int_of(cx, hi_v)?;
                 if matches!(n, V::I(_)) {
-                    let v = self.seq_cons_of(cx, env, name, n, body)?;
+                    let v = self.with_func_body(cx, DomEagerness::Eager, |cx| {
+                        self.seq_cons_of(cx, env, name, n, body)
+                    })?;
                     cx.lazy_dom = None;
                     return Ok(v);
                 }
@@ -25096,9 +25316,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<V> {
         use V::C;
         let one_group = matches!(bounds, [b] if b.tuple || b.names.len() == 1);
-        let is_lazy = bounds.iter().zip(&sets).any(|(b, s)| {
-            self.v_set_rep(s) == SetRep::Lazy || self.set_rep(env, &b.set) == Some(SetRep::Lazy)
-        });
+        let eagerness = self.func_dom_eagerness(cx, env, bounds, &sets);
+        let is_lazy = eagerness == DomEagerness::Lazy;
         let part_sets = || -> Vec<V> {
             let mut out = Vec::new();
             for (b, s) in bounds.iter().zip(&sets) {
@@ -25150,7 +25369,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             for (e2, g, _) in combos {
                 picked.push((self.bound_key(&e2, bounds), g, e2));
             }
-            let v = self.map_cons(cx, picked, body, repr)?;
+            let v =
+                self.with_func_body(cx, eagerness, |cx| self.map_cons(cx, picked, body, repr))?;
             cx.lazy_dom = is_lazy.then(|| LazyDom::Lambda {
                 parts: part_sets(),
                 entries: Vec::new(),
@@ -25158,7 +25378,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Ok(v);
         }
         // a domain whose members are known only at run time, such as a sparse set's
-        if let Some(v) = self.rtfun_cons(cx, bounds, &sets, &combos, body)? {
+        if let Some(v) = self.with_func_body(cx, eagerness, |cx| {
+            self.rtfun_cons(cx, bounds, &sets, &combos, body)
+        })? {
             cx.lazy_dom = is_lazy.then(|| LazyDom::Lambda {
                 parts: part_sets(),
                 entries: Vec::new(),
@@ -25170,18 +25392,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         let mut nested = Vec::new();
         let mut entries = Vec::new();
-        for (e2, _, _) in combos {
-            let k = self.bound_key(&e2, bounds);
-            let val = self.ev(cx, &e2, body)?;
-            if let Some(ld) = cx.lazy_dom.take() {
-                nested.push((k.clone(), ld));
+        self.with_func_body(cx, eagerness, |cx| {
+            for (e2, _, _) in combos {
+                let k = self.bound_key(&e2, bounds);
+                let val = self.ev(cx, &e2, body)?;
+                if let Some(ld) = cx.lazy_dom.take() {
+                    nested.push((k.clone(), ld));
+                }
+                let vo = std::mem::take(&mut cx.fn_origins);
+                if !vo.is_empty() {
+                    entries.push((k.clone(), vo));
+                }
+                kv.push((k, val));
             }
-            let vo = std::mem::take(&mut cx.fn_origins);
-            if !vo.is_empty() {
-                entries.push((k.clone(), vo));
-            }
-            kv.push((k, val));
-        }
+            Ok(())
+        })?;
         kv.sort_by(|a, b| a.0.cmp(&b.0));
         // TLC keeps an interval domain, which decides how the function compares, so
         // a function on a set that happens to be 1..n is no tuple
@@ -27232,7 +27457,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         Ok(pair) => Ok(Some(pair)),
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                             let ok = self.not(cx, cond.clone())?;
-                            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                            self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                             Ok(None)
                         }
                         Err(m) => Err(m),
@@ -27716,25 +27941,36 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub(crate) fn set_rep(&self, env: &Env<'a>, s: &'a Ast) -> Option<SetRep> {
         /// The most expressions followed into
         const MAX_DEPTH: u32 = 32;
-        self.set_rep_at(env, s, MAX_DEPTH)
+        self.set_rep_at(None, env, s, MAX_DEPTH)
     }
 
-    fn set_rep_at(&self, env: &Env<'a>, s: &'a Ast, depth: u32) -> Option<SetRep> {
+    /// Like [`Gen::set_rep`], also using the current evaluation context `cx` to recognize
+    /// `DOMAIN v` on an already-fingerprinted state variable `v`
+    pub(crate) fn set_rep_in(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast) -> Option<SetRep> {
+        const MAX_DEPTH: u32 = 32;
+        self.set_rep_at(Some(cx), env, s, MAX_DEPTH)
+    }
+
+    fn set_rep_at(&self, cx: Option<&Cx>, env: &Env<'a>, s: &'a Ast, depth: u32) -> Option<SetRep> {
         let depth = depth.checked_sub(1)?;
         let Some((s, env)) = self.set_form_env(env, s) else {
             return self.cfg_set_rep(env, s);
         };
-        let rep = |x: &'a Ast| self.set_rep_at(&env, x, depth);
+        let rep = |x: &'a Ast| self.set_rep_at(cx, &env, x, depth);
         Some(match s {
             Ast::SetEnum(_) | Ast::SetMap(..) => SetRep::Enum,
             Ast::Bin("..", ..) => SetRep::Interval,
             Ast::Prefix("SUBSET", _) | Ast::Product(_) | Ast::RecordSet(_) | Ast::FuncSet(..) => {
                 SetRep::Lazy
             }
+            Ast::Prefix("DOMAIN", f) => self.fn_dom_rep_at(cx, &env, f, depth)?,
             // UnionValue.union lists a literal of literals, and keeps any other set lazily
             Ast::Prefix("UNION", ss) => match self.set_form_env(&env, ss)? {
                 (Ast::SetEnum(xs), e) => {
-                    let reps: Vec<_> = xs.iter().map(|x| self.set_rep_at(&e, x, depth)).collect();
+                    let reps: Vec<_> = xs
+                        .iter()
+                        .map(|x| self.set_rep_at(cx, &e, x, depth))
+                        .collect();
                     if reps.iter().all(|r| *r == Some(SetRep::Enum)) {
                         SetRep::Enum
                     } else if reps
@@ -27754,7 +27990,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             e = bind(&e, name, Bind::Val(V::C(CV::Bool(false))));
                         }
                     }
-                    match self.set_rep_at(&e, x, depth)? {
+                    match self.set_rep_at(cx, &e, x, depth)? {
                         SetRep::Enum => SetRep::Enum,
                         SetRep::Interval | SetRep::Lazy => SetRep::Lazy,
                         SetRep::EnumOrInterval => return None,
@@ -27780,7 +28016,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::If(_, x, y) => rep(x)?.join(rep(y)?)?,
             Ast::Let(defs, body) => {
                 let e2 = self.bind_let(&env, defs);
-                return self.set_rep_at(&e2, body, depth);
+                return self.set_rep_at(cx, &e2, body, depth);
             }
             Ast::Case(arms, other) => {
                 let mut out: Option<SetRep> = None;
@@ -27802,7 +28038,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::Apply(n, args) => {
                 if let Ok(Some((body, call_env))) = self.user_call(&env, n, args) {
-                    return self.set_rep_at(&call_env, body, depth);
+                    return self.set_rep_at(cx, &call_env, body, depth);
                 }
                 if n.strip_prefix(STANDARD).unwrap_or(n) == "Permutations" && args.len() == 1 {
                     SetRep::Enum
@@ -27818,21 +28054,147 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             fenv = bind(&fenv, name, Bind::Val(V::C(CV::Bool(false))));
                         }
                     }
-                    return self.set_rep_at(&fenv, body, depth);
+                    return self.set_rep_at(cx, &fenv, body, depth);
                 }
                 (Ast::Tuple(xs), tenv) if let [Ast::Num(k)] = args.as_slice() => {
                     let idx = usize::try_from(*k - 1).ok()?;
-                    return self.set_rep_at(&tenv, xs.get(idx)?, depth);
+                    return self.set_rep_at(cx, &tenv, xs.get(idx)?, depth);
                 }
                 _ => return None,
             },
             Ast::Field(r, field) => match self.set_form_env(&env, r)? {
                 (Ast::Record(fs), renv) => {
                     let (_, rhs) = fs.iter().find(|(n, _)| n == field)?;
-                    return self.set_rep_at(&renv, rhs, depth);
+                    return self.set_rep_at(cx, &renv, rhs, depth);
                 }
                 _ => return None,
             },
+            _ => return None,
+        })
+    }
+
+    /// How TLC holds `DOMAIN f`, reached through definitions and call arguments: `TupleValue`
+    /// (`Interval`), `RecordValue` (`Enum`), materialized `FcnRcdValue` (`EnumOrInterval`), or
+    /// an unforced `FcnLambdaValue`'s own domain (`Lazy` for multi-argument domains)
+    fn fn_dom_rep_at(
+        &self,
+        cx: Option<&Cx>,
+        env: &Env<'a>,
+        f: &'a Ast,
+        depth: u32,
+    ) -> Option<SetRep> {
+        let depth = depth.checked_sub(1)?;
+        let Some((f, env)) = self.set_form_env(env, f) else {
+            const MAX_NAMES: usize = 32;
+            let (mut cur, mut cur_env) = (f, env.clone());
+            for _ in 0..MAX_NAMES {
+                let Ast::Ident(n) = cur else {
+                    return None;
+                };
+                if let Some(fr) = lookup_frame(&cur_env, n) {
+                    match &fr.b {
+                        Bind::Val(v) => {
+                            return match v {
+                                V::Rec(..) | V::C(CV::Rec(..)) => Some(SetRep::Enum),
+                                V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => {
+                                    Some(SetRep::Interval)
+                                }
+                                _ => None,
+                            };
+                        }
+                        Bind::Lazy(a, e, _) => {
+                            cur = a;
+                            cur_env = e.clone();
+                            continue;
+                        }
+                        Bind::Op([], _, body, e) => {
+                            cur = body;
+                            cur_env = e.clone();
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+                let r = self.resolve_subst(n)?;
+                if self.vars.iter().any(|v| v == r) {
+                    // An unprimed state variable from an already-fingerprinted state has had
+                    // any FcnLambdaValue forced by fingerPrint() -> toFcnRcd(), unless VIEW
+                    // may omit it from fingerprinting.
+                    let fingerprinted = cx.is_some_and(|cx| {
+                        !cx.primed
+                            && !cx.init
+                            && cx.over.is_none()
+                            && !cx.pre_fingerprint
+                            && !self.has_view
+                    });
+                    return fingerprinted.then_some(SetRep::EnumOrInterval);
+                }
+                if let Some(c) = self.consts.get(r) {
+                    return match c {
+                        CV::Rec(_) => Some(SetRep::Enum),
+                        CV::Tup(_) => Some(SetRep::Interval),
+                        _ => None,
+                    };
+                }
+                (cur, cur_env) = self.nullary_body(&cur_env, n)?;
+            }
+            return None;
+        };
+        Some(match f {
+            Ast::Tuple(_) | Ast::Bin("\\o", ..) => SetRep::Interval,
+            Ast::Record(_) => SetRep::Enum,
+            Ast::Bin(":>" | "@@", ..) => SetRep::EnumOrInterval,
+            Ast::Except(base, _) => self.fn_dom_rep_at(cx, &env, base, depth)?,
+            Ast::FuncCons(bounds, _) => {
+                if bounds.iter().all(|b| {
+                    self.set_rep_at(cx, &env, &b.set, depth)
+                        .is_some_and(SetRep::reducible)
+                }) {
+                    SetRep::EnumOrInterval
+                } else if bounds.len() == 1 && bounds[0].names.len() == 1 && !bounds[0].tuple {
+                    self.set_rep_at(cx, &env, &bounds[0].set, depth)?
+                } else {
+                    SetRep::Lazy
+                }
+            }
+            Ast::If(_, a, b) => self
+                .fn_dom_rep_at(cx, &env, a, depth)?
+                .join(self.fn_dom_rep_at(cx, &env, b, depth)?)?,
+            Ast::Let(defs, body) => {
+                let e2 = self.bind_let(&env, defs);
+                return self.fn_dom_rep_at(cx, &e2, body, depth);
+            }
+            Ast::Case(arms, other) => {
+                let mut out: Option<SetRep> = None;
+                for (_, body) in arms {
+                    let r = self.fn_dom_rep_at(cx, &env, body, depth)?;
+                    out = Some(match out {
+                        Some(o) => o.join(r)?,
+                        None => r,
+                    });
+                }
+                if let Some(o) = other {
+                    let r = self.fn_dom_rep_at(cx, &env, o, depth)?;
+                    out = Some(match out {
+                        Some(prev) => prev.join(r)?,
+                        None => r,
+                    });
+                }
+                out?
+            }
+            Ast::Apply(n, args) => {
+                if let Ok(Some((body, call_env))) = self.user_call(&env, n, args) {
+                    return self.fn_dom_rep_at(cx, &call_env, body, depth);
+                }
+                if matches!(
+                    n.strip_prefix(STANDARD).unwrap_or(n),
+                    "Tail" | "Append" | "SubSeq" | "SelectSeq" | "SortSeq"
+                ) {
+                    SetRep::Interval
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         })
     }
@@ -27863,6 +28225,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             } else {
                 let r = self.resolve_subst(n)?;
+                if r == "BOOLEAN" {
+                    return Some(SetRep::Enum);
+                }
                 if self.vars.iter().any(|v| v == r) {
                     return match self.var_set_rep(r) {
                         VarSetRep::Empty | VarSetRep::Enum => Some(SetRep::Enum),
@@ -28113,10 +28478,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // over a state held as constants, a branch that fails wherever the search reaches
             // it is TLC's error here, which no check at run time is left to raise
             if known_state
-                && let Some(m) = &b.failed
+                && let Some(f) = &b.failed
                 && matches!(self.and(cx, g.clone(), open.clone())?, V::C(CV::Bool(true)))
             {
-                return Err(crate::cv::eval_error(m.clone()));
+                return Err(f.clone().into_eval_error());
             }
             for (c, k) in self.witness_checks(cx, &b, &g, &open)? {
                 self.push_check(cx, c, k);
@@ -28271,13 +28636,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             oks.push((format!("!({reached}) || ({ok})"), k.stopping()));
         }
         let all = bv(&self.and(out, gd.clone(), open.clone())?)?;
-        if let Some(m) = &b.failed {
-            let raise = if is_unassigned_prime_msg(m) {
-                Raise::Undefined
-            } else {
-                Raise::Core
-            };
-            oks.push((format!("!({all}) || (false)"), Kind::Error(raise)));
+        if let Some(f) = &b.failed {
+            oks.push((format!("!({all}) || (false)"), f.check_kind()));
         }
         for (ok, k) in &b.checks {
             if matches!(k, Kind::Overflow(_))
@@ -28509,7 +28869,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     c.clone()
                 };
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 Ok(Operand::One(
                     Held::Listed,
                     UnionSide::Val(V::C(CV::Set(vec![]))),
@@ -28567,7 +28927,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.mem(cx, x, &v)
                 }
             },
-            UnionSide::Cup(l, r, swap) => {
+            UnionSide::Cup(l, r, swap) => self.demote_module(cx, |cx| {
                 let (first, second) = if *swap { (r, l) } else { (l, r) };
                 let m1 = self.mem_union_side(cx, x, first)?;
                 if matches!(m1, V::C(CV::Bool(true))) {
@@ -28576,13 +28936,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let miss = self.not(cx, m1.clone())?;
                 let m2 = self.test_reached(cx, &miss, |cx| self.mem_union_side(cx, x, second))?;
                 self.or(cx, m1, m2)
-            }
-            UnionSide::Diff(a, b) => {
+            }),
+            UnionSide::Diff(a, b) => self.demote_module(cx, |cx| {
                 let ma = self.mem_union_side(cx, x, a)?;
                 let mb = self.test_reached(cx, &ma, |cx| self.mem_union_side(cx, x, b))?;
                 let nb = self.not(cx, mb)?;
                 self.and(cx, ma, nb)
-            }
+            }),
             UnionSide::Arms(c, t, f) => {
                 let mt = self.test_reached(cx, c, |cx| self.mem_union_side(cx, x, t))?;
                 let nc = self.not(cx, c.clone())?;
@@ -29193,7 +29553,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // TLC's error where the element is reached, and the test stops there
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && matches!(reach, V::B(_)) => {
                     let ok = self.not(cx, reach)?;
-                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                    self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                     V::C(CV::Bool(false))
                 }
                 Err(m) => return Err(m),
@@ -29228,7 +29588,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         let side = self.eval_cup_side(cx, (s1, &senv), (s2, &senv))?;
         let V::C(p) = &x else {
-            return self.all_inside(cx, &x, |cx, e| self.mem_union_side(cx, e, &side).map(Some));
+            return self.demote_module(cx, |cx| {
+                self.all_inside(cx, &x, |cx, e| self.mem_union_side(cx, e, &side).map(Some))
+            });
         };
         // TLC sorts `a` first, which stops on two elements it cannot compare
         let ps = p.elems()?;
@@ -29241,11 +29603,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 "{p} \\subseteq a union: the order TLC tests its elements in is not known"
             ));
         };
-        let mut acc = V::C(CV::Bool(true));
-        for e in sorted {
-            let m = self.test_reached(cx, &acc, |cx| self.mem_union_side(cx, &V::C(e), &side))?;
-            acc = self.and(cx, acc, m)?;
-        }
+        let acc = self.demote_module(cx, |cx| {
+            let mut acc = V::C(CV::Bool(true));
+            for e in sorted {
+                let m =
+                    self.test_reached(cx, &acc, |cx| self.mem_union_side(cx, &V::C(e), &side))?;
+                acc = self.and(cx, acc, m)?;
+            }
+            Ok(acc)
+        })?;
         Ok(Some(acc))
     }
 
@@ -29260,7 +29626,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Some(pair) => pair,
             None => return Ok(None),
         };
-        let r = self.all_inside(cx, &x, |cx, e| self.mem_through(cx, env, e, s))?;
+        let r = self.demote_module(cx, |cx| {
+            self.all_inside(cx, &x, |cx, e| self.mem_through(cx, env, e, s))
+        })?;
         if r.is_some() && !x_orig.is_empty() && !self.is_const_empty(&x) {
             self.record_set_sort_norm(cx, &x, &x_orig)?;
             self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
@@ -29311,8 +29679,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match s {
             Ast::Prefix("SUBSET", y) => {
                 if self.set_syntax(env, y) {
-                    // every element of x is in y
-                    return self.all_inside(cx, x, |cx, e| mem_in(cx, env, e, y).map(Some));
+                    // every element of x is in y (`SubsetValue.member` demotes inner module errors)
+                    return self.demote_module(cx, |cx| {
+                        self.all_inside(cx, x, |cx, e| mem_in(cx, env, e, y).map(Some))
+                    });
                 }
                 // x \in SUBSET y is a SubsetValue test, keeping non-set and sort checks
                 let yv = self.ev(cx, env, y)?;
@@ -29337,7 +29707,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(Some(self.and(cx, inside, p)?))
                 })
                 .map_err(as_core_error),
-            Ast::FuncSet(d, c) => self.mem_fn_set(cx, env, x, d, c, &mem_in).map(Some),
+            Ast::FuncSet(d, c) => self
+                .demote_module(cx, |cx| self.mem_fn_set(cx, env, x, d, c, &mem_in))
+                .map(Some),
             Ast::Ident(n) => match self.global_set_def(env, n) {
                 Some(body) => self.mem_through(cx, &None, x, body),
                 None => Ok(None),
@@ -30231,6 +30603,7 @@ pub(crate) fn eval_error_check_kind(m: &str) -> Kind {
     match crate::cv::EvalErrorKind::of(m) {
         crate::cv::EvalErrorKind::Assert => Kind::Assert,
         crate::cv::EvalErrorKind::Module => Kind::Error(Raise::Module),
+        crate::cv::EvalErrorKind::Core if is_unassigned_prime(m) => Kind::Error(Raise::Undefined),
         crate::cv::EvalErrorKind::Core => Kind::Error(Raise::Core),
     }
 }

@@ -364,8 +364,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         args: &str,
         raise: crate::stage::Raise,
     ) -> String {
+        self.h_call_kind(cx, ty, f, args, Kind::Error(raise))
+    }
+
+    /// [`Self::h_call`] recording a check of explicit `kind` (evaluation error or encoding limit)
+    pub fn h_call_kind(&self, cx: &mut Cx, ty: &str, f: &str, args: &str, kind: Kind) -> String {
         let t = self.h_try(cx, ty, f, args);
-        self.check(cx, format!("{t}.1"), Kind::Error(raise));
+        self.check(cx, format!("{t}.1"), kind);
         self.t(cx, ty, format!("{t}.0"))
     }
 
@@ -815,11 +820,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             && self.tests_lazily(&c)?
         {
             let l = self.h_lazy(&c)?;
-            return Ok(V::B(self.h_call(
+            let raise = lazy_mem_raise(&c);
+            return Ok(V::B(self.h_call_raising(
                 cx,
                 "bool",
                 "mem_lazy",
                 &format!("{xh}, {l}"),
+                raise,
             )));
         }
         let sh = self.lift(cx, s)?;
@@ -932,9 +939,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(V::H(self.h_call(cx, "u32", f, &format!("{x}, {y}"))))
     }
 
-    /// The integer a handle holds
-    pub fn h_int(&self, cx: &mut Cx, h: &str) -> V {
-        let i = self.h_call(cx, "i64", "get_int", h);
+    /// The integer a handle holds, raising `kind` if the handle is not an integer
+    pub fn h_int_with(&self, cx: &mut Cx, h: &str, kind: Kind) -> V {
+        let i = self.h_call_kind(cx, "i64", "get_int", h, kind);
         // its range is unknown, as an arithmetic result's can be, so storing it into a packed
         // variable widens that variable from what Next is seen to reach rather than to all
         // of TLC's integers
@@ -996,36 +1003,45 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Err("an action inside a quantifier over a set of interned values".into());
         }
         cx.vars_read.extend(sub.vars_read);
-        // one flag for each kind the body raises, so an overflow keeps its own site; the
-        // error's is flag 0, which `loop_int` and `loop_bool` clear
-        let mut oks: Vec<(Kind, Vec<String>)> =
-            vec![(Kind::Error(crate::stage::Raise::Core), Vec::new())];
-        for (c, k) in &sub.checks {
+        // one flag for each kind the body raises, so an overflow keeps its own site; flag 0 is
+        // reserved for `step_raise` (`Raise::Module` for `SelectSeq`, `Raise::Core` otherwise),
+        // which `loop_int` and `loop_bool` clear
+        let step_raise = if fold == Fold::Select {
+            crate::stage::Raise::Module
+        } else {
+            crate::stage::Raise::Core
+        };
+        let mut oks: Vec<(Kind, bool)> = vec![(Kind::Error(step_raise), false)];
+        for (_, k) in &sub.checks {
             match oks.iter_mut().find(|(kind, _)| kind == k) {
-                Some((_, cs)) => cs.push(format!("({c})")),
-                None => oks.push((*k, vec![format!("({c})")])),
+                Some((_, used)) => *used = true,
+                None => oks.push((*k, true)),
             }
         }
-        // a member failing several checks raises them in this order, as the loop's caller
-        // raises them
-        let rank = |k: &Kind| match k {
-            Kind::Error(_) => 0,
-            Kind::Overflow(_) | Kind::Incomplete => 1,
-            Kind::Constrained => 2,
-            Kind::Truncated => 3,
-            Kind::Assert => 4,
-        };
-        oks.sort_by_key(|(k, _)| rank(k));
+        // check in exact `sub.checks` evaluation order so the first failing check (e.g. a
+        // standard-module error before a core error, or an Assert before an error) breaks the
+        // loop and sets only its own flag
         let mut stmts = crate::stage::Stmt::join_rendered(&sub.stmts);
-        // the member's checks: the first member that fails one stops the loop
-        for (k, (_, cs)) in oks.iter().enumerate() {
-            if !cs.is_empty() {
+        let mut run_idx: Option<usize> = None;
+        let mut run_cs: Vec<String> = Vec::new();
+        let flush_run = |stmts: &mut String, idx: &mut Option<usize>, cs: &mut Vec<String>| {
+            if let Some(k) = idx.take() {
                 stmts.push_str(&format!(
                     " if !({}) {{ ok{k} = false; break; }}",
                     cs.join(" && ")
                 ));
+                cs.clear();
             }
+        };
+        for (c, k) in &sub.checks {
+            let idx = oks.iter().position(|(kind, _)| kind == k).unwrap();
+            if run_idx != Some(idx) {
+                flush_run(&mut stmts, &mut run_idx, &mut run_cs);
+                run_idx = Some(idx);
+            }
+            run_cs.push(format!("({c})"));
         }
+        flush_run(&mut stmts, &mut run_idx, &mut run_cs);
         let src = if fold == Fold::Select {
             "elems"
         } else {
@@ -1096,12 +1112,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             ),
             _ => ("u32", out.to_string()),
         };
+        let has_post_check = !matches!(fold, Fold::All | Fold::Any | Fold::Sum | Fold::Prod(_));
         let flags = (0..oks.len()).map(|k| format!("ok{k}")).collect::<Vec<_>>();
         let t = self.fresh(
             cx,
-            &format!("({ty}, bool, {})", vec!["bool"; oks.len()].join(", ")),
+            &format!("({ty}, bool, bool, {})", vec!["bool"; oks.len()].join(", ")),
             format!(
-                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, {}) }}",
+                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm, okr, {}) }}",
                 flags
                     .iter()
                     .map(|f| format!("let mut {f} = true;"))
@@ -1110,16 +1127,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 flags.join(", ")
             ),
         );
-        self.check(cx, format!("{t}.1"), Kind::Error(crate::stage::Raise::Core));
+        // check in TLC's exact evaluation order:
+        // 1. opening the domain set/sequence (`okm`, before the loop)
+        // 2. the body's own checks (`ok0..`, raised during iteration before any post-loop sentinel)
+        // 3. post-loop finalization (`okr`: `CHOOSE` no-witness or `set_of`/`fun_of`/`seq_of`)
+        self.check(cx, format!("{t}.1"), Kind::Error(step_raise));
         // a step that reads a Boolean or an integer from a handle fails where the member's
         // value is not one, which is TLC's error too
         let step_raises = matches!(r, V::H(_)) && !matches!(fold, Fold::Map | Fold::Fun);
         // only the kinds the body raises, so a slot that cannot prune is not taken for one
         // that can
-        for (k, (kind, cs)) in oks.iter().enumerate() {
-            if !cs.is_empty() || (k == 0 && step_raises) {
-                self.check(cx, format!("{t}.{}", k + 2), *kind);
+        for (k, (kind, used)) in oks.iter().enumerate() {
+            if *used || (k == 0 && step_raises) {
+                self.check(cx, format!("{t}.{}", k + 3), *kind);
             }
+        }
+        if has_post_check {
+            self.check(cx, format!("{t}.2"), Kind::Error(crate::stage::Raise::Core));
         }
         // a product of instances that each yield at most one branch yields at most one
         let hi = match fold {
@@ -1153,6 +1177,35 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             )),
             _ => bv(r),
         }
+    }
+}
+
+/// Which TLC error class `gm::mem_lazy` raises when testing a runtime handle against `c`:
+/// `Nat`, `Int`, `STRING` throw a standard-module `EvalException` (exit 255); `Seq(e)` throws
+/// a module error on a non-sequence and propagates `e`'s own error on elements (so `Seq(Nat)`
+/// is always `Module`, while `Seq(S)` for a non-module `S` can raise either `Module` or `Core`
+/// and is therefore `Unknown`); composite sets wrap inner exceptions in `FingerprintException`
+/// (exit 75, `Core`)
+fn lazy_mem_raise(c: &CV) -> Raise {
+    match c {
+        CV::Sym(s) => match &**s {
+            Sym::Nat | Sym::Int | Sym::Str => Raise::Module,
+            Sym::Seq(e) => match lazy_mem_raise(e) {
+                Raise::Module => Raise::Module,
+                _ => Raise::Unknown,
+            },
+            Sym::Unlisted(inner) => lazy_mem_raise(inner),
+            Sym::Subset(_)
+            | Sym::FuncSet(..)
+            | Sym::RecSet(_)
+            | Sym::Product(_)
+            | Sym::Cup(_)
+            | Sym::Diff(..)
+            | Sym::Interval(..)
+            | Sym::Perms(_)
+            | Sym::Any => Raise::Core,
+        },
+        _ => Raise::Core,
     }
 }
 
@@ -1196,9 +1249,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Fold::Filter => self.filter_held(env, &bounds[0].set, &sets[0]).2,
             _ => PredRaise::Own,
         };
+        let eagerness =
+            (fold == Fold::Fun).then(|| self.func_dom_eagerness(cx, env, bounds, &sets));
         let rt_before = self.rt.mark();
         let r = cx.in_pred_scope(scope, |cx| {
-            match self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body) {
+            match self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body, eagerness) {
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => match cx.pred_raise().message(m) {
                     Some(m) => Err(m),
                     None => Err(
@@ -1308,10 +1363,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }))
     }
 
-    /// An integer operand's code, read from the arena when it is a handle
+    /// An integer operand's code for a standard-module sequence op, read from the arena when it
+    /// is a handle
     fn h_int_code(&self, cx: &mut Cx, v: &V) -> R<String> {
         match v {
-            V::H(h) => iv(&self.h_int(cx, h)),
+            V::H(h) => iv(&self.h_int_with(cx, h, Kind::Error(crate::stage::Raise::Module))),
             v => iv(v),
         }
     }
@@ -1456,6 +1512,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         levels: &[(&'a Bound, String)],
         fold: Fold,
         body: &'a Ast,
+        eagerness: Option<crate::stage::DomEagerness>,
     ) -> R<V> {
         let ((b, s), rest) = levels.split_first().unwrap();
         let inner_fold = match fold {
@@ -1466,9 +1523,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let r = self.h_loop(cx, s, inner_fold, |sub, x| {
             let env2 = self.h_bind(sub, env, b, &x)?;
             if rest.is_empty() {
-                self.ev(sub, &env2, body)
+                if let Some(eagerness) = eagerness {
+                    self.with_func_body(sub, eagerness, |sub| self.ev(sub, &env2, body))
+                } else {
+                    self.ev(sub, &env2, body)
+                }
             } else {
-                self.h_nest(sub, &env2, rest, fold, body)
+                self.h_nest(sub, &env2, rest, fold, body, eagerness)
             }
         })?;
         if fold == Fold::Map && !rest.is_empty() {
