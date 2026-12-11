@@ -713,7 +713,7 @@ impl<'a> Compiler<'a> {
                 Some((slot, _)) => Expr::Local(slot),
                 None => unsupported("@ outside an EXCEPT"),
             },
-            Ast::Label(x) => self.expr(x),
+            Ast::Label(x) => Expr::Label(self.b(x)),
             Ast::Prime(x) => match &**x {
                 Ast::Ident(n) if self.lookup(n).is_none() && self.g.vars.contains_key(n) => {
                     Expr::Primed(self.g.vars[n])
@@ -878,6 +878,7 @@ impl<'a> Compiler<'a> {
                     body,
                     memo: false,
                     uses_cfg_replace: def_replaced,
+                    recursive: d.in_recursive,
                 }
             })
             .collect();
