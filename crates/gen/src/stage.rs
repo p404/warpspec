@@ -19929,6 +19929,30 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return r;
         }
         match n {
+            crate::bundled::CHECK_BAGS => {
+                let (body, bags) = args.split_last().expect("bag operation body");
+                let values = bags
+                    .iter()
+                    .map(|bag| self.ev(cx, env, bag))
+                    .collect::<R<Vec<_>>>()?;
+                let mut scope = env.clone();
+                for (bag, value) in bags.iter().zip(values) {
+                    let Ast::Ident(name) = bag else {
+                        return Err("expected a bag parameter".into());
+                    };
+                    let valid = self.is_a_bag(cx, &value)?;
+                    self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
+                    if matches!(valid, V::C(CV::Bool(false))) {
+                        return Ok(V::C(if bags.len() == 1 {
+                            CV::Int(0)
+                        } else {
+                            CV::Tup(vec![])
+                        }));
+                    }
+                    scope = bind(&scope, name, Bind::Val(value));
+                }
+                return self.ev(cx, &scope, body);
+            }
             crate::bundled::JAVA_OVERRIDE => {
                 let (op, params) = match args {
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
@@ -20500,6 +20524,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             ("Reduce", [r]) => self.dyadic_reduce(cx, r),
             ("IsABag", [b]) if self.natives.contains("IsABag") => self.is_a_bag(cx, b),
+            (crate::bundled::BAG_COUNT, [count]) => {
+                let count = self.int_of(cx, count.clone())?;
+                match count {
+                    V::C(CV::Int(_)) | V::I(_) => Ok(count),
+                    _ => {
+                        self.check(cx, "false".into(), Kind::Error(Raise::Module));
+                        Ok(V::C(CV::Int(0)))
+                    }
+                }
+            }
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
             ("Not", [n]) if self.natives.contains("Not") => self.bit_not(cx, n),
             // an interned value is finite, and IsFiniteSet raises FiniteSets' module error on a
@@ -22801,6 +22835,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             match v {
                 V::C(CV::Int(n)) => Ok(V::C(CV::Bool(*n > 0))),
                 V::I(_) => g.arith(cx, ">", v.clone(), V::C(CV::Int(0))),
+                V::H(handle) => {
+                    let count = g.h_try(cx, "i64", "get_int", handle);
+                    Ok(V::B(format!("({count}.1 && {count}.0 > 0)")))
+                }
                 V::E(u, _) => {
                     let sub = u
                         .list
